@@ -62,7 +62,9 @@ int wmain(int argc,wchar_t** argv) {
   command=L"\""+exe+L"\" --load-local-version";
   assert(CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,folder.c_str(),&info,&process));
   assert(WaitForSingleObject(process.hProcess,15000)==WAIT_OBJECT_0);
-  assert(GetExitCodeProcess(process.hProcess,&code) && code==0);
+  assert(GetExitCodeProcess(process.hProcess,&code));
+  if(code)std::fprintf(stderr,"automatic child coverage exit=%lu\n",code);
+  assert(code==0);
   CloseHandle(process.hThread);CloseHandle(process.hProcess);
   assert(SetEnvironmentVariableW(L"FLOGGFY_STARTUP_VERSION_CHILD_TEST",nullptr));
   assert(WritePrivateProfileStringW(L"Misc",L"HookAllSubProcesses",L"1",ini.c_str()));
@@ -74,6 +76,15 @@ int wmain(int argc,wchar_t** argv) {
   CloseHandle(process.hThread);CloseHandle(process.hProcess);
   assert(SetEnvironmentVariableW(L"FLOGGFY_STARTUP_VERSION_CHILD_DISABLED_TEST",nullptr));
   assert(DeleteFileW(second_proxy.c_str()));
+  // Blocking is default-on. Readiness now means the pre-entry loader gate is
+  // configured; waiting for Spotify.dll here would deadlock because this host
+  // can only load it after its suspended entry thread resumes.
+  assert(WritePrivateProfileStringW(L"Misc",L"BlockUpdates",L"1",ini.c_str()));
+  if(!startup::Launch(folder,process,error))std::fwprintf(stderr,L"%ls\n",error.c_str());
+  assert(process.hProcess&&WaitForSingleObject(process.hProcess,10000)==WAIT_OBJECT_0);
+  assert(GetExitCodeProcess(process.hProcess,&code)&&code==0);
+  CloseHandle(process.hThread);CloseHandle(process.hProcess);
+  assert(WritePrivateProfileStringW(L"Misc",L"BlockUpdates",L"0",ini.c_str()));
   // The fallback loads it before the host entry point and detaches its debugger.
   assert(SetEnvironmentVariableW(L"FLOGGFY_STARTUP_CHILD_TEST",L"1"));
   if(!startup::Launch(folder,process,error))std::fwprintf(stderr,L"%ls\n",error.c_str());

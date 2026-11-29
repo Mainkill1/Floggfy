@@ -39,6 +39,9 @@ struct Settings {
     std::wstring root,save_location;
 };
 void InitSettings(HMODULE proxy);
+// Read only the strict default-on startup preference beside the supplied
+// module. This does not create files, start persistence, or initialize logs.
+bool ReadBlockUpdatesSetting(HMODULE proxy) noexcept;
 Settings GetSettings();
 bool SetDownloads(bool enabled);
 bool SetOgg(bool enabled);

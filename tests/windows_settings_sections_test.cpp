@@ -116,13 +116,26 @@ int main() {
     for(const bool enabled:{false,true}) {
         assert(settings_file::Write(path,enabled?L"[Misc]\nBlockUpdates=1\n":L"[Misc]\nBlockUpdates=0\n"));
         assert(!ReadBlockUpdates(parsed,path)&&parsed.block_updates==enabled);
+        assert(ReadBlockUpdatesSetting(nullptr)==enabled);
     }
     for(const wchar_t* value:{L"",L"2",L"01",L"-1",L"true",L" 1",L"1\nBlockUpdates=1"}) {
         assert(settings_file::Write(path,std::wstring(L"[Misc]\nBlockUpdates=")+value+L"\n"));
         assert(ReadBlockUpdates(parsed,path)&&parsed.block_updates);
+        assert(ReadBlockUpdatesSetting(nullptr));
     }
-    assert(settings_file::Write(path,L"[To Disk]\nBlockUpdates=1\n"));
+    assert(settings_file::Write(path,L"[To Disk]\nBlockUpdates=0\n"));
     assert(ReadBlockUpdates(parsed,path)&&parsed.block_updates); // Only Misc can override the default.
+    assert(ReadBlockUpdatesSetting(nullptr));
+    assert(settings_file::Write(path,L"[Misc]\nBlockUpdates=0\nBlockUpdates=1\n"));
+    assert(ReadBlockUpdatesSetting(nullptr));
+    assert(DeleteFileW(path.c_str()));
+    assert(ReadBlockUpdatesSetting(nullptr));
+    assert(settings_file::Write(path,L"[Misc]\nBlockUpdates=0\n",true));
+    {
+        settings_file::Handle locked(CreateFileW(path.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr));
+        assert(locked.value!=INVALID_HANDLE_VALUE);
+        assert(ReadBlockUpdatesSetting(nullptr));
+    }
     assert(DeleteFileW(path.c_str()));assert(CreateDefaultIni(path));
     assert(GetPrivateProfileIntW(L"Misc",L"BlockUpdates",9,path.c_str())==1);
     assert(GetPrivateProfileIntW(L"Misc",L"NetworkKillSwitch",9,path.c_str())==0);

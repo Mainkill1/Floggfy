@@ -414,6 +414,9 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     if(name&&!_wcsicmp(name+1,L"rundll32.exe"))return 0;
     const bool spotify_main = name && !_wcsicmp(name + 1, L"Spotify.exe") && !wcsstr(GetCommandLineW(), L"--type=");
     if (!spotify_main) {
+        const bool block_updates=history::ReadBlockUpdatesSetting(proxy_module);
+        updates::Initialize(block_updates);
+        updates::ConfigureSpotifyDllPreload(block_updates);
         // Every recursively loaded child has independent Winsock state.
         if(!network::Initialize(proxy_module,false,-1))LogHelperNetworkFailure();
         if(privacy::PrepareCrash(false,proxy_module))privacy::FinalizeCrash(MH_ApplyQueued()==MH_OK);
@@ -463,14 +466,14 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     if(privacy::PrepareCrash(startup_settings.block_telemetry&&startup_settings.block_crash_reports,
                              proxy_module,startup_settings.hook_all_sub_processes))
         privacy::FinalizeCrash(MH_ApplyQueued()==MH_OK);
+    // Launcher mode may resume application entry now: the update loader gate
+    // is configured and future Spotify helper launches will receive Floggfy.
+    startup::SignalReady();
     const bool network_patch_enabled=startup_settings.network_patch;
     const bool decoded_messages_enabled=startup_settings.debug_networking;
     bool privacy_started=false;
     HMODULE update_hook_module=nullptr;
     bool update_hook_attempted=false;
-    bool update_hook_attached=false;
-    DWORD update_hook_error=ERROR_NOT_READY;
-    updates::StartupGate update_startup_gate(startup_settings.block_updates);
     Log(network_patch_enabled?"NetworkPatch=1; legacy network compatibility patch enabled":
         "NetworkPatch=0; network compatibility hooks disabled");
     // Check for late module loads and retry temporary hook failures without
@@ -480,30 +483,15 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
         const bool spotify_loaded = GetModuleHandleExW(0, L"Spotify.dll", &module) != FALSE;
         if(spotify_loaded&&module!=update_hook_module) {
             update_hook_module=module;update_hook_attempted=false;
-            update_hook_attached=false;update_hook_error=ERROR_NOT_READY;
         }
         if(spotify_loaded&&!update_hook_attempted) {
             update_hook_attempted=true;
             if(updates::Attach(module)) {
-                update_hook_attached=true;update_hook_error=ERROR_SUCCESS;
                 Log(updates::Blocked()?"BlockUpdates=1; update download/ready hooks and URL redirect active":
                                        "BlockUpdates=0; update hooks active in pass-through mode");
             } else {
-                update_hook_error=updates::LastError();
-                if(updates::AttachmentFailureRetryable(update_hook_error))update_hook_attempted=false;
+                if(updates::AttachmentFailureRetryable(updates::LastError()))update_hook_attempted=false;
             }
-        }
-        const auto startup_action=update_startup_gate.Observe(
-            spotify_loaded,update_hook_attached,update_hook_error,GetTickCount64());
-        if(startup_action==updates::StartupAction::Ready)startup::SignalReady();
-        if(startup_action==updates::StartupAction::Terminate) {
-            char line[192];
-            std::snprintf(line,sizeof(line),"Block Updates hooks unavailable; requested=1 win32_error=%lu",
-                update_hook_error);
-            history::LogEvent(history::LogKind::Warning,"warning",line);
-            TerminateProcess(GetCurrentProcess(),ERROR_DLL_INIT_FAILED);
-            if(spotify_loaded)FreeLibrary(module);
-            return 0;
         }
         HMODULE cef;
         if(GetModuleHandleExW(0,L"libcef.dll",&cef)) {

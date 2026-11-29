@@ -423,6 +423,20 @@ void InitSettings(HMODULE proxy) {
     if(migration_failed)LogEvent(LogKind::Warning,"warning","settings Unicode migration could not be completed; original file retained");
     if(!thread)LogEvent(LogKind::Failure,"failed","settings persistence worker unavailable; changes cannot be saved");
 }
+bool ReadBlockUpdatesSetting(HMODULE proxy) noexcept {
+    try {
+        wchar_t path[2048]{};
+        const DWORD length=GetModuleFileNameW(proxy,path,2048);
+        if(!length||length>=2048)return true;
+        wchar_t* slash=wcsrchr(path,L'\\');
+        if(!slash)return true;
+        *slash=L'\0';
+        const settings_file::Snapshot file(std::wstring(path)+L"\\SpotifyHistory.ini");
+        Settings parsed;
+        ReadBlockUpdates(parsed,file);
+        return parsed.block_updates;
+    }catch(...){return true;}
+}
 Settings GetSettings() {
     SharedSrw guard(lock);return settings;
 }

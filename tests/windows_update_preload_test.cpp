@@ -54,6 +54,9 @@ int wmain(int argc, wchar_t** argv) {
 
     if (!WritePrivateProfileStringW(L"Misc", L"BlockUpdates", L"0", ini.c_str())) return 5;
     ok = Expect("disabled pass-through", Run(folder, L"--disabled"), 0) && ok;
+    if (!main_only)
+        ok = Expect("helper disabled pass-through",
+                    Run(folder, L"--type=renderer --disabled"), 0) && ok;
 
     if (!InstallFixture(folder, L"\\Spotify-bad.dll")) return 6;
     if (!WritePrivateProfileStringW(L"Misc", L"BlockUpdates", L"1", ini.c_str())) return 7;
