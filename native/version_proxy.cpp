@@ -28,7 +28,6 @@
 #include "tooling/startup_ready.h"
 #include "tooling/network_kill_switch.h"
 #include "tooling/update_blocker.h"
-#include "tooling/update_url_patch.h"
 
 // Spotify-local proxy. All version APIs go to the original System32 DLL.
 // The connectivity repair and optional native history stay inside Spotify.
@@ -435,12 +434,12 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     history::ConfigureMarkedCatalog(startup_settings.root,startup_settings.marked_when_downloaded);
     if(!updates::Initialize(startup_settings.block_updates)) {
         char line[180];
-        std::snprintf(line,sizeof(line),"Block Updates startup validation failed; requested=%u actual=%u win32_error=%lu",
+        std::snprintf(line,sizeof(line),"Block Updates initialization failed; requested=%u actual=%u win32_error=%lu",
             unsigned(startup_settings.block_updates),unsigned(updates::Blocked()),updates::LastError());
         history::LogEvent(history::LogKind::Warning,"warning",line);
     } else {
-        Log(updates::Blocked() ? "BlockUpdates=1; Update folder read/write deny verified" :
-                                "BlockUpdates=0; Update folder blocking disabled");
+        Log(startup_settings.block_updates ? "BlockUpdates=1; update hooks pending Spotify.dll" :
+                                             "BlockUpdates=0; update hooks will remain pass-through");
     }
     if(!network::Initialize(proxy_module,true,startup_settings.network_kill_switch))
         history::LogEvent(history::LogKind::Warning,"warning","Network Kill Switch hooks unavailable; network blocking is not active in this process.");
@@ -456,8 +455,8 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     const bool network_patch_enabled=startup_settings.network_patch;
     const bool decoded_messages_enabled=startup_settings.debug_networking;
     bool privacy_started=false;
-    HMODULE update_url_module = nullptr;
-    const char* update_url = nullptr;
+    HMODULE update_hook_module=nullptr;
+    bool update_hook_attempted=false;
     Log(network_patch_enabled?"NetworkPatch=1; legacy network compatibility patch enabled":
         "NetworkPatch=0; network compatibility hooks disabled");
     // Check for late module loads and retry temporary hook failures without
@@ -465,15 +464,23 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     for (unsigned i = 0;; ++i) {
         HMODULE module = nullptr;
         const bool spotify_loaded = GetModuleHandleExW(0, L"Spotify.dll", &module) != FALSE;
-        if (startup_settings.block_updates &&
-            (module != update_url_module || (update_url && !updates::UpdateUrlStillRedirected(update_url)))) {
-            update_url_module = module;
-            update_url = spotify_loaded ? updates::RedirectUpdateUrl(module) : nullptr;
-            if (spotify_loaded) {
-                if (update_url)
-                    Log("Block Updates URL redirect active");
-                else
-                    history::LogEvent(history::LogKind::Warning,"warning","Block Updates URL redirect unavailable for this Spotify.dll.");
+        if(spotify_loaded&&module!=update_hook_module) {
+            update_hook_module=module;update_hook_attempted=false;
+        }
+        if(spotify_loaded&&!update_hook_attempted) {
+            update_hook_attempted=true;
+            if(updates::Attach(module)) {
+                Log(updates::Blocked()?"BlockUpdates=1; update download/ready hooks and URL redirect active":
+                                       "BlockUpdates=0; update hooks active in pass-through mode");
+            } else {
+                char line[192];
+                std::snprintf(line,sizeof(line),"Block Updates hooks unavailable; requested=%u win32_error=%lu",
+                    unsigned(startup_settings.block_updates),updates::LastError());
+                history::LogEvent(history::LogKind::Warning,"warning",line);
+                if(startup_settings.block_updates) {
+                    TerminateProcess(GetCurrentProcess(),ERROR_DLL_INIT_FAILED);
+                    FreeLibrary(module);return 0;
+                }
             }
         }
         HMODULE cef;
