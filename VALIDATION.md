@@ -1984,3 +1984,26 @@ source replay through the shared hook. Test input audio is not included in Git.
 The candidate was not installed into the running Spotify session. Replay tests
 exercise capture and publication data handling, not a fresh live detour session;
 that remains the next installation check. No GitHub changes were made.
+
+## Shared capture cleanup
+
+Removed the retired Ogg, FLAC and AAC detours, their discovery signatures, and
+the codec-specific owner lookups. Historical FLAC journals still replay through
+the existing event reader. The cleanup removes about 690 net production lines.
+
+The audio worker now disables only the hooks it owns. Windows MinHook fixtures
+cover shutdown with no discovered target, a discovered address owned by another
+component, and an installed audio detour alongside that unrelated hook. The
+playback identity observer becomes available to the worker after hook activation.
+
+The Windows compatibility probe found the shared dispatcher and update targets
+in Spotify 1.3.10.2586 and 1.3.11.2657. Private image URL redirects also passed.
+The optional real-client Connect diagnostic reports the same layout mismatch
+as the previous revision.
+
+The release build, full native and Windows suites, and sanitizer checks passed.
+Captured AAC, Ogg,
+FLAC and MP3 inputs replayed through the shared dispatcher and decoded cleanly
+with FFmpeg. The real Ogg listen replay, the recorded MP3 quality replay and a
+three-instance MP3 reuse fixture also passed. The Windows playback installation
+was left on its existing build.

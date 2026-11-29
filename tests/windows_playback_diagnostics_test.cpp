@@ -44,33 +44,9 @@ unsigned failure_events=0;
 bool Contains(const char* text) {
     return std::any_of(diagnostic_lines.begin(),diagnostic_lines.end(),[text](const auto& line){return line.find(text)!=std::string::npos;});
 }
-unsigned init_calls=0,read_calls=0,frame_calls=0,error_calls=0;
-int read_status=0,frame_status=0;
-bool oversized_read=false,empty_read=false;
 bool invalid_decoded_span=false,advance_dump_epoch=false;
 unsigned decode_calls=0;
 size_t decode_consumed=100;
-const void* expected_frame=nullptr;
-const void* expected_pcm=nullptr;
-void* Init(void* context,void* result) {
-    ++init_calls;assert(context==reinterpret_cast<void*>(0x1234));
-    assert(count==1&&queue[head].kind==AudioEventKind::FlacBegin);return result;
-}
-int Read(void* context,unsigned char* buffer,size_t* size) {
-    ++read_calls;assert(context==reinterpret_cast<void*>(0x1234));
-    if(oversized_read){++*size;return read_status;}
-    if(empty_read){*size=0;return 0;}
-    if(read_status){*size=0;return read_status;}
-    const unsigned char source[]={1,2,3,4};assert(*size>=sizeof(source));
-    memcpy(buffer,source,sizeof(source));*size=sizeof(source);return 0;
-}
-int Frame(void* context,const void* frame,const void* pcm) {
-    ++frame_calls;assert(context==reinterpret_cast<void*>(0x1234));
-    assert(frame==expected_frame&&pcm==expected_pcm);return frame_status;
-}
-void Error(void* context,unsigned value) {
-    ++error_calls;assert(context==reinterpret_cast<void*>(0x1234));assert(value==2);
-}
 void* Decode(void*,void* result,decoded_output::Span* decoded,decoded_output::Span* encoded,bool mode) {
     ++decode_calls;assert(mode&&decoded&&encoded);decoded->size-=80;
     decoded->data=static_cast<float*>(decoded->data)+(invalid_decoded_span?79:80);
@@ -87,8 +63,6 @@ std::vector<uint8_t> PodcastMp3() {
 }
 void DumpStreamHooks() {
     const auto prior_level=InterlockedExchange(&history::log_level_value,1);
-    assert(NeedPlaybackIdentity(spotify::DiscoveryResult::Found));
-    assert(!NeedPlaybackIdentity(spotify::DiscoveryResult::MissingTarget));
     InterlockedExchange(&history::log_level_value,prior_level);
     wchar_t temp[MAX_PATH]{};assert(GetTempPathW(MAX_PATH,temp));
     const auto root=std::filesystem::path(temp)/(L"Floggfy-dump-hooks-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
@@ -150,9 +124,7 @@ void ReplayCapturedOggListen(const wchar_t* session_path,const wchar_t* wanted_u
     ownership::DecoderOwnershipTracker tracker;tracker.Reset(0);
     CaptureBuffers buffers;buffers.ownership_tracker=&tracker;
     decoded_sink_target=reinterpret_cast<void*>(0x1000);
-    playback_pump_target=reinterpret_cast<void*>(0x2000);
-    decoder_ownership_layout={};decoder_ownership_layout.ogg_capture_to_decoder=-136;
-    decoder_ownership_layout_available=true;
+    playback_identity_available=true;
     uint64_t recording_generation=0;Media current;
     bool seen=false,published=false;std::string line;
     const auto owner=[](unsigned stream){return uintptr_t(0x10000+stream*0x1000);};
@@ -185,7 +157,7 @@ void ReplayCapturedOggListen(const wchar_t* session_path,const wchar_t* wanted_u
             memcpy(data,input.bytes.data()+offset,size);assert(ogg_sync_wrote(&input.sync,long(size))==0);
             input.consumed+=size;ogg_page page{};
             while(ogg_sync_pageout(&input.sync,&page)>0) {
-                Slot slot{};slot.kind=AudioEventKind::OggPage;slot.context=owner(stream)+136;
+                Slot slot{};slot.kind=AudioEventKind::OggPage;slot.context=owner(stream);
                 // Raw callbacks can read ahead of libogg. Recreate valid page
                 // ordering within the callback; only metadata clocks are exact.
                 slot.time=time+(++input.pages)*1e-6;slot.capture=true;slot.length=unsigned(page.header_len+page.body_len);
@@ -258,7 +230,7 @@ void ReplayCapturedMp3(const wchar_t* raw_path,const wchar_t* metadata_path) {
     const auto prior_pump=original_playback_pump;const auto prior_offset=playback_pump_decoder_offset;
     original_playback_pump=[](void*,void*,void*)->int{return 17;};playback_pump_decoder_offset=0x70;
     queue=new Slot[capacity];event=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(event);
-    head=tail=count=0;ResetMp3Probes();ResetCaptureQueueLosses();ResetPlaybackIdentityBridge();ResetDecodedActivityQueue();
+    head=tail=count=0;ResetDecoderInputs();ResetCaptureQueueLosses();ResetPlaybackIdentityBridge();ResetDecodedActivityQueue();
 
     constexpr uintptr_t decoder=0x9870;const auto epoch=CaptureEpoch();CaptureBuffers buffers;
     std::array<unsigned char,0x100> owner{};std::array<unsigned char,0x200> provider{};
@@ -266,7 +238,8 @@ void ReplayCapturedMp3(const wchar_t* raw_path,const wchar_t* metadata_path) {
     const auto state_ptr=reinterpret_cast<uintptr_t>(state.data());
     memcpy(owner.data()+0x70,&decoder,sizeof(decoder));memcpy(owner.data()+0x78,&provider_ptr,sizeof(provider_ptr));
     memcpy(provider.data()+0x1e8,&state_ptr,sizeof(state_ptr));
-    const auto drain=[&]{Slot slot{};while(Pop(slot))ProcessMp3Capture(slot,buffers);};
+    PlaybackQualityTracker quality;
+    const auto drain=[&]{Slot slot{};while(Pop(slot))ProcessCaptureEvent(slot,buffers,quality,false,true,epoch);};
 
     std::string line;std::size_t input_end=0,last_marker=0;unsigned playback_markers=0;
     double time=100;
@@ -282,7 +255,7 @@ void ReplayCapturedMp3(const wchar_t* raw_path,const wchar_t* metadata_path) {
         } else if(line.find("\"kind\":\"input\"")!=std::string::npos) {
             const auto offset=std::size_t(JsonUnsigned(line,"offset"));const auto bytes=std::size_t(JsonUnsigned(line,"bytes"));
             assert(offset==input_end&&bytes<=raw.size()-offset);
-            QueueMp3Encoded(decoder,raw.data()+offset,bytes,time,epoch);drain();input_end+=bytes;time+=.001;
+            QueueEncoded(decoder,raw.data()+offset,bytes,time,epoch,DecoderInputGeneration(decoder,epoch));drain();input_end+=bytes;time+=.001;
         }
     }
     assert(playback_markers>=3&&input_end==raw.size()&&last_marker<raw.size());
@@ -292,9 +265,14 @@ void ReplayCapturedMp3(const wchar_t* raw_path,const wchar_t* metadata_path) {
            "the reused decoder must retain only the stream after the final native playback boundary");
     for(std::size_t index=0;index<expected;++index)assert(active->second->data[index]==raw[last_marker+index]);
     Mp3Info info;std::string error;assert(InspectMp3Source(active->second->data,info,error)&&info.complete);
-    assert(buffers.ready.size()==1&&"the completed first stream survives while the interrupted replay is discarded");
+    const auto complete=std::count_if(buffers.ready.begin(),buffers.ready.end(),
+        [](const auto& capture){return capture->mp3&&capture->mp3_info.complete&&!capture->ambiguous;});
+    assert(complete==1&&"only the completed predecessor can be matched");
+    for(const auto& capture:buffers.ready)
+        if(!capture->mp3_info.complete)assert(capture->ambiguous);
 
-    ResetMp3Probes();ResetCaptureQueueLosses();ResetPlaybackIdentityBridge();
+
+    ResetDecoderInputs();ResetCaptureQueueLosses();ResetPlaybackIdentityBridge();
     CloseHandle(event);event=nullptr;delete[] queue;queue=nullptr;head=tail=count=0;
     original_playback_pump=prior_pump;playback_pump_decoder_offset=prior_offset;
     std::cout<<"PASS: captured callback replay retained "<<expected<<" successor bytes across "
@@ -323,11 +301,11 @@ void ReplayCapturedQuality(const wchar_t* raw_path,const wchar_t* metadata_path,
     }
     assert(field.size()==64);
     queue=new Slot[capacity];event=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(event);
-    head=tail=count=0;ResetMp3Probes();ResetCaptureQueueLosses();ResetPlaybackIdentityBridge();ResetDecodedActivityQueue();
+    head=tail=count=0;ResetDecoderInputs();ResetCaptureQueueLosses();ResetPlaybackIdentityBridge();ResetDecodedActivityQueue();
     constexpr uintptr_t decoder=0x9870;const auto epoch=CaptureEpoch();
     ownership::DecoderOwnershipTracker tracker;tracker.Reset(epoch);
     CaptureBuffers buffers;buffers.ownership_tracker=&tracker;
-    decoded_sink_target=reinterpret_cast<void*>(0x1000);playback_pump_target=reinterpret_cast<void*>(0x2000);
+    decoded_sink_target=reinterpret_cast<void*>(0x1000);playback_identity_available=true;
     original_playback_pump=[](void*,void*,void*)->int{return 17;};playback_pump_decoder_offset=0x70;
     std::array<unsigned char,0x100> owner{};std::array<unsigned char,0x200> provider{};
     std::array<unsigned char,playback_identity::kPlayerStateSearchBytes> state{};
@@ -338,8 +316,9 @@ void ReplayCapturedQuality(const wchar_t* raw_path,const wchar_t* metadata_path,
         (HexNibble(field[index*2])<<4)|HexNibble(field[index*2+1]));
     assert(PlaybackPumpHook(owner.data(),nullptr,nullptr)==17);
     for(size_t offset=0;offset<32768;offset+=16384) {
-        QueueMp3Encoded(decoder,raw.data()+offset,16384,100+.01*offset/16384,epoch);
-        Slot slot{};while(Pop(slot))ProcessMp3Capture(slot,buffers);
+        QueueEncoded(decoder,raw.data()+offset,16384,100+.01*offset/16384,epoch,DecoderInputGeneration(decoder,epoch));
+        PlaybackQualityTracker quality;Slot slot{};
+        while(Pop(slot))ProcessCaptureEvent(slot,buffers,quality,false,true,epoch);
     }
     ownership::DecodedActivity activity{};activity.owner=decoder;activity.epoch=epoch;
     activity.calls=1;activity.produced_floats=80;activity.first=100.01;activity.last=100.02;tracker.ObserveDecoded(activity);
@@ -714,8 +693,6 @@ void SameContextFlacRestartBeginsFreshCapture() {
     reject_restart(true,0);reject_restart(false,8);
 }
 void CaptureOwnershipLifecycle() {
-    decoder_ownership_layout={};decoder_ownership_layout.ogg_capture_to_decoder=-0x88;
-    decoder_ownership_layout.flac_capture_to_decoder=0;decoder_ownership_layout_available=true;
     decoded_sink_target=reinterpret_cast<void*>(0x1000);
     ownership::DecoderOwnershipTracker tracker;tracker.Reset(7);
     CaptureBuffers buffers;buffers.ownership_tracker=&tracker;
@@ -742,7 +719,7 @@ void CaptureOwnershipLifecycle() {
     slot.kind=AudioEventKind::FlacError;ProcessFlacCapture(slot,buffers);
     assert(tracker.Binding(replacement).state==ownership::OwnershipState::Invalidated);
 
-    buffers={};buffers.ownership_tracker=&tracker;slot={};slot.context=0x3088;slot.kind=AudioEventKind::OggPage;
+    buffers={};buffers.ownership_tracker=&tracker;slot={};slot.context=0x3000;slot.kind=AudioEventKind::OggPage;
     slot.time=3;slot.epoch=7;slot.capture=true;
     const auto ogg=recording_fixture::ogg();std::uint64_t ogg_token=0;
     for(size_t at=0;at<ogg.size();) {
@@ -759,7 +736,7 @@ void CaptureOwnershipLifecycle() {
     assert(ogg_token&&buffers.ogg_active.empty()&&buffers.ready.size()==1&&
            buffers.ready.back()->capture_token==ogg_token);
 
-    buffers={};buffers.ownership_tracker=&tracker;slot={};slot.context=0x4088;slot.kind=AudioEventKind::OggPage;
+    buffers={};buffers.ownership_tracker=&tracker;slot={};slot.context=0x4000;slot.kind=AudioEventKind::OggPage;
     slot.time=4;slot.epoch=7;slot.capture=true;
     const auto bos_a=recording_fixture::page(recording_fixture::identification(),0,2,0,41);
     const auto bos_b=recording_fixture::page(recording_fixture::identification(),0,2,0,42);
@@ -772,7 +749,7 @@ void CaptureOwnershipLifecycle() {
     for(const auto& entry:buffers.ogg_active)
         assert(tracker.Binding(entry.second->capture_token).state==ownership::OwnershipState::Conflict);
 
-    buffers={};buffers.ownership_tracker=&tracker;slot={};slot.context=0x80;slot.kind=AudioEventKind::OggPage;
+    buffers={};buffers.ownership_tracker=&tracker;slot={};slot.context=0x81;slot.kind=AudioEventKind::OggPage;
     slot.time=5;slot.epoch=7;slot.capture=true;slot.length=unsigned(bos_a.size());
     memcpy(slot.bytes,bos_a.data(),bos_a.size());ProcessOggCapture(slot,buffers);
     assert(tracker.Binding(buffers.ogg_active.begin()->second->capture_token).state==
@@ -780,23 +757,15 @@ void CaptureOwnershipLifecycle() {
 
     buffers={};buffers.ownership_tracker=&tracker;slot={};slot.context=0x5000;
     slot.kind=AudioEventKind::AacBegin;slot.time=6;slot.epoch=7;ProcessAacCapture(slot,buffers);
-    const auto* aac=buffers.active.at(slot.context).get();
-    assert(!aac->capture_token&&!aac->aac_ownership_started);
-    slot.kind=AudioEventKind::AacBytes;slot.length=1;slot.bytes[0]='S';ProcessAacCapture(slot,buffers);
-    assert(aac->aac_ownership_started&&aac->capture_token&&
-        !aac->decoder_owner&&tracker.Binding(aac->capture_token).state==ownership::OwnershipState::Invalidated);
-    slot.context=0x6000;slot.kind=AudioEventKind::AacBegin;slot.length=0;ProcessAacCapture(slot,buffers);
-    slot.kind=AudioEventKind::AacBytes;slot.length=1;slot.aac_owner=0x7000;ProcessAacCapture(slot,buffers);
-    aac=buffers.active.at(slot.context).get();
-    assert(aac->aac_ownership_started&&aac->capture_token&&aac->decoder_owner==0x7000&&
-        tracker.Binding(aac->capture_token).state==ownership::OwnershipState::AwaitingOutput);
-    decoder_ownership_layout={};decoder_ownership_layout_available=false;decoded_sink_target=nullptr;
+    const auto& aac=*buffers.active.at(slot.context);
+    assert(aac.capture_token&&aac.decoder_owner==slot.context&&
+        tracker.Binding(aac.capture_token).state==ownership::OwnershipState::AwaitingOutput);
+    decoded_sink_target=nullptr;
 }
 void OwnershipDiagnosticPrivacy() {
     diagnostic_lines.clear();ownership_output_logged={};
     ownership_output_logged_count=ownership_output_logged_next=0;
-    decoder_ownership_layout={};decoder_ownership_layout.flac_capture_to_decoder=0;
-    decoder_ownership_layout_available=true;decoded_sink_target=reinterpret_cast<void*>(0x1000);
+    decoded_sink_target=reinterpret_cast<void*>(0x1000);
     ownership::DecoderOwnershipTracker tracker;tracker.Reset(12);
     CaptureBuffers buffers;buffers.ownership_tracker=&tracker;
     Capture capture;capture.lossless=true;capture.born=1;
@@ -817,45 +786,13 @@ void OwnershipDiagnosticPrivacy() {
                line.find("spotify:track:private")==std::string::npos);
     }
     assert(saw_begin&&saw_output&&saw_binding);
-    decoder_ownership_layout={};decoder_ownership_layout_available=false;decoded_sink_target=nullptr;
+    decoded_sink_target=nullptr;
 }
 void HookBoundaries() {
     queue=new Slot[capacity];event=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(event);
     ResetDecodedActivityQueue();
-    const auto podcast=PodcastMp3();const auto podcast_context=uintptr_t(0x8888);
-    QueueMp3Encoded(podcast_context,podcast.data(),2,1,7);Slot slot{};assert(!Pop(slot));
-    QueueMp3Encoded(podcast_context,podcast.data()+2,podcast.size()-2,1.1,7);
-    assert(Pop(slot)&&slot.kind==AudioEventKind::Mp3Begin&&slot.context==podcast_context);
-    std::vector<uint8_t> captured;
-    while(Pop(slot)){assert(slot.kind==AudioEventKind::Mp3Bytes);captured.insert(captured.end(),slot.bytes,slot.bytes+slot.length);}
-    assert(captured==podcast&&"split ID3 signatures retain every original input byte");
-    CaptureBuffers discarded;auto abandoned=std::make_unique<Capture>();abandoned->mp3=true;
-    abandoned->capture_context=podcast_context;abandoned->capture_epoch=7;discarded.active[podcast_context]=std::move(abandoned);
-    discarded.RecordLostActive(discarded.active[podcast_context].get(),ownership::CaptureAbortReason::Timeout);
-    discarded.active.clear();
-    assert(std::none_of(mp3_probes.begin(),mp3_probes.end(),[&](const auto& probe){return probe.context==podcast_context;})&&
-           "all generic MP3 removal paths release decoder probe state");
-    original_flac_init=Init;original_flac_read=Read;original_flac_frame=Frame;original_flac_error=Error;
-    auto* context=reinterpret_cast<void*>(0x1234);auto* result=reinterpret_cast<void*>(0x5678);
-    assert(FlacInitHook(context,result)==result&&init_calls==1);assert(Pop(slot)&&slot.kind==AudioEventKind::FlacBegin);
-    unsigned char buffer[16]{};size_t n=sizeof(buffer);
-    assert(FlacReadHook(context,buffer,&n)==0&&n==4&&read_calls==1);
-    assert(Pop(slot)&&slot.kind==AudioEventKind::FlacBytes&&slot.length==4&&!memcmp(buffer,slot.bytes,4));
-    read_status=1;n=sizeof(buffer);assert(FlacReadHook(context,buffer,&n)==1&&n==0);
-    assert(Pop(slot)&&slot.kind==AudioEventKind::FlacEnd);
-    read_status=2;n=sizeof(buffer);assert(FlacReadHook(context,buffer,&n)==2&&n==0);
-    assert(Pop(slot)&&slot.kind==AudioEventKind::FlacError&&slot.format==2&&slot.error_source==FlacErrorSource::ReadCallback&&slot.requested==16&&slot.returned==0);
-    read_status=0;oversized_read=true;n=sizeof(buffer);assert(FlacReadHook(context,buffer,&n)==0&&n==17);
-    assert(Pop(slot)&&slot.error_source==FlacErrorSource::ReadCallback&&slot.returned==17);assert(read_calls==4);
-    uint32_t frame[8]={16,44100,2,0,16,0,0,0};int pcm=42;expected_frame=frame;expected_pcm=&pcm;
-    const auto original_frame=std::vector<uint32_t>(frame,frame+8);
-    assert(FlacFrameHook(context,frame,&pcm)==0&&frame_calls==1);
-    assert(Pop(slot)&&slot.kind==AudioEventKind::FlacFrame&&!memcmp(slot.bytes,frame,32));
-    frame_status=1;assert(FlacFrameHook(context,frame,&pcm)==1&&frame_calls==2);
-    assert(Pop(slot)&&slot.error_source==FlacErrorSource::FrameCallback&&slot.format==1);
-    FlacErrorHook(context,2);assert(error_calls==1);
-    assert(Pop(slot)&&slot.error_source==FlacErrorSource::DecoderCallback&&slot.format==2);
-    assert(pcm==42&&!memcmp(frame,original_frame.data(),32)&&!audio_callbacks.Active());
+    Slot slot{};
+    auto* context=reinterpret_cast<void*>(0x1230);auto* result=reinterpret_cast<void*>(0x5678);
     original_decoded_process=Decode;decoded_accelerator.Reset();decoded_fallback_requested=false;
     decoded_fallback_reason=0;
     ResetDecodedActivityQueue();decode_calls=0;
@@ -905,19 +842,12 @@ void HookBoundaries() {
     InterlockedExchange(&history::log_level_value,4);
     invalid_decoded_span=false;InterlockedExchange(&history::capture_speed_value,1);
     diagnostic_lines.clear();LogTiming();
-    assert(diagnostic_lines.empty()&&native_read_timing.count.load()==0&&native_frame_timing.count.load()==0&&producer_wait_timing.count.load()==0);
-    diagnostic_lines.clear();LogTiming();assert(diagnostic_lines.empty());
-    oversized_read=false;empty_read=true;read_status=0;n=sizeof(buffer);
-    assert(FlacReadHook(context,buffer,&n)==0&&n==0&&!Pop(slot)&&empty_flac_reads.load()==0);
-    InterlockedExchange(&history::networking_enabled,1);InterlockedExchange(&history::hook_diagnostics_enabled,1);
-    n=sizeof(buffer);assert(FlacReadHook(context,buffer,&n)==0&&n==0&&!Pop(slot));
-    assert(empty_flac_reads.load()==1&&native_read_timing.count.load()==1);
-    LogTiming();assert(Contains("hook timing")&&Contains("empty_reads=1")&&empty_flac_reads.load()==0);
-    diagnostic_lines.clear();empty_read=false;
-    InterlockedExchange(&history::networking_enabled,0);InterlockedExchange(&history::hook_diagnostics_enabled,0);
-    head=tail=count=0;InterlockedExchange(&dropped,0);unsigned char burst=1;
-    for(unsigned index=0;index<129;++index)
-        FlacEvent(context,AudioEventKind::FlacBytes,&burst,1);
+    assert(diagnostic_lines.empty()&&decoder_timing.count.load()==0&&producer_wait_timing.count.load()==0);
+    head=tail=count=0;ResetCaptureQueueLosses();ResetDecoderInputs();
+    const unsigned char burst=1;
+    const auto owner=reinterpret_cast<uintptr_t>(context);
+    const auto epoch=CaptureEpoch();const auto generation=DecoderInputGeneration(owner,epoch);
+    for(unsigned index=0;index<129;++index)QueueEncoded(owner,&burst,1,Now(),epoch,generation);
     assert(count==129&&dropped==0&&"10x transition bursts must not overflow the compressed queue");
     while(Pop(slot)) {}
     CloseHandle(event);event=nullptr;delete[] queue;queue=nullptr;
@@ -983,18 +913,16 @@ void TimingVerbosity() {
     const auto ticks=uint64_t(frequency.QuadPart);
     InterlockedExchange(&history::networking_enabled,1);InterlockedExchange(&history::hook_diagnostics_enabled,1);
     LogTiming();diagnostic_lines.clear(); // Drain earlier fixtures.
-    native_read_timing.Add(ticks/1000);native_frame_timing.Add(ticks/500);
+    decoder_timing.Add(ticks/500);
     producer_wait_timing.Add(ticks/1000);
     LogTiming();assert(diagnostic_lines.empty()); // Routine sub-threshold timing is silent.
-    native_frame_timing.Add(ticks/1000);
-    double deadline=20;DrainTiming(19,deadline);assert(native_frame_timing.count.load()==1&&deadline==20);
-    DrainTiming(20,deadline);assert(native_frame_timing.count.load()==0&&deadline==30&&diagnostic_lines.empty());
+    decoder_timing.Add(ticks/1000);
+    double deadline=20;DrainTiming(19,deadline);assert(decoder_timing.count.load()==1&&deadline==20);
+    DrainTiming(20,deadline);assert(decoder_timing.count.load()==0&&deadline==30&&diagnostic_lines.empty());
     DrainTiming(21,deadline);assert(deadline==30&&diagnostic_lines.empty());
     producer_wait_timing.Add(ticks/100+1);
     LogTiming();assert(diagnostic_lines.size()==1&&Contains("reason=slow")&&Contains("worst=queue-producer-wait"));
     diagnostic_lines.clear();LogTiming();assert(diagnostic_lines.empty());
-    empty_flac_reads.store(1);LogTiming();
-    assert(diagnostic_lines.size()==1&&Contains("reason=empty-read")&&Contains("empty_reads=1"));
     diagnostic_lines.clear();InterlockedExchange(&history::log_level_value,1);
     LogTiming();assert(diagnostic_lines.empty());
     InterlockedExchange(&history::log_level_value,4);
@@ -1003,25 +931,24 @@ void TimingVerbosity() {
 void BasicModeProfiling() {
     InterlockedExchange(&history::log_level_value,4);
     InterlockedExchange(&history::networking_enabled,0);InterlockedExchange(&history::hook_diagnostics_enabled,0);
-    for(auto* sample:{&native_read_timing,&native_frame_timing,&native_error_timing,&native_init_timing,
-                     &native_ogg_timing,&producer_wait_timing,&producer_hold_timing,&consumer_hold_timing}) {
+    for(auto* sample:{&decoder_timing,&producer_wait_timing,&producer_hold_timing,&consumer_hold_timing}) {
         sample->count.store(0);sample->maximum.store(0);
     }
     {
-        NativeTimer timer(native_read_timing);assert(timer.began==0);timer.Finish();
+        NativeTimer timer(decoder_timing);assert(timer.began==0);timer.Finish();
         QueueGuard guard;assert(guard.began==0&&guard.acquired==0);
     }
-    assert(native_read_timing.count.load()==0&&producer_wait_timing.count.load()==0&&producer_hold_timing.count.load()==0);
+    assert(decoder_timing.count.load()==0&&producer_wait_timing.count.load()==0&&producer_hold_timing.count.load()==0);
     diagnostic_lines.clear();LogTiming();assert(diagnostic_lines.empty());
 }
 void LoggingDisabled() {
     InterlockedExchange(&history::log_level_value,0);
     diagnostic_lines.clear();
     {
-        NativeTimer timer(native_read_timing);assert(timer.began==0);timer.Finish();
+        NativeTimer timer(decoder_timing);assert(timer.began==0);timer.Finish();
         QueueGuard guard;assert(guard.began==0&&guard.acquired==0);
     }
-    assert(native_read_timing.count.load()==0&&producer_wait_timing.count.load()==0);
+    assert(decoder_timing.count.load()==0&&producer_wait_timing.count.load()==0);
     PlaybackDiagnostics playback;Media media;media.title=L"Song";media.playing=true;media.playback_status=4;
     playback.Observe(media,10,1);LogTiming();
     assert(diagnostic_lines.empty()&&!playback.known);
@@ -1587,7 +1514,7 @@ void PrefetchCannotSupplyCurrentIdentity() {
         "unknown current-stream duration cannot make the prefetched source a unique identity match");
 }
 void MatcherToleranceAndLogs() {
-    const auto prior=history::settings;const auto pump=playback_pump_target;playback_pump_target=nullptr;
+    const auto prior=history::settings;const auto pump=playback_identity_available.load();playback_identity_available=false;
     for(unsigned scenario=0;scenario<4;++scenario) {
         history::settings.matcher_time_offset_ms=scenario==1?1000:scenario==2?0:10000;
         history::settings.matcher_duration_ms=scenario==3?100:250;
@@ -1602,14 +1529,14 @@ void MatcherToleranceAndLogs() {
         if(scenario==1)assert(Contains("outside-start-window"));
         if(scenario==3)assert(Contains("duration-mismatch"));
     }
-    history::settings=prior;playback_pump_target=pump;
+    history::settings=prior;playback_identity_available=pump;
 }
 void CalibratedPlaybackBoundarySurvivesIdentityLock() {
     const auto prior_pump=original_playback_pump;const auto prior_decoder_offset=playback_pump_decoder_offset;
     const auto prior_field_offset=playback_id_state_offset.load();const auto prior_queue=queue;const auto prior_event=event;
     const auto prior_head=head,prior_tail=tail,prior_count=count;
     queue=new Slot[capacity];event=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(event);
-    head=tail=count=0;ResetMp3Probes();
+    head=tail=count=0;ResetDecoderInputs();
     constexpr uintptr_t decoder=0x9870;
     std::array<unsigned char,0x100> owner{};std::array<unsigned char,0x200> source{};
     std::array<unsigned char,0x1000> state{};
@@ -1619,7 +1546,7 @@ void CalibratedPlaybackBoundarySurvivesIdentityLock() {
     playback_identity::Instance first{},next{};
     assert(playback_identity::ParseInstance("00112233445566778899aabbccddeeff",first));
     assert(playback_identity::ParseInstance("102132435465768798a9bacbdcedfe0f",next));
-    QueueMp3Playback(decoder,CaptureEpoch(),first.bytes,Now());assert(count==0);
+    QueuePlaybackBoundary(decoder,CaptureEpoch(),first.bytes,Now());assert(count==0);
     memcpy(state.data()+0xa08,next.bytes.data(),next.bytes.size());
     playback_pump_decoder_offset=0x70;playback_id_state_offset=0xa08;
     original_playback_pump=[](void*,void*,void*)->int {
@@ -1632,12 +1559,12 @@ void CalibratedPlaybackBoundarySurvivesIdentityLock() {
     ReleaseSRWLockExclusive(&playback_identity_lock);
     assert(result==17&&error==4321);Slot slot{};assert(Pop(slot)&&slot.kind==AudioEventKind::Mp3Boundary&&!Pop(slot));
     delete[] queue;CloseHandle(event);queue=prior_queue;event=prior_event;head=prior_head;tail=prior_tail;count=prior_count;
-    ResetMp3Probes();original_playback_pump=prior_pump;playback_pump_decoder_offset=prior_decoder_offset;
+    ResetDecoderInputs();original_playback_pump=prior_pump;playback_pump_decoder_offset=prior_decoder_offset;
     playback_id_state_offset=prior_field_offset;
 }
 void CompletedRecordingFallsBackWithoutNativeIdentity() {
-    const auto prior=history::settings;const auto pump=playback_pump_target;
-    playback_pump_target=reinterpret_cast<void*>(0x2000);
+    const auto prior=history::settings;const auto pump=playback_identity_available.load();
+    playback_identity_available=true;
     history::settings.matcher_time_offset_ms=10000;history::settings.matcher_duration_ms=250;
     const char* id="00112233445566778899aabbccddeeff";
     const char* other_id="102132435465768798a9bacbdcedfe0f";
@@ -1704,10 +1631,10 @@ void CompletedRecordingFallsBackWithoutNativeIdentity() {
             const auto reserved=saved.reserved;saved.capture.reset();publishing_reserved.fetch_sub(reserved);
         }
     }
-    ResetPlaybackIdentityBridge();history::settings=prior;playback_pump_target=pump;
+    ResetPlaybackIdentityBridge();history::settings=prior;playback_identity_available=pump;
 }
 void RetirementCannotManufactureMatch() {
-    const auto prior=history::settings;const auto pump=playback_pump_target;playback_pump_target=nullptr;
+    const auto prior=history::settings;const auto pump=playback_identity_available.load();playback_identity_available=false;
     history::settings.matcher_max_queue=5;
     for(bool archive:{false,true})for(bool incomplete:{false,true})for(unsigned collection=0;collection<3;++collection) {
         history::settings.save_unmatched=archive;
@@ -1738,10 +1665,10 @@ void RetirementCannotManufactureMatch() {
         AssociateRetainedRecordings(buffers);
         assert(!buffers.ready[0]->association&&"removing an ambiguous competitor cannot create matching evidence");
     }
-    history::settings=prior;playback_pump_target=pump;
+    history::settings=prior;playback_identity_available=pump;
 }
 void RetiredMetadataCannotManufactureMatch() {
-    const auto prior=history::settings;const auto pump=playback_pump_target;playback_pump_target=nullptr;
+    const auto prior=history::settings;const auto pump=playback_identity_available.load();playback_identity_available=false;
     history::settings.matcher_max_queue=5;history::settings.save_unmatched=false;
     CaptureBuffers buffers;Media current;
     ObserveRecordingMetadata(RecordingMedia("candidate-a",1),buffers,current,100);
@@ -1759,10 +1686,10 @@ void RetiredMetadataCannotManufactureMatch() {
     for(unsigned i=0;i<32;++i)evidence.RememberCapture({i+2,1000.0+i,2});
     assert(evidence.BlocksMetadata(100,2,10000,250)&&"overflow must preserve unknown competitor coverage");
     assert(!evidence.BlocksMetadata(120,2,10000,250)&&"overflow must not poison provably later windows");
-    history::settings=prior;playback_pump_target=pump;
+    history::settings=prior;playback_identity_available=pump;
 }
 void MatcherSnapshotDeltas() {
-    const auto pump=playback_pump_target;playback_pump_target=nullptr;
+    const auto pump=playback_identity_available.load();playback_identity_available=false;
     CaptureBuffers buffers;Media current;
     ObserveRecordingMetadata(RecordingMedia("far-away",1),buffers,current,500);
     auto capture=CompleteOggCapture(100,101);capture->capture_token=800;
@@ -1784,11 +1711,11 @@ void MatcherSnapshotDeltas() {
     diagnostic_lines.clear();EmitMatcherSnapshot(*buffers.ready[0],MatcherReason::RetiredInvalid);
     assert(Contains("mode=full")&&Contains("matcher_terminal reason=retired-invalid")&&
         Contains("matcher_candidate")&&Contains("outside-start-window"));
-    playback_pump_target=pump;
+    playback_identity_available=pump;
 }
 void MatcherCandidateInventory() {
     MatcherSnapshotDeltas();
-    const auto prior=history::settings;const auto pump=playback_pump_target;playback_pump_target=nullptr;
+    const auto prior=history::settings;const auto pump=playback_identity_available.load();playback_identity_available=false;
     CaptureBuffers buffers;Media current;
     const auto assigned=ObserveRecordingMetadata(RecordingMedia("assigned",1),buffers,current,100);
     buffers.history.MarkAssigned(assigned);
@@ -1833,10 +1760,10 @@ void MatcherCandidateInventory() {
     assert(buffers.ready.empty()&&Contains("matcher_terminal")&&Contains("save-unmatched-disabled"));
     for(const auto& line:diagnostic_lines)
         assert(line.size()<768&&line.find("spotify:track:")==std::string::npos&&line.find("far-away")==std::string::npos);
-    history::settings=prior;playback_pump_target=pump;
+    history::settings=prior;playback_identity_available=pump;
 }
 void LateDurationContradictionStaysRejected() {
-    const auto prior=history::settings;const auto pump=playback_pump_target;playback_pump_target=nullptr;
+    const auto prior=history::settings;const auto pump=playback_identity_available.load();playback_identity_available=false;
     history::settings.matcher_duration_ms=250;history::settings.matcher_max_queue=5;
     CaptureBuffers buffers;Media current;auto media=RecordingMedia("late-duration",1.2);
     ObserveRecordingMetadata(media,buffers,current,100);
@@ -1850,19 +1777,18 @@ void LateDurationContradictionStaysRejected() {
     assert(Contains("decision=duration-mismatch")&&Contains("duration_delta_ms=-1000"));
     const auto first=diagnostic_lines.size();ScheduleStreamPublications(buffers,0,103);
     assert(diagnostic_lines.size()==first&&"a rejected weak association cannot oscillate back to matched in diagnostics");
-    history::settings=prior;playback_pump_target=pump;
+    history::settings=prior;playback_identity_available=pump;
 }
 void NativeIdentityUsesRecordingLifetime() {
-    const auto prior_sink=decoded_sink_target,prior_pump=playback_pump_target;
-    const auto prior_layout=decoder_ownership_layout;const auto prior_available=decoder_ownership_layout_available;
-    decoded_sink_target=reinterpret_cast<void*>(0x1000);playback_pump_target=reinterpret_cast<void*>(0x2000);
-    decoder_ownership_layout={};decoder_ownership_layout.ogg_capture_to_decoder=-136;decoder_ownership_layout_available=true;
+    const auto prior_sink=decoded_sink_target;const auto prior_pump=playback_identity_available.load();
+    decoded_sink_target=reinterpret_cast<void*>(0x1000);playback_identity_available=true;
+    constexpr uintptr_t decoder=0x8800;
     const char* a="00112233445566778899aabbccddeeff";
     const char* b="102132435465768798a9bacbdcedfe0f";
     const auto observe=[&](const char* id,double time,uint64_t sequence) {
         std::array<uint8_t,32> field{};std::fill(field.begin(),field.end(),0x77);
         for(unsigned i=0;i<16;++i)field[8+i]=uint8_t((HexNibble(id[i*2])<<4)|HexNibble(id[i*2+1]));
-        playback_identity_bridge.Observe(0x9000,0x8800,0,sequence,field.data(),field.size(),
+        playback_identity_bridge.Observe(0x9000,decoder,0,sequence,field.data(),field.size(),
             playback_identity::SnapshotRole::PlayerPlaybackId,time);
         assert(playback_identity_bridge.TakeObservation().has_value());
     };
@@ -1871,15 +1797,15 @@ void NativeIdentityUsesRecordingLifetime() {
         CaptureBuffers buffers;buffers.ownership_tracker=&tracker;
         if(old_exists) {
             auto old=CompleteOggCapture(100,100.3);
-            BeginCaptureOwnership(*old,buffers,ownership::DecoderCodec::Ogg,0x8888,42,100,0,1);
-            ownership::DecodedActivity output{};output.owner=0x8800;output.first=output.last=100.2;
+            BeginCaptureOwnership(*old,buffers,ownership::DecoderCodec::Ogg,decoder,42,100,0,1);
+            ownership::DecodedActivity output{};output.owner=decoder;output.first=output.last=100.2;
             output.calls=1;output.produced_floats=2048;output.sequence=2;tracker.ObserveDecoded(output);
             tracker.CompleteCapture(old->capture_token,100.3,3);buffers.ready.push_back(std::move(old));
         }
         observe(a,100.1,1);
         auto newer=CompleteOggCapture(200,200.3);
-        BeginCaptureOwnership(*newer,buffers,ownership::DecoderCodec::Ogg,0x8888,42,200,0,4);
-        ownership::DecodedActivity output{};output.owner=0x8800;output.first=output.last=200.2;
+        BeginCaptureOwnership(*newer,buffers,ownership::DecoderCodec::Ogg,decoder,42,200,0,4);
+        ownership::DecodedActivity output{};output.owner=decoder;output.first=output.last=200.2;
         output.calls=1;output.produced_floats=2048;output.sequence=5;tracker.ObserveDecoded(output);
         tracker.CompleteCapture(newer->capture_token,200.3,6);buffers.ready.push_back(std::move(newer));
         buffers.retired_evidence.RememberCapture({999,200,1});
@@ -1900,14 +1826,14 @@ void NativeIdentityUsesRecordingLifetime() {
         observe(a,199.9,1);
         auto ongoing=std::make_unique<Capture>();ongoing->born=200;
         ongoing->stream.rate=44100;ongoing->stream.channels=2;ongoing->stream.active=true;
-        BeginCaptureOwnership(*ongoing,buffers,ownership::DecoderCodec::Ogg,0x8888,42,200,0,4);
-        ownership::DecodedActivity output{};output.owner=0x8800;output.first=output.last=200.2;
+        BeginCaptureOwnership(*ongoing,buffers,ownership::DecoderCodec::Ogg,decoder,42,200,0,4);
+        ownership::DecodedActivity output{};output.owner=decoder;output.first=output.last=200.2;
         output.calls=1;output.produced_floats=2048;output.sequence=5;tracker.ObserveDecoded(output);
-        buffers.ogg_active[{0x8888,42}]=std::move(ongoing);
+        buffers.ogg_active[{decoder,42}]=std::move(ongoing);
         ObserveRecordingMetadata(RecordingMedia(a,1),buffers,current,201);
         std::array<uint8_t,32> field{};std::fill(field.begin(),field.end(),0x77);
         for(unsigned i=0;i<16;++i)field[8+i]=uint8_t((HexNibble(a[i*2])<<4)|HexNibble(a[i*2+1]));
-        playback_identity_bridge.Observe(0x9000,0x8800,0,2,field.data(),field.size(),
+        playback_identity_bridge.Observe(0x9000,decoder,0,2,field.data(),field.size(),
             playback_identity::SnapshotRole::PlayerPlaybackId,201.1,200);
         AssociateRetainedRecordings(buffers);
         assert(buffers.ogg_active.begin()->second->association&&
@@ -1921,13 +1847,13 @@ void NativeIdentityUsesRecordingLifetime() {
         ObserveRecordingMetadata(RecordingMedia(a,same_duration?1:5),buffers,current,100);
         observe(a,100.1,1);
         auto newer=CompleteOggCapture(200,200.3);
-        BeginCaptureOwnership(*newer,buffers,ownership::DecoderCodec::Ogg,0x8888,42,200,0,4);
-        ownership::DecodedActivity output{};output.owner=0x8800;output.first=output.last=200.2;
+        BeginCaptureOwnership(*newer,buffers,ownership::DecoderCodec::Ogg,decoder,42,200,0,4);
+        ownership::DecodedActivity output{};output.owner=decoder;output.first=output.last=200.2;
         output.calls=1;output.produced_floats=2048;output.sequence=5;tracker.ObserveDecoded(output);
         tracker.CompleteCapture(newer->capture_token,200.3,6);buffers.ready.push_back(std::move(newer));
         std::array<uint8_t,32> inherited{};std::fill(inherited.begin(),inherited.end(),0x77);
         for(unsigned i=0;i<16;++i)inherited[8+i]=uint8_t((HexNibble(a[i*2])<<4)|HexNibble(a[i*2+1]));
-        playback_identity_bridge.Observe(0x9000,0x8800,0,2,inherited.data(),inherited.size(),
+        playback_identity_bridge.Observe(0x9000,decoder,0,2,inherited.data(),inherited.size(),
             playback_identity::SnapshotRole::PlayerPlaybackId,201,200);
         AssociateRetainedRecordings(buffers);
         assert(bool(buffers.ready.back()->association)==same_duration&&
@@ -1948,14 +1874,11 @@ void NativeIdentityUsesRecordingLifetime() {
     assert(buffers.history.Current()->metadata.generation==generation&&
         "resuming an existing record must retain the current metadata generation");
     ResetPlaybackIdentityBridge();
-    decoded_sink_target=prior_sink;playback_pump_target=prior_pump;
-    decoder_ownership_layout=prior_layout;decoder_ownership_layout_available=prior_available;
+    decoded_sink_target=prior_sink;playback_identity_available=prior_pump;
 }
 void RestartedFlacKeepsMetadataClaim() {
-    const auto old_sink=decoded_sink_target;const auto old_layout=decoder_ownership_layout;
-    const auto old_available=decoder_ownership_layout_available;
+    const auto old_sink=decoded_sink_target;
     decoded_sink_target=reinterpret_cast<void*>(0x1000);
-    decoder_ownership_layout={};decoder_ownership_layout_available=true;
     auto source=recording_fixture::fixture();source[25]=32;
     const std::vector<uint8_t> first(source.begin()+42,source.end());auto second=first;
     second[4]=1;second[6]=uint8_t(recording_fixture::crc(std::vector<uint8_t>(second.begin(),second.begin()+6),8,7));
@@ -2004,7 +1927,7 @@ void RestartedFlacKeepsMetadataClaim() {
     ScheduleStreamPublications(buffers,0,slot.time);SaveJob job;
     assert(saves.Pop(job)&&!job.unmatched&&job.heard.generation==generation&&buffers.ready.empty());
     job.capture.reset();job.metadata_counter.Reset();publishing_reserved.fetch_sub(job.reserved);
-    decoded_sink_target=old_sink;decoder_ownership_layout=old_layout;decoder_ownership_layout_available=old_available;
+    decoded_sink_target=old_sink;
     std::puts("PASS: repeated FLAC restarts retain the exact metadata claim and queue one named recording");
 }
 void ReleaseAuditHonorsBudget() {
@@ -2115,7 +2038,7 @@ void CapturePopCopiesOccupiedBytes() {
         head=tail=capacity-1; // Reuse the same slot and cross the ring boundary.
         auto& input=queue[tail];std::memset(&input,0xa5,sizeof(input));
         input.context=0x1234;input.length=length;input.time=123.5;input.kind=AudioEventKind::FlacBytes;
-        input.epoch=17;input.input_length=65432;input.sequence=71;input.mp3_generation=9;
+        input.epoch=17;input.input_length=65432;input.sequence=71;input.input_generation=9;
         input.format=3;input.capture=true;input.error_source=FlacErrorSource::ReadCallback;
         input.requested=70000;input.returned=length;
         for(unsigned i=0;i<length;++i)input.bytes[i]=uint8_t(i);

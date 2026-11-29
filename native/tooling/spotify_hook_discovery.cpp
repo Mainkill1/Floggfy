@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <limits>
 
 namespace spotify {
 namespace {
@@ -11,97 +10,12 @@ constexpr std::uint32_t kExecutable = 0x20000000;
 constexpr std::size_t kSectionSize = 40;
 constexpr std::size_t kRuntimeFunctionSize = 12;
 
-constexpr std::uint8_t kOggPageSeek[] = {
-    0x0f,0xb6,0x47,0x1a,0x8d,0x48,0x1b,0x3b,0xe9,0x0f,0x8c,0x1e,0x01,
-    0x00,0x00,0x33,0xd2,0x85,0xc0,0x74,0x20,0x44,0x8b,0x43,0x1c,
-};
-constexpr std::uint8_t kFormatSniff[] = {
-    0x48,0x89,0x55,0x88,0x4c,0x8b,0xf9,0xc7,0x44,0x24,0x3c,0x4f,0x67,
-    0x67,0x53,0xc7,0x44,0x24,0x40,0x53,0x70,0x41,0x43,0x66,0xc7,0x44,
-    0x24,0x38,0x49,0x44,0xc6,0x44,0x24,0x3a,0x33,0xc7,0x44,0x24,0x44,
-    0x66,0x74,0x79,0x70,0xc7,0x44,0x24,0x48,0x66,0x4c,0x61,0x43,0xc7,
-    0x44,0x24,0x4c,0x52,0x49,0x46,0x46,0xc7,0x44,0x24,0x50,0x57,0x41,
-    0x56,0x45,
-};
-constexpr std::uint8_t kFlacInit[] = {
-    0x48,0x8b,0x57,0x20,0x48,0x89,0x47,0x20,0x48,0x85,0xd2,0x74,0x0a,
-    0x48,0x8b,0x47,0x18,0x48,0x8b,0xcf,0xff,
-};
-constexpr std::uint8_t kFlacRead[] = {
-    0x4c,0x8d,0x41,0x10,0x40,0x38,0x79,0x38,0x74,0x09,0x49,0x8b,0x48,
-    0x08,0x49,0x2b,0x08,0xeb,0x1e,0x49,0x8b,0x48,0x20,0x49,0x3b,0x48,
-    0x18,0x72,0x06,0x49,0x2b,0x48,0x18,
-};
-constexpr std::uint8_t kFlacFrame[] = {
-    0x83,0x7a,0x08,0x02,0x75,0x64,0x48,0x39,0x41,0x08,0x74,0x5e,0x49,
-    0x39,0x00,0x74,0x59,0x49,0x39,0x40,0x08,0x74,0x53,0x83,0x7a,0x10,
-    0x10,0x74,0x06,0x83,0x7a,0x10,0x18,0x75,0x47,
-};
-constexpr std::uint8_t kFlacError[] = {
-    0x48,0x8b,0xd9,0x48,0x63,0xfa,0x75,0x2b,0x85,0xd2,0x75,0x27,
-};
-
 struct Pattern {
-    TargetKind kind;
     const std::uint8_t* bytes;
     std::size_t size;
     std::uint32_t minimum_function_size;
     std::uint32_t maximum_function_size;
 };
-
-constexpr Pattern kPatterns[] = {
-    {TargetKind::OggPageSeek, kOggPageSeek, sizeof(kOggPageSeek), 0x140, 0x300},
-    {TargetKind::FormatSniff, kFormatSniff, sizeof(kFormatSniff), 0x800, 0x1000},
-    {TargetKind::FlacInit, kFlacInit, sizeof(kFlacInit), 0x180, 0x400},
-    {TargetKind::FlacRead, kFlacRead, sizeof(kFlacRead), 0xa0, 0x200},
-    {TargetKind::FlacFrame, kFlacFrame, sizeof(kFlacFrame), 0x80, 0x200},
-    {TargetKind::FlacError, kFlacError, sizeof(kFlacError), 0x60, 0x200},
-};
-
-// Spotify 1.3.11 rebuilt the same codec functions with different register
-// allocation and stack slots. Keep the prior anchors for older clients, then
-// try these independently audited anchors. FindTarget still resolves the
-// containing .pdata entry and Consistent still validates the complete layout.
-constexpr std::uint8_t kCurrentOggPageSeek[] = {
-    0x0f,0xb6,0x47,0x1a,0x8d,0x50,0x1b,0x3b,0xea,0x0f,0x8c,0x20,0x01,
-    0x00,0x00,0x45,0x33,0xc0,0x84,0xc0,0x74,0x1f,0x44,0x8b,0x4b,0x1c,
-};
-constexpr std::uint8_t kCurrentFormatSniff[] = {
-    0xc7,0x44,0x24,0x34,0x4f,0x67,0x67,0x53,0xc7,0x44,0x24,0x38,0x53,
-    0x70,0x41,0x43,0x66,0xc7,0x44,0x24,0x30,0x49,0x44,0xc6,0x44,0x24,
-    0x32,0x33,0xc7,0x44,0x24,0x3c,0x66,0x74,0x79,0x70,0xc7,0x44,0x24,
-    0x40,0x66,0x4c,0x61,0x43,0xc7,0x44,0x24,0x44,0x52,0x49,0x46,0x46,
-    0xc7,0x44,0x24,0x48,0x57,0x41,0x56,0x45,
-};
-constexpr std::uint8_t kCurrentFlacInit[] = {
-    0x48,0x8b,0x96,0xd8,0x00,0x00,0x00,0x48,0x89,0x86,0xd8,0x00,0x00,
-    0x00,0x48,0x85,0xd2,0x74,0x0a,0x48,0x8b,0xcf,0xff,0x96,0xd0,0x00,
-    0x00,0x00,
-};
-constexpr std::uint8_t kCurrentFlacRead[] = {
-    0x4c,0x8d,0x41,0x10,0x45,0x84,0xc9,0x74,0x09,0x48,0x8b,0x49,0x18,
-    0x49,0x2b,0x08,0xeb,0x1b,0x48,0x8b,0x49,0x30,0x48,0x3b,0x0a,0x72,
-    0x05,0x48,0x2b,0x0a,
-};
-constexpr std::uint8_t kCurrentFlacFrame[] = {
-    0x48,0x8b,0xf9,0x38,0x81,0xb1,0x00,0x00,0x00,0x75,0x72,0x38,0x81,
-    0x84,0x00,0x00,0x00,0x74,0x6a,0x83,0x7a,0x08,0x02,0x75,0x64,0x48,
-    0x39,0x41,0x08,0x74,0x5e,0x49,0x39,0x00,0x74,0x59,0x49,0x39,0x40,
-    0x08,
-};
-constexpr std::uint8_t kCurrentFlacError[] = {
-    0x0f,0xb6,0x81,0xb0,0x00,0x00,0x00,0x48,0x8b,0xd9,0x48,0x63,0xfa,
-    0x0b,0xc7,0x75,0x25,
-};
-constexpr Pattern kCurrentPatterns[] = {
-    {TargetKind::OggPageSeek, kCurrentOggPageSeek, sizeof(kCurrentOggPageSeek), 0x140, 0x300},
-    {TargetKind::FormatSniff, kCurrentFormatSniff, sizeof(kCurrentFormatSniff), 0x800, 0x1000},
-    {TargetKind::FlacInit, kCurrentFlacInit, sizeof(kCurrentFlacInit), 0x180, 0x400},
-    {TargetKind::FlacRead, kCurrentFlacRead, sizeof(kCurrentFlacRead), 0xa0, 0x200},
-    {TargetKind::FlacFrame, kCurrentFlacFrame, sizeof(kCurrentFlacFrame), 0x80, 0x200},
-    {TargetKind::FlacError, kCurrentFlacError, sizeof(kCurrentFlacError), 0x60, 0x200},
-};
-static_assert(std::size(kPatterns) == std::size(kCurrentPatterns));
 
 template<class T>
 bool Read(const std::uint8_t* image, std::size_t size, std::size_t offset,
@@ -195,7 +109,7 @@ bool RuntimeFunction(const Image& image, std::uint32_t instruction,
 }
 
 DiscoveryResult FindTarget(const Image& image, const Pattern& pattern,
-                           HookTarget& target) noexcept {
+                           std::uint32_t& target) noexcept {
     std::uint32_t function = 0;
     bool found = false;
     for (std::uint16_t index = 0; index < image.section_count; ++index) {
@@ -235,13 +149,13 @@ DiscoveryResult FindTarget(const Image& image, const Pattern& pattern,
         }
     }
     if (!found) return DiscoveryResult::MissingTarget;
-    target = HookTarget{pattern.kind, function};
+    target = function;
     return DiscoveryResult::Found;
 }
 
 DiscoveryResult FindAlternativeTarget(const Image& image,const Pattern& legacy,
-                                      const Pattern& current,HookTarget& target) noexcept {
-    HookTarget first{},second{};
+                                      const Pattern& current,std::uint32_t& target) noexcept {
+    std::uint32_t first=0,second=0;
     const auto legacy_result=FindTarget(image,legacy,first);
     if(legacy_result!=DiscoveryResult::Found&&legacy_result!=DiscoveryResult::MissingTarget)
         return legacy_result;
@@ -249,172 +163,13 @@ DiscoveryResult FindAlternativeTarget(const Image& image,const Pattern& legacy,
     if(current_result!=DiscoveryResult::Found&&current_result!=DiscoveryResult::MissingTarget)
         return current_result;
     if(legacy_result==DiscoveryResult::Found&&current_result==DiscoveryResult::Found&&
-       first.rva!=second.rva)return DiscoveryResult::AmbiguousTarget;
+       first!=second)return DiscoveryResult::AmbiguousTarget;
     if(legacy_result==DiscoveryResult::Found){target=first;return DiscoveryResult::Found;}
     if(current_result==DiscoveryResult::Found){target=second;return DiscoveryResult::Found;}
     return DiscoveryResult::MissingTarget;
 }
 
-bool Gap(std::uint32_t lower, std::uint32_t upper,
-         std::uint32_t minimum, std::uint32_t maximum) noexcept {
-    return upper > lower && upper - lower >= minimum && upper - lower <= maximum;
-}
-
-bool Consistent(const HookTargets& targets) noexcept {
-    const auto error = TargetRva(targets, TargetKind::FlacError);
-    const auto init = TargetRva(targets, TargetKind::FlacInit);
-    const auto read = TargetRva(targets, TargetKind::FlacRead);
-    const auto frame = TargetRva(targets, TargetKind::FlacFrame);
-    const auto sniff = TargetRva(targets, TargetKind::FormatSniff);
-    const auto ogg = TargetRva(targets, TargetKind::OggPageSeek);
-    return Gap(error, init, 0x400, 0x800) &&
-           Gap(init, read, 0x500, 0xa00) &&
-           Gap(read, frame, 0x200, 0x600) &&
-           Gap(frame, sniff, 0x3000, 0x10000) &&
-           Gap(sniff, ogg, 0x10000, 0x40000);
-}
-
-bool DirectBranch(const Image& image,std::uint32_t at,std::uint8_t opcode,
-                  std::uint32_t& target) noexcept {
-    std::int32_t displacement=0;
-    if(!Range(image.image_size,at,5)||image.base[at]!=opcode||
-       !Read(image.base,image.image_size,at+1,displacement))return false;
-    const auto destination=std::int64_t(at)+5+displacement;
-    if(destination<0||destination>=image.image_size)return false;
-    target=std::uint32_t(destination);return true;
-}
-
-bool PointerRva(const Image& image,std::size_t at,std::uint32_t& rva) noexcept {
-    std::uint64_t pointer=0;
-    if(!Read(image.base,image.available,at,pointer))return false;
-    const auto base=reinterpret_cast<std::uintptr_t>(image.base);
-    if(pointer<base||pointer-base>=image.image_size)return false;
-    rva=std::uint32_t(pointer-base);return true;
-}
-
-DiscoveryResult UniqueVtableSlot(const Image& image,unsigned slot,std::uint32_t target,
-                                 std::uint32_t& table) noexcept {
-    bool found=false;table=0;const auto base=reinterpret_cast<std::uintptr_t>(image.base);
-    for(std::uint16_t index=0;index<image.section_count;++index) {
-        const auto section=image.sections+std::size_t(index)*kSectionSize;
-        std::uint32_t virtual_size=0,virtual_address=0,raw_size=0,flags=0;
-        if(!Read(image.base,image.available,section+8,virtual_size)||
-           !Read(image.base,image.available,section+12,virtual_address)||
-           !Read(image.base,image.available,section+16,raw_size)||
-           !Read(image.base,image.available,section+36,flags))return DiscoveryResult::InvalidImage;
-        if((flags&kExecutable)||virtual_address>=image.image_size)continue;
-        const auto extent=std::min<std::size_t>(std::max(virtual_size,raw_size),image.image_size-virtual_address);
-        const auto bytes=(std::size_t(slot)+1)*sizeof(std::uint64_t);
-        if(extent<bytes)continue;
-        for(std::size_t offset=0;offset+bytes<=extent;offset+=alignof(std::uint64_t)) {
-            std::uint64_t pointer=0;
-            if(!Read(image.base,image.available,virtual_address+offset+slot*8,pointer))
-                return DiscoveryResult::InvalidImage;
-            if(pointer!=base+target)continue;
-            const auto candidate=virtual_address+std::uint32_t(offset);
-            if(found&&table!=candidate)return DiscoveryResult::AmbiguousTarget;
-            found=true;table=candidate;
-        }
-    }
-    return found?DiscoveryResult::Found:DiscoveryResult::MissingTarget;
-}
-
-bool UniqueContextThunk(const Image& image,const std::uint8_t move[3],
-                        std::uint32_t target) noexcept {
-    unsigned found=0;
-    for(std::uint16_t index=0;index<image.section_count;++index) {
-        const auto section=image.sections+std::size_t(index)*kSectionSize;
-        std::uint32_t virtual_size=0,virtual_address=0,raw_size=0,flags=0;
-        if(!Read(image.base,image.available,section+8,virtual_size)||
-           !Read(image.base,image.available,section+12,virtual_address)||
-           !Read(image.base,image.available,section+16,raw_size)||
-           !Read(image.base,image.available,section+36,flags))return false;
-        if(!(flags&kExecutable)||virtual_address>=image.image_size)continue;
-        const auto extent=std::min<std::size_t>(std::max(virtual_size,raw_size),image.image_size-virtual_address);
-        for(std::size_t offset=0;offset+8<=extent;++offset) {
-            const auto at=virtual_address+std::uint32_t(offset);
-            if(std::memcmp(image.base+at,move,3)||image.base[at+3]!=0xe9)continue;
-            std::uint32_t destination=0;
-            if(DirectBranch(image,at+3,0xe9,destination)&&destination==target)++found;
-        }
-    }
-    return found==1;
-}
-
 } // namespace
-
-DiscoveryResult DiscoverHookTargets(const std::uint8_t* mapped_image,
-                                    std::size_t available,
-                                    HookTargets& targets) noexcept {
-    targets = {};
-    Image image{};
-    if (!ParseImage(mapped_image, available, image))
-        return DiscoveryResult::InvalidImage;
-    for (std::size_t index = 0; index < std::size(kPatterns); ++index) {
-        const auto result=FindAlternativeTarget(image,kPatterns[index],kCurrentPatterns[index],
-                                                targets.entries[index]);
-        if (result != DiscoveryResult::Found) {
-            targets = {};
-            return result;
-        }
-    }
-    if (!Consistent(targets)) {
-        targets = {};
-        return DiscoveryResult::InconsistentLayout;
-    }
-    return DiscoveryResult::Found;
-}
-
-std::uint32_t TargetRva(const HookTargets& targets, TargetKind kind) noexcept {
-    for (const auto& target : targets.entries)
-        if (target.kind == kind) return target.rva;
-    return 0;
-}
-
-DiscoveryResult DiscoverAacHookTargets(const std::uint8_t* mapped_image,
-    std::size_t available,AacHookTargets& targets) noexcept {
-    targets={};Image image{};
-    if(!ParseImage(mapped_image,available,image))return DiscoveryResult::InvalidImage;
-    // SpacReader constructor and incremental compressed-input method. Resolve
-    // function starts through x64 unwind metadata, then cross-check the vtable.
-    static constexpr std::uint8_t initialize[]={
-        0x66,0x89,0xb7,0x38,0x01,0x00,0x00,0x88,0x9f,0x3a,0x01,0x00,0x00,
-        0x40,0x88,0xb7,0x3b,0x01,0x00,0x00};
-    static constexpr std::uint8_t push[]={
-        0x4c,0x8b,0xea,0x48,0x8b,0xf9,0x4d,0x8b,0x38,0x4d,0x8b,0x60,0x08,
-        0x4d,0x03,0xe7,0x45,0x33,0xf6,0x83,0xce,0xff,0x44,0x39,0x77,0x58};
-    HookTarget ctor{},feed{};
-    auto result=FindTarget(image,{TargetKind::AacInitialize,initialize,sizeof(initialize),0xc0,0x180},ctor);
-    if(result!=DiscoveryResult::Found)return result;
-    static constexpr std::uint8_t current_push[]={
-        0x4c,0x8b,0xea,0x48,0x8b,0xf9,0x4d,0x8b,0x38,0x4d,0x8b,0x60,0x08,
-        0x4d,0x03,0xe7,0x4c,0x8d,0x71,0x20,0x33,0xf6,0x39,0x77,0x58};
-    result=FindAlternativeTarget(image,
-        {TargetKind::AacPush,push,sizeof(push),0x400,0x650},
-        {TargetKind::AacPush,current_push,sizeof(current_push),0x400,0x650},feed);
-    if(result!=DiscoveryResult::Found)return result;
-    // Audited constructor prefix: lea rax,[rip+vtable]; mov [rcx],rax.
-    const std::uint8_t lea[]={0x48,0x8d,0x05};
-    const std::uint8_t store[]={0x48,0x89,0x01};
-    if(!Range(available,ctor.rva+0x14,10) ||
-       std::memcmp(mapped_image+ctor.rva+0x14,lea,sizeof(lea)) ||
-       std::memcmp(mapped_image+ctor.rva+0x1b,store,sizeof(store)))return DiscoveryResult::InconsistentLayout;
-    std::int32_t relative=0;
-    if(!Read(mapped_image,available,ctor.rva+0x17,relative))return DiscoveryResult::InvalidImage;
-    const auto table=std::int64_t(ctor.rva)+0x1b+relative;
-    if(table<0 || !Range(image.image_size,std::size_t(table),24))return DiscoveryResult::InconsistentLayout;
-    std::uint64_t destroy_pointer=0,push_pointer=0;
-    if(!Read(mapped_image,available,std::size_t(table),destroy_pointer) ||
-       !Read(mapped_image,available,std::size_t(table)+16,push_pointer))return DiscoveryResult::InvalidImage;
-    const auto base=reinterpret_cast<std::uintptr_t>(mapped_image);
-    if(push_pointer!=base+feed.rva || destroy_pointer<base || destroy_pointer-base>=image.image_size)
-        return DiscoveryResult::InconsistentLayout;
-    const auto destroy=std::uint32_t(destroy_pointer-base);
-    std::uint32_t begin=0,end=0;
-    if(!RuntimeFunction(image,destroy,1,begin,end) || begin!=destroy || end-begin<0x20 || end-begin>0x100)
-        return DiscoveryResult::InconsistentLayout;
-    targets={ctor.rva,feed.rva,destroy};return DiscoveryResult::Found;
-}
 
 DiscoveryResult DiscoverDecodedOutputTarget(const std::uint8_t* mapped_image,
     std::size_t available,DecodedOutputTarget& target) noexcept {
@@ -442,35 +197,35 @@ DiscoveryResult DiscoverDecodedOutputTarget(const std::uint8_t* mapped_image,
     static constexpr std::uint8_t current_decode[]={
         0x41,0xff,0x52,0x08,0x48,0x8b,0x4c,0x24,0x50,0x48,0x29,0x4b,
         0x08,0x48,0x8d,0x04,0x8d,0x00,0x00,0x00,0x00};
-    HookTarget found{};
-    const Pattern legacy_pattern{TargetKind::DecodedOutput,prefix,sizeof(prefix),0x80,0xa0};
-    const Pattern current_pattern{TargetKind::DecodedOutput,current_prefix,sizeof(current_prefix),0x80,0xa0};
+    std::uint32_t found=0;
+    const Pattern legacy_pattern{prefix,sizeof(prefix),0x80,0xa0};
+    const Pattern current_pattern{current_prefix,sizeof(current_prefix),0x80,0xa0};
     const auto result=FindAlternativeTarget(image,legacy_pattern,current_pattern,found);
     if(result!=DiscoveryResult::Found)return result;
-    const bool current=Range(image.image_size,found.rva,sizeof(current_prefix))&&
-        !std::memcmp(image.base+found.rva,current_prefix,sizeof(current_prefix));
+    const bool current=Range(image.image_size,found,sizeof(current_prefix))&&
+        !std::memcmp(image.base+found,current_prefix,sizeof(current_prefix));
     const auto decode_offset=current?0x4a:0x4e;
     const auto finish_offset=current?0x5f:0x62;
     const auto* decode_bytes=current?current_decode:decode;
     const auto decode_size=current?sizeof(current_decode):sizeof(decode);
-    if(!Range(image.image_size,found.rva,current?sizeof(current_prefix):sizeof(prefix))||
-       std::memcmp(image.base+found.rva,current?current_prefix:prefix,
+    if(!Range(image.image_size,found,current?sizeof(current_prefix):sizeof(prefix))||
+       std::memcmp(image.base+found,current?current_prefix:prefix,
                    current?sizeof(current_prefix):sizeof(prefix))||
-       !Range(image.image_size,found.rva+decode_offset,decode_size)||
-       std::memcmp(image.base+found.rva+decode_offset,decode_bytes,decode_size)||
-       !Range(image.image_size,found.rva+finish_offset,sizeof(finish))||
-       std::memcmp(image.base+found.rva+finish_offset,finish,sizeof(finish)))
+       !Range(image.image_size,found+decode_offset,decode_size)||
+       std::memcmp(image.base+found+decode_offset,decode_bytes,decode_size)||
+       !Range(image.image_size,found+finish_offset,sizeof(finish))||
+       std::memcmp(image.base+found+finish_offset,finish,sizeof(finish)))
         return DiscoveryResult::InconsistentLayout;
     // Validate the owning playback pump's stereo-frame accounting and direct
     // dispatcher call. Float counts are divided by two before frame accounting.
     static constexpr std::uint8_t stereo[]={0x48,0x8b,0x53,0x20,0x48,0xd1,0xea,0x48,0x8b,0x01,0xff,0x90,0xc8,0x00,0x00,0x00};
     static constexpr std::uint8_t current_stereo[]={0x48,0x8b,0x57,0x20,0x48,0xd1,0xea,0x48,0x8b,0x01,0xff,0x90,0xc8,0x00,0x00,0x00};
-    HookTarget caller{};
+    std::uint32_t caller=0;
     const auto caller_result=FindAlternativeTarget(image,
-        {TargetKind::DecodedOutput,stereo,sizeof(stereo),0x600,0x800},
-        {TargetKind::DecodedOutput,current_stereo,sizeof(current_stereo),0x600,0x800},caller);
+        {stereo,sizeof(stereo),0x600,0x800},
+        {current_stereo,sizeof(current_stereo),0x600,0x800},caller);
     if(caller_result!=DiscoveryResult::Found)return caller_result;
-    const auto call=caller.rva+(current?0x29f:0x2c9);
+    const auto call=caller+(current?0x29f:0x2c9);
     const auto stereo_offset=current?0x455:0x48c;
     std::int32_t relative=0;
     std::int8_t decoder_offset=0;
@@ -480,140 +235,11 @@ DiscoveryResult DiscoverDecodedOutputTarget(const std::uint8_t* mapped_image,
        !Read(image.base,image.image_size,call-1,decoder_offset)||decoder_offset<=0||
        !Range(image.image_size,call,5)||image.base[call]!=0xe8||
        !Read(image.base,image.image_size,call+1,relative)||
-       std::int64_t(call)+5+relative!=found.rva||
-       !Range(image.image_size,caller.rva+stereo_offset,sizeof(stereo))||
-       std::memcmp(image.base+caller.rva+stereo_offset,current?current_stereo:stereo,sizeof(stereo)))
+       std::int64_t(call)+5+relative!=found||
+       !Range(image.image_size,caller+stereo_offset,sizeof(stereo))||
+       std::memcmp(image.base+caller+stereo_offset,current?current_stereo:stereo,sizeof(stereo)))
         return DiscoveryResult::InconsistentLayout;
-    target={found.rva,caller.rva,decoder_offset};return DiscoveryResult::Found;
-}
-
-DiscoveryResult DiscoverDecoderOwnershipLayout(const std::uint8_t* mapped_image,
-    std::size_t available,DecoderOwnershipLayout& layout) noexcept {
-    layout={};Image image{};
-    if(!ParseImage(mapped_image,available,image))return DiscoveryResult::InvalidImage;
-    HookTargets capture{};
-    auto result=DiscoverHookTargets(mapped_image,available,capture);
-    if(result!=DiscoveryResult::Found)return result;
-    DecodedOutputTarget decoded{};
-    result=DiscoverDecodedOutputTarget(mapped_image,available,decoded);
-    if(result!=DiscoveryResult::Found)return result;
-
-    // The Ogg virtual decoder owns an embedded parser. That parser supplies an
-    // embedded sync object to the page wrapper, which forwards it unchanged to
-    // the existing capture target. Extract both LEA displacements rather than
-    // accepting a version-specific aggregate constant.
-    static constexpr std::uint8_t ogg_decoder_prefix[]={
-        0x48,0x8b,0xc4,0x48,0x89,0x58,0x08,0x48,0x89,0x70,0x10,0x48,0x89,
-        0x78,0x20,0x4c,0x89,0x40,0x18,0x55,0x41,0x54,0x41,0x55,0x41,0x56,
-        0x41,0x57,0x48,0x8b,0xec,0x48,0x81,0xec,0x80,0x00,0x00,0x00,
-        0x4d,0x8b,0xe1,0x48,0x8b,0xfa,0x48,0x8b,0xf1};
-    HookTarget ogg_decoder{};
-    static constexpr std::uint8_t current_ogg_prefix[]={
-        0x4c,0x89,0x44,0x24,0x18,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55,
-        0x41,0x56,0x41,0x57,0x48,0x8b,0xec,0x48,0x83,0xec,0x68,
-        0x4d,0x8b,0xf9,0x48,0x8b,0xfa,0x48,0x8b,0xf1};
-    result=FindAlternativeTarget(image,
-        {TargetKind::DecodedOutput,ogg_decoder_prefix,sizeof(ogg_decoder_prefix),0x200,0x400},
-        {TargetKind::DecodedOutput,current_ogg_prefix,sizeof(current_ogg_prefix),0x200,0x400},ogg_decoder);
-    if(result!=DiscoveryResult::Found)return result;
-    const bool current=!std::memcmp(image.base+ogg_decoder.rva,current_ogg_prefix,sizeof(current_ogg_prefix));
-    std::uint32_t parser_offset=0,parser=0,sync_offset=0,wrapper=0;
-    if(current) {
-        // RCX is the decoder; RAX receives its embedded parser. Both the first
-        // iteration and loop-back pass decoder+18h to the same parser call.
-        if(!Range(image.image_size,ogg_decoder.rva+0x160,9)||
-           std::memcmp(image.base+ogg_decoder.rva+0x60,"\x48\x8d\x41\x18",4)||
-           std::memcmp(image.base+ogg_decoder.rva+0x77,"\x48\x8b\xc8\x48\x8d\x55\xb8",7)||
-           std::memcmp(image.base+ogg_decoder.rva+0x160,"\x48\x8d\x4e\x18",4)||
-           !DirectBranch(image,ogg_decoder.rva+0x7e,0xe8,parser))
-            return DiscoveryResult::InconsistentLayout;
-        parser_offset=image.base[ogg_decoder.rva+0x63];
-    } else {
-    static constexpr std::uint8_t outer_link[]={0x48,0x8d,0x55,0xb8,0x48,0x8d,0x4e};
-    if(!Range(image.image_size,ogg_decoder.rva+0x178,13)||
-       std::memcmp(image.base+ogg_decoder.rva+0x178,outer_link,sizeof(outer_link)))
-        return DiscoveryResult::InconsistentLayout;
-    parser_offset=image.base[ogg_decoder.rva+0x17f];
-    if(!parser_offset||!DirectBranch(image,ogg_decoder.rva+0x180,0xe8,parser))
-        return DiscoveryResult::InconsistentLayout;
-    }
-    std::uint32_t parser_begin=0,parser_end=0;
-    if(!RuntimeFunction(image,parser,1,parser_begin,parser_end)||parser_begin!=parser||
-       parser_end-parser_begin<0x300||parser_end-parser_begin>0x600)
-        return DiscoveryResult::InconsistentLayout;
-    if(current) {
-        // R12 retains parser+380h (page output), while RCX receives parser+70h
-        // (sync context). The page wrapper forwards that context unchanged.
-        if(!Range(image.image_size,parser+0x49,17)||
-           std::memcmp(image.base+parser+0x33,"\x4c\x8d\xa1\x80\x03\x00\x00",7)||
-           std::memcmp(image.base+parser+0x4f,"\x48\x8d\x41\x70\x49\x8b\xd4\x48\x8b\xc8",10)||
-           !DirectBranch(image,parser+0x59,0xe8,wrapper))return DiscoveryResult::InconsistentLayout;
-        sync_offset=image.base[parser+0x52];
-    } else {
-    static constexpr std::uint8_t parser_link[]={
-        0x48,0x8d,0x99,0x80,0x03,0x00,0x00,0x48,0x8d,0x41};
-    if(!Range(image.image_size,parser+0x2c,22)||
-       std::memcmp(image.base+parser+0x2c,parser_link,sizeof(parser_link))||
-       std::memcmp(image.base+parser+0x37,"\x48\x8b\xd3\x48\x8b\xc8",6))
-        return DiscoveryResult::InconsistentLayout;
-    sync_offset=image.base[parser+0x36];
-    if(!sync_offset||!DirectBranch(image,parser+0x3d,0xe8,wrapper))
-        return DiscoveryResult::InconsistentLayout;
-    }
-    std::uint32_t wrapper_begin=0,wrapper_end=0;
-    if(!RuntimeFunction(image,wrapper,1,wrapper_begin,wrapper_end)||wrapper_begin!=wrapper||
-       wrapper_end-wrapper_begin<0x40||wrapper_end-wrapper_begin>0x80)
-        return DiscoveryResult::InconsistentLayout;
-    static constexpr std::uint8_t wrapper_prefix[]={0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x20};
-    static constexpr std::uint8_t wrapper_save_context[]={0x48,0x8b,0xd9};
-    static constexpr std::uint8_t wrapper_forward_context[]={0x48,0x8b,0xd7,0x48,0x8b,0xcb};
-    std::uint32_t page=0;
-    if(std::memcmp(image.base+wrapper,wrapper_prefix,sizeof(wrapper_prefix))||
-       std::memcmp(image.base+wrapper+0x11,wrapper_save_context,sizeof(wrapper_save_context))||
-       std::memcmp(image.base+wrapper+0x2b,wrapper_forward_context,sizeof(wrapper_forward_context))||
-       !DirectBranch(image,wrapper+0x31,0xe8,page)||
-       page!=TargetRva(capture,TargetKind::OggPageSeek))
-        return DiscoveryResult::InconsistentLayout;
-    std::uint32_t ogg_table=0,ogg_destroy=0;
-    result=UniqueVtableSlot(image,1,ogg_decoder.rva,ogg_table);
-    if(result!=DiscoveryResult::Found)return result;
-    if(!PointerRva(image,ogg_table,ogg_destroy)||!ExecutableRange(image,ogg_destroy,1))
-        return DiscoveryResult::InconsistentLayout;
-    const auto ogg_total=std::uint32_t(parser_offset)+std::uint32_t(sync_offset);
-    if(ogg_total>0x1000||ogg_total>std::uint32_t(std::numeric_limits<std::int32_t>::max()))
-        return DiscoveryResult::InconsistentLayout;
-
-    // FLAC's vtable slot zero initializes the same object whose slot one is
-    // dispatched by the shared wrapper. Its callback thunks restore the client
-    // data pointer into RCX before entering our existing hook targets.
-    const auto flac_init=TargetRva(capture,TargetKind::FlacInit);
-    std::uint32_t flac_table=0,flac_decode=0;
-    result=UniqueVtableSlot(image,0,flac_init,flac_table);
-    if(result!=DiscoveryResult::Found)return result;
-    if(!PointerRva(image,flac_table+8,flac_decode)||!ExecutableRange(image,flac_decode,1))
-        return DiscoveryResult::InconsistentLayout;
-    std::uint32_t decode_begin=0,decode_end=0;
-    if(!RuntimeFunction(image,flac_decode,1,decode_begin,decode_end)||decode_begin!=flac_decode||
-       !Range(image.image_size,flac_init+(current?0x142:0x13c),5)||
-       std::memcmp(image.base+flac_init+0x2f,"\x48\x8b\xf1",3)||
-       std::memcmp(image.base+flac_init+(current?0x142:0x13c),"\x48\x89\x74\x24\x48",5))
-        return DiscoveryResult::InconsistentLayout;
-    static constexpr std::uint8_t r9_to_rcx[]={0x49,0x8b,0xc9};
-    static constexpr std::uint8_t r8_to_rcx[]={0x49,0x8b,0xc8};
-    if(!UniqueContextThunk(image,r9_to_rcx,TargetRva(capture,TargetKind::FlacRead))||
-       !UniqueContextThunk(image,r9_to_rcx,TargetRva(capture,TargetKind::FlacFrame))||
-       !UniqueContextThunk(image,r8_to_rcx,TargetRva(capture,TargetKind::FlacError)))
-        return DiscoveryResult::InconsistentLayout;
-
-    layout.decoded_output=decoded.rva;
-    layout.ogg_capture_to_decoder=-std::int32_t(ogg_total);
-    layout.flac_capture_to_decoder=0;
-
-    // AAC's compressed SpacReader is not the object dispatched by the shared
-    // decoder wrapper on the audited client. Do not infer ownership from its
-    // unrelated vtable; a future relationship needs its own proven call chain.
-    layout.aac_capture_to_decoder=0;layout.aac_verified=false;
-    return DiscoveryResult::Found;
+    target={found,caller,decoder_offset};return DiscoveryResult::Found;
 }
 
 namespace {

@@ -504,13 +504,11 @@ Supplemental diagnostic records contain additional facts such as source, timelin
 movement, raw status, capture epoch and queue lag. Optional private client fields
 are reduced to change flags or rejected by the renderer allowlists.
 
-There is no routine ten-second status heartbeat and no diagnostic format-sniff
-capture detour. The FormatSniff discovery anchor and structural validation remain.
-FLAC errors emit one normal failure and, when enabled, one useful context record.
-`LogLevel=4` alone does not measure native callbacks, queue-lock times or empty FLAC
-reads. With profiling explicitly enabled, counters and maxima are drained by a
-separate periodic timing interval, including during pauses; empty intervals stay
-silent. The logger performs file work; audio callbacks never do.
+Optional hook profiling measures the shared decoder callback and queue-lock
+times. `LogLevel=4` alone leaves profiling off. With profiling enabled, the
+worker drains counters and maxima periodically, including during pauses, and
+logs intervals with a sample of at least 10 ms. Audio callbacks hand data to
+the worker for logging and file writes.
 
 Connect diagnostics read the already-created `ConnectDevicesAPI` snapshot and
 report `target=local`, `remote` or `unknown`, plus connection state and a device

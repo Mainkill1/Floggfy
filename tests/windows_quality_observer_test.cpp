@@ -115,11 +115,6 @@ void EnrichTags(const Media &, Tags & tags) {
  if(GetSettings().lyrics)tags.fields.push_back({"LYRICS","automatic lyric fill"});
 }
 } // namespace history
-static int parser_calls = 0;
-static int32_t Parser(void *, OggPage *) {
-  ++parser_calls;
-  return 58;
-}
 static void TestBoundPlaybackQuality() {
   for(bool episode:{false,true})for(auto codec:{Codec::Vorbis,Codec::Flac,Codec::Mp3,Codec::Aac}) {
     ownership::DecoderOwnershipTracker tracker;tracker.Reset(5);
@@ -198,8 +193,8 @@ static void TestBoundPlaybackQuality() {
 // Replay the matcher inputs observed on Spotify 1.2.97: valid FLAC headers
 // and decoded output, but no matching ID from the attached native observer.
 static void TestLiveQualityWithoutNativeIdentity() {
-  const auto previous_target=playback_pump_target;
-  playback_pump_target=reinterpret_cast<void*>(1);
+  const auto previous_target=playback_identity_available.load();
+  playback_identity_available=true;
   for(const auto samples:{uint64_t{4826304},uint64_t{9107668}}) {
     playback_identity_bridge.Reset();playback_identity_metadata_generation=0;
     ownership::DecoderOwnershipTracker tracker;tracker.Reset(CaptureEpoch());
@@ -262,7 +257,7 @@ static void TestLiveQualityWithoutNativeIdentity() {
     assert(!buffers.active.begin()->second->association&&!buffers.history.Current()->assigned);
   }
   playback_identity_bridge.Reset();playback_identity_metadata_generation=0;
-  playback_pump_target=previous_target;
+  playback_identity_available=previous_target;
   std::puts("PASS: live quality uses unique decoded evidence before completion; ambiguity, mismatches and loss clear it without assigning recordings");
 }
 enum class LateCapture { Complete,Timeout,Invalid,PastDeadline };
@@ -946,26 +941,32 @@ int main(int argc,char** argv) {
   event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   assert(event);
   quality_enabled = true;
-  std::vector<uint8_t> data(70000);
-  FlacEvent(reinterpret_cast<void *>(2), AudioEventKind::FlacBytes, data.data(), data.size());
-  Slot first, second;
-  assert(Pop(first) && Pop(second) && !Pop(first));
-  assert(!first.capture && !second.capture && first.length == 42 && second.length == 42);
-  assert(first.input_length + second.input_length == 70000);
-  unsigned char header[28] = {}, body[30] = {};
-  OggPage page{header, 28, body, 30};
-  original = Parser;
-  assert(Hook(reinterpret_cast<void *>(1), &page) == 58 && parser_calls == 1);
-  Slot observed;
-  assert(Pop(observed) && observed.kind == AudioEventKind::OggPage && !observed.capture && observed.length == 58);
-  quality_enabled = false;
-  FlacEvent(reinterpret_cast<void *>(2), AudioEventKind::FlacBytes, data.data(), data.size());
-  assert(Hook(reinterpret_cast<void *>(1), &page) == 58 && parser_calls == 2 && !Pop(observed));
+  const auto source=recording_fixture::fixture();
+  original_decoded_process=[](void*,void* result,decoded_output::Span*,decoded_output::Span* encoded,bool) {
+    encoded->data=static_cast<uint8_t*>(encoded->data)+encoded->size;
+    encoded->size=0;
+    return result;
+  };
+  auto* owner=reinterpret_cast<void*>(0x2000);
+  const auto feed=[&] {
+    decoded_output::Span decoded{}, encoded{const_cast<uint8_t*>(source.data()),source.size()};
+    assert(DecodedSinkHook(owner,owner,&decoded,&encoded,false)==owner&&encoded.size==0);
+  };
+  feed();
+  Slot observed{};
+  assert(Pop(observed)&&observed.kind==AudioEventKind::EncodedBytes&&observed.length==source.size());
+  CaptureBuffers buffers;PlaybackQualityTracker quality;
+  quality.Media("quality-only",L"Quality only",0,16.0/44100,observed.time);
+  ProcessCaptureEvent(observed,buffers,quality,true,false,CaptureEpoch());
+  assert(quality.Snapshot().format==PlaybackFormat::Flac&&buffers.active.empty()&&buffers.ready.empty());
+  quality_enabled=false;
+  feed();
+  assert(!Pop(observed));
   CloseHandle(event);
   event = nullptr;
   HeapFree(GetProcessHeap(), 0, queue);
   queue = nullptr;
   TestProvisionalQualityMerge();
-  std::puts("PASS: downloads-off observation, bounded FLAC prefix copy, complete byte accounting "
+  std::puts("PASS: downloads-off FLAC observation, shared input accounting "
             "and unchanged original decoder returns");
 }
