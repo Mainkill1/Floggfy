@@ -10,6 +10,11 @@
 #include <iterator>
 #include <vector>
 
+extern "C" __declspec(dllexport) const char duplicate_update_url_one[] =
+    "https://spclient.wg.spotify.com/desktop-update/v2/update";
+extern "C" __declspec(dllexport) const char duplicate_update_url_two[] =
+    "https://spclient.wg.spotify.com/desktop-update/v2/update";
+
 namespace {
 std::vector<char> ReadFileBytes(const wchar_t* path) {
     std::ifstream input(path,std::ios::binary);
@@ -38,11 +43,20 @@ int wmain(int argc,wchar_t** argv) {
 
     HMODULE module=LoadLibraryExW(argv[1],nullptr,DONT_RESOLVE_DLL_REFERENCES);
     assert(module);
-    const char* address=updates::RedirectUpdateUrl(module);
-    assert(address&&updates::UpdateUrlStillRedirected(address));
-    assert(updates::RedirectUpdateUrl(module)==address);
+    const char* address=nullptr;
+    assert(updates::SetUpdateUrlRedirect(module,true,&address));
+    assert(address&&updates::UpdateUrlRedirected(address));
+    const char* repeated=nullptr;
+    assert(updates::SetUpdateUrlRedirect(module,true,&repeated)&&repeated==address);
+    assert(updates::SetUpdateUrlRedirect(module,false,&repeated)&&repeated==address);
+    assert(!updates::UpdateUrlRedirected(address));
+    assert(updates::SetUpdateUrlRedirect(module,false,&repeated)&&repeated==address);
     assert(ReadFileBytes(argv[1])==before);
     FreeLibrary(module);
-    std::puts("PASS: update URL redirected in private image while Spotify.dll stayed unchanged");
+
+    const char* invalid=nullptr;
+    assert(!updates::SetUpdateUrlRedirect(GetModuleHandleW(L"kernel32.dll"),true,&invalid));
+    assert(!updates::SetUpdateUrlRedirect(GetModuleHandleW(nullptr),true,&invalid));
+    std::puts("PASS: update URL redirect toggled in private image while Spotify.dll stayed unchanged");
     return 0;
 }
