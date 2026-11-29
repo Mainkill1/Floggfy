@@ -13,7 +13,8 @@ matrix="$floggfy_matrix_root/discovery.exe"
 redirect="$floggfy_matrix_root/update-redirect.exe"
 x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -Werror -municode \
     -static-libgcc -static-libstdc++ tests/windows_decoded_output_discovery_test.cpp \
-    native/tooling/spotify_hook_discovery.cpp -lole32 -luuid -lshell32 -o "$matrix"
+    native/tooling/spotify_hook_discovery.cpp native/tooling/spotify_update_discovery.cpp \
+    -lole32 -luuid -lshell32 -o "$matrix"
 x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -Werror -municode \
     -static-libgcc -static-libstdc++ tests/windows_update_url_patch_test.cpp \
     -lpsapi -o "$redirect"

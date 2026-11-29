@@ -1,0 +1,104 @@
+#include "../native/tooling/spotify_update_discovery.h"
+
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace {
+constexpr std::uint32_t image_size=0x9000;
+constexpr std::uint32_t text=0x1000;
+constexpr std::uint32_t data=0x5000;
+constexpr std::uint32_t pdata=0x7000;
+constexpr char download_text[]="Starting download of update version %s from url %s";
+constexpr char ready_text[]="Client update ready: success=%s, critical=%s, apply_update=%s, force_auto_update=%s";
+
+template<class T> void Put(std::vector<std::uint8_t>& image,std::size_t at,T value) {
+    std::memcpy(image.data()+at,&value,sizeof(value));
+}
+void Bytes(std::vector<std::uint8_t>& image,std::size_t at,const void* bytes,std::size_t size) {
+    std::memcpy(image.data()+at,bytes,size);
+}
+void Lea(std::vector<std::uint8_t>& image,std::uint32_t at,std::uint32_t target) {
+    constexpr std::uint8_t prefix[]={0x4c,0x8d,0x0d};
+    Bytes(image,at,prefix,sizeof(prefix));
+    Put<std::int32_t>(image,at+3,static_cast<std::int32_t>(target-(at+7)));
+}
+void Function(std::vector<std::uint8_t>& image,unsigned index,std::uint32_t begin,
+              std::uint32_t end) {
+    Put<std::uint32_t>(image,pdata+index*12,begin);
+    Put<std::uint32_t>(image,pdata+index*12+4,end);
+    Put<std::uint32_t>(image,pdata+index*12+8,0x7800);
+}
+void Section(std::vector<std::uint8_t>& image,std::size_t at,const char* name,
+             std::uint32_t rva,std::uint32_t size,std::uint32_t flags) {
+    Bytes(image,at,name,std::strlen(name));
+    Put<std::uint32_t>(image,at+8,size);
+    Put<std::uint32_t>(image,at+12,rva);
+    Put<std::uint32_t>(image,at+16,size);
+    Put<std::uint32_t>(image,at+36,flags);
+}
+std::vector<std::uint8_t> Image(std::uint32_t download_begin=0x1100,
+                                std::uint32_t ready_begin=0x2100) {
+    std::vector<std::uint8_t> image(image_size);
+    Put<std::uint16_t>(image,0,0x5a4d);
+    Put<std::uint32_t>(image,0x3c,0x80);
+    Put<std::uint32_t>(image,0x80,0x00004550);
+    Put<std::uint16_t>(image,0x84,0x8664);
+    Put<std::uint16_t>(image,0x86,3);
+    Put<std::uint16_t>(image,0x94,240);
+    Put<std::uint16_t>(image,0x98,0x20b);
+    Put<std::uint32_t>(image,0x98+56,image_size);
+    Put<std::uint32_t>(image,0x98+108,16);
+    Put<std::uint32_t>(image,0x98+112+3*8,pdata);
+    Put<std::uint32_t>(image,0x98+112+3*8+4,24);
+    constexpr std::size_t sections=0x98+240;
+    Section(image,sections,".text",text,0x3000,0x60000020);
+    Section(image,sections+40,".rdata",data,0x1800,0x40000040);
+    Section(image,sections+80,".pdata",pdata,0x1000,0x40000040);
+    const auto download_end=download_begin+0xa50;
+    const auto ready_end=ready_begin+0x220;
+    Function(image,0,download_begin,download_end);
+    Function(image,1,ready_begin,ready_end);
+    Bytes(image,0x5100,download_text,sizeof(download_text));
+    Bytes(image,0x5200,ready_text,sizeof(ready_text));
+    Lea(image,download_begin+0x300,0x5100);
+    Lea(image,ready_begin+0x90,0x5200);
+    return image;
+}
+}
+
+int main() {
+    updates::Targets targets{};
+    auto image=Image();
+    assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::Found);
+    assert(targets.download==0x1100&&targets.ready==0x2100);
+
+    image=Image(0x1200,0x2300);
+    assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::Found);
+    assert(targets.download==0x1200&&targets.ready==0x2300);
+
+    image=Image();
+    std::memset(image.data()+0x5200,0,sizeof(ready_text));
+    assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::MissingTarget);
+
+    image=Image();
+    std::memset(image.data()+0x5100,0,sizeof(download_text));
+    Bytes(image,0x1800,download_text,sizeof(download_text));
+    Lea(image,0x1500,0x1800);
+    assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::MissingTarget);
+
+    image=Image();
+    Function(image,2,0x3000,0x3a50);
+    Put<std::uint32_t>(image,0x98+112+3*8+4,36);
+    Lea(image,0x3300,0x5100);
+    assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::AmbiguousTarget);
+
+    image=Image();
+    Bytes(image,0x5300,download_text,sizeof(download_text));
+    assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::AmbiguousTarget);
+
+    image=Image();
+    Put<std::uint32_t>(image,0x98+112+3*8+4,25);
+    assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::InvalidImage);
+}
