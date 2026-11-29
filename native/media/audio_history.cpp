@@ -2065,7 +2065,8 @@ struct EncodedCaptureState {
     EncodedCodec codec=EncodedCodec::Unknown;
     unsigned epoch=0;uint64_t generation=0;double last=0;
     size_t length=0;
-    bool complete=false,continue_mp3=false;unsigned padding=0;
+    bool complete=false,boundary_pending=false;unsigned padding=0;
+    std::array<unsigned char,8> boundary_prefix{};size_t boundary_length=0;
     std::array<unsigned char,42> quality_prefix{};size_t quality_prefix_size=0;double quality_start=0;
     // The largest possible Ogg page, also used to collect the four-byte probe.
     std::array<unsigned char,65307> bytes{};
@@ -3137,6 +3138,36 @@ static void RetireEncodedContext(CaptureBuffers& buffers,uintptr_t context,doubl
         if(it->first.context==context)it=buffers.RetainUnresolved(buffers.ogg_active,it,time,"shared decoder stream boundary");
         else ++it;
 }
+// Return the size needed to recognize a fresh source at the playback boundary.
+static size_t ReplacementHeaderSize(EncodedCodec codec,bool partial_ogg,
+                                    const unsigned char* bytes,size_t length) noexcept {
+    const auto magic=[&](const char* value,size_t size) {
+        return !std::memcmp(bytes,value,std::min(length,size));
+    };
+    if(magic("fLaC",4)) {
+        // FLAC always starts with its type-zero, 34-byte STREAMINFO block.
+        if((length>=5&&(bytes[4]&0x7f))||(length>=6&&bytes[5])||
+           (length>=7&&bytes[6])||(length>=8&&bytes[7]!=34))return 0;
+        return 8;
+    }
+    if(magic("SpAC",4)) {
+        // Media pages carry the same magic. Only setup starts a new source.
+        if((length>=5&&(bytes[4]&0xfe)!=0x80)||(length>=6&&!bytes[5]))return 0;
+        return 6;
+    }
+    if((codec!=EncodedCodec::Ogg||partial_ogg)&&magic("OggS",4)) {
+        if((length>=5&&bytes[4])||(length>=6&&(bytes[5]&0xfb)!=2))return 0;
+        return 6;
+    }
+    if(codec==EncodedCodec::Mp3)return 0; // Its reader reconciles its own boundaries.
+    if(magic("ID3",3))return length<4||(bytes[3]>=2&&bytes[3]<=4)?4:0;
+    if(length&&bytes[0]==0xff) {
+        const auto header=(uint32_t{0xff}<<24)|(uint32_t(length>=2?bytes[1]:0xfb)<<16)|
+                           (uint32_t(length>=3?bytes[2]:0x90)<<8);
+        if(!Mp3FrameHeader{header}.Error())return 4;
+    }
+    return 0;
+}
 static void ProcessEncodedCapture(const Slot& s,CaptureBuffers& buffers,PlaybackQualityTracker& quality,
                                   bool observing_quality,bool enabled,unsigned epoch) {
     if(s.epoch!=epoch||(!enabled&&!observing_quality))return;
@@ -3156,12 +3187,14 @@ static void ProcessEncodedCapture(const Slot& s,CaptureBuffers& buffers,Playback
     }
     auto& state=*found->second;state.last=s.time;
     if(state.epoch!=epoch||state.generation!=s.input_generation) {
-        // Retain MP3's partial source only until the next generation's
-        // prefix proves whether this is a continuation or a codec switch.
-        const auto active=buffers.active.find(s.context);
-        const bool continuing=state.codec==EncodedCodec::Mp3&&active!=buffers.active.end()&&active->second->mp3;
-        if(!continuing)RetireEncodedContext(buffers,s.context,s.time);
-        state={};state.continue_mp3=continuing;
+        // A playback ID can change after this decoder started prefetching.
+        // Keep in-progress parsers until their input proves a source boundary.
+        if(state.epoch!=epoch||state.codec==EncodedCodec::Rejected||
+           (state.codec!=EncodedCodec::Unknown&&state.codec!=EncodedCodec::Ogg&&
+            !state.complete&&buffers.active.find(s.context)==buffers.active.end())) {
+            RetireEncodedContext(buffers,s.context,s.time);state={};
+        }
+        if(!state.complete&&(state.codec!=EncodedCodec::Unknown||state.length))state.boundary_pending=true;
         state.epoch=epoch;state.generation=s.input_generation;state.last=s.time;
     }
     // Saving can be disabled while the quality menu still observes playback.
@@ -3200,59 +3233,81 @@ static void ProcessEncodedCapture(const Slot& s,CaptureBuffers& buffers,Playback
     };
     const auto data_kind=[&] {return state.codec==EncodedCodec::Flac?AudioEventKind::FlacBytes:
         state.codec==EncodedCodec::Aac?AudioEventKind::AacBytes:AudioEventKind::Mp3Bytes;};
-    const unsigned char* input=s.bytes;size_t remaining=s.length;
-next_stream:
-    if(state.complete) {
-        // SpAC may end with up to three zero alignment bytes in a later feed.
-        // Once completed, a reused decoder must supply a fresh format header.
-        if(state.codec==EncodedCodec::Aac||state.codec==EncodedCodec::Ogg)while(remaining&&!*input&&state.padding<3) {
-            ++input;--remaining;++state.padding;
-        }
-        if(!remaining)return;
-        state.codec=EncodedCodec::Unknown;state.length=0;state.complete=false;state.padding=0;
-    }
-    if(state.codec==EncodedCodec::Unknown) {
-        const auto amount=std::min(remaining,size_t(4)-state.length);
-        std::memcpy(state.bytes.data()+state.length,input,amount);state.length+=amount;input+=amount;remaining-=amount;
-        if(state.length<4)return;
-        const auto* bytes=state.bytes.data();
-        if(!std::memcmp(bytes,"OggS",4))state.codec=EncodedCodec::Ogg;
-        else if(!std::memcmp(bytes,"fLaC",4))state.codec=EncodedCodec::Flac;
-        else if(!std::memcmp(bytes,"SpAC",4))state.codec=EncodedCodec::Aac;
-        else if(state.continue_mp3||!std::memcmp(bytes,"ID3",3)||!Mp3FrameHeader{binary::ReadBig32(bytes)}.Error())state.codec=EncodedCodec::Mp3;
-        else {state.codec=EncodedCodec::Rejected;return;}
-        if(state.continue_mp3&&state.codec!=EncodedCodec::Mp3)RetireEncodedContext(buffers,s.context,s.time);
-        if(state.codec!=EncodedCodec::Ogg) {
-            if(!state.continue_mp3||state.codec!=EncodedCodec::Mp3)
-                emit(state.codec==EncodedCodec::Flac?AudioEventKind::FlacBegin:
-                     state.codec==EncodedCodec::Aac?AudioEventKind::AacBegin:AudioEventKind::Mp3Begin,nullptr,0);
-            emit(data_kind(),bytes,4);state.length=0;
-        }
-        state.continue_mp3=false;
-    }
-    if(state.codec==EncodedCodec::Rejected)return;
-    if(state.codec!=EncodedCodec::Ogg) {
-        if(remaining)emit(data_kind(),input,remaining);
-        return;
-    }
-    while(remaining) {
-        size_t needed=27;
-        if(state.length>=27) {
-            if(std::memcmp(state.bytes.data(),"OggS",4)||state.bytes[4]||(state.bytes[5]&~7)) {
-                RetireEncodedContext(buffers,s.context,s.time);state.codec=EncodedCodec::Rejected;return;
+    const auto consume=[&](const unsigned char* input,size_t remaining) {
+        while(remaining) {
+            if(state.complete) {
+                // A completed source may be followed by up to three alignment bytes.
+                if(state.codec==EncodedCodec::Aac||state.codec==EncodedCodec::Ogg) {
+                    while(remaining&&!*input&&state.padding<3) {
+                        ++input;--remaining;++state.padding;
+                    }
+                }
+                if(!remaining)return;
+                state.codec=EncodedCodec::Unknown;state.length=0;state.complete=false;state.padding=0;
             }
-            needed+=state.bytes[26];
-            if(state.length>=needed)for(size_t i=27;i<27u+state.bytes[26];++i)needed+=state.bytes[i];
+            if(state.codec==EncodedCodec::Unknown) {
+                const auto amount=std::min(remaining,size_t(4)-state.length);
+                std::memcpy(state.bytes.data()+state.length,input,amount);
+                state.length+=amount;input+=amount;remaining-=amount;
+                if(state.length<4)return;
+                const auto* bytes=state.bytes.data();
+                if(!std::memcmp(bytes,"OggS",4))state.codec=EncodedCodec::Ogg;
+                else if(!std::memcmp(bytes,"fLaC",4))state.codec=EncodedCodec::Flac;
+                else if(!std::memcmp(bytes,"SpAC",4))state.codec=EncodedCodec::Aac;
+                else if(!std::memcmp(bytes,"ID3",3)||!Mp3FrameHeader{binary::ReadBig32(bytes)}.Error())state.codec=EncodedCodec::Mp3;
+                else {state.codec=EncodedCodec::Rejected;return;}
+                if(state.codec!=EncodedCodec::Ogg) {
+                    emit(state.codec==EncodedCodec::Flac?AudioEventKind::FlacBegin:
+                         state.codec==EncodedCodec::Aac?AudioEventKind::AacBegin:AudioEventKind::Mp3Begin,nullptr,0);
+                    emit(data_kind(),bytes,4);state.length=0;
+                }
+            }
+            if(state.codec==EncodedCodec::Rejected)return;
+            if(state.codec!=EncodedCodec::Ogg) {
+                if(remaining)emit(data_kind(),input,remaining);
+                return;
+            }
+            size_t needed=27;
+            if(state.length>=27) {
+                if(std::memcmp(state.bytes.data(),"OggS",4)||state.bytes[4]||(state.bytes[5]&~7)) {
+                    RetireEncodedContext(buffers,s.context,s.time);state.codec=EncodedCodec::Rejected;return;
+                }
+                needed+=state.bytes[26];
+                if(state.length>=needed)for(size_t i=27;i<27u+state.bytes[26];++i)needed+=state.bytes[i];
+            }
+            const auto amount=std::min(remaining,needed-state.length);
+            std::memcpy(state.bytes.data()+state.length,input,amount);
+            state.length+=amount;input+=amount;remaining-=amount;
+            if(state.length<27||state.length<27u+state.bytes[26])continue;
+            needed=27u+state.bytes[26];for(size_t i=27;i<27u+state.bytes[26];++i)needed+=state.bytes[i];
+            if(state.length==needed) {
+                emit(AudioEventKind::OggPage,state.bytes.data(),needed);state.length=0;
+            }
         }
-        const auto amount=std::min(remaining,needed-state.length);
-        std::memcpy(state.bytes.data()+state.length,input,amount);state.length+=amount;input+=amount;remaining-=amount;
-        if(state.length<27u+state.bytes[26])continue;
-        needed=27u+state.bytes[26];for(size_t i=27;i<27u+state.bytes[26];++i)needed+=state.bytes[i];
-        if(state.length==needed) {
-            emit(AudioEventKind::OggPage,state.bytes.data(),needed);state.length=0;
-            if(state.complete&&remaining)goto next_stream;
+    };
+    const unsigned char* input=s.bytes;size_t remaining=s.length;
+    if(state.codec==EncodedCodec::Rejected)return;
+    if(state.boundary_pending) {
+        const auto required=[&] {
+            return ReplacementHeaderSize(state.codec,state.length!=0,
+                                         state.boundary_prefix.data(),state.boundary_length);
+        };
+        auto needed=required();
+        while(remaining&&needed&&state.boundary_length<needed) {
+            state.boundary_prefix[state.boundary_length++]=*input++;
+            --remaining;
+            needed=required();
         }
+        if(needed) {
+            if(state.boundary_length<needed)return;
+            RetireEncodedContext(buffers,s.context,s.time);
+            state.codec=EncodedCodec::Unknown;state.length=0;
+        }
+        state.boundary_pending=false;
+        const auto prefix=std::exchange(state.boundary_length,0);
+        consume(state.boundary_prefix.data(),prefix);
     }
+    consume(input,remaining);
 }
 static void ProcessCaptureEvent(const Slot& s,CaptureBuffers& buffers,PlaybackQualityTracker& quality,
                                 bool observing_quality,bool enabled,unsigned epoch) {

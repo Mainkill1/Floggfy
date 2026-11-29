@@ -96,6 +96,57 @@ void TestUniversalCapture() {
         feed(sources[0],65536,nullptr);drain(buffers);
         assert(buffers.ready.size()==2);
     }
+    // A prefetched stream already owns its header when Spotify replaces the
+    // previous song's playback ID. The same compressed stream must finish.
+    const auto continue_after_boundary=[&](const std::vector<uint8_t>& source,size_t split) {
+        CaptureBuffers buffers;ResetDecoderInputs();std::array<unsigned char,16> id{};id[0]=1;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(std::vector<uint8_t>(source.begin(),source.begin()+split),17,&buffers);
+        assert(buffers.ready.empty());
+        if(split>=4)assert(!buffers.active.empty()||!buffers.ogg_active.empty());
+        id[0]=2;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(std::vector<uint8_t>(source.begin()+split,source.end()),1,&buffers);
+        assert(buffers.ready.size()==1&&buffers.active.empty()&&buffers.ogg_active.empty());
+        const auto& capture=*buffers.ready[0];
+        assert(!capture.ambiguous&&ValidateFinalCapture(capture)==FinalCaptureValidation::Valid);
+        assert(capture.data.size()==source.size());
+        for(size_t i=0;i<source.size();++i)assert(capture.data[i]==source[i]);
+    };
+    for(const auto index:{1u,0u,2u})continue_after_boundary(sources[index],sources[index].size()/2);
+    continue_after_boundary(sources[0],spac_fixture::page(true,0,{spac_fixture::config(29)}).size());
+    // The playback ID may arrive even before the first header is complete.
+    continue_after_boundary(sources[1],1);
+    // A genuine new header at the same ID boundary still replaces the old
+    // incomplete stream. Split the header so the decision waits for it.
+    for(const auto split:{size_t(1),sources[1].size()-5}) {
+        const auto& source=sources[1];
+        CaptureBuffers buffers;ResetDecoderInputs();std::array<unsigned char,16> id{};id[0]=1;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(std::vector<uint8_t>(source.begin(),source.begin()+split),17,&buffers);
+        id[0]=2;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(source,1,&buffers);
+        assert(std::count_if(buffers.ready.begin(),buffers.ready.end(),[](const auto& c){
+            return !c->ambiguous&&ValidateFinalCapture(*c)==FinalCaptureValidation::Valid;
+        })==1&&buffers.active.empty());
+    }
+    // A replacement Ogg BOS can arrive while a prior page is unfinished.
+    // Also retain support for a replacement MP3 source without an ID3 tag.
+    for(const bool ogg:{true,false}) {
+        const auto& source=sources[ogg?2:1];
+        const auto split=ogg?size_t(60):source.size()-5;
+        CaptureBuffers buffers;ResetDecoderInputs();std::array<unsigned char,16> id{};id[0]=1;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(std::vector<uint8_t>(source.begin(),source.begin()+split),17,&buffers);
+        id[0]=2;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        const auto replacement=ogg?sources[2]:std::vector<uint8_t>(sources[3].begin()+10,sources[3].end());
+        feed(replacement,1,&buffers);
+        assert(std::count_if(buffers.ready.begin(),buffers.ready.end(),[](const auto& c){
+            return !c->ambiguous&&ValidateFinalCapture(*c)==FinalCaptureValidation::Valid;
+        })==1&&buffers.active.empty()&&buffers.ogg_active.empty());
+    }
     // A freed/reused decoder address can next host any of the supported codecs.
     {
         CaptureBuffers buffers;ResetDecoderInputs();
