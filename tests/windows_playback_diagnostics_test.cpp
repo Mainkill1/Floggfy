@@ -780,8 +780,16 @@ void CaptureOwnershipLifecycle() {
 
     buffers={};buffers.ownership_tracker=&tracker;slot={};slot.context=0x5000;
     slot.kind=AudioEventKind::AacBegin;slot.time=6;slot.epoch=7;ProcessAacCapture(slot,buffers);
-    const auto* aac=buffers.active.at(slot.context).get();assert(aac->capture_token&&
+    const auto* aac=buffers.active.at(slot.context).get();
+    assert(!aac->capture_token&&!aac->aac_ownership_started);
+    slot.kind=AudioEventKind::AacBytes;slot.length=1;slot.bytes[0]='S';ProcessAacCapture(slot,buffers);
+    assert(aac->aac_ownership_started&&aac->capture_token&&
         !aac->decoder_owner&&tracker.Binding(aac->capture_token).state==ownership::OwnershipState::Invalidated);
+    slot.context=0x6000;slot.kind=AudioEventKind::AacBegin;slot.length=0;ProcessAacCapture(slot,buffers);
+    slot.kind=AudioEventKind::AacBytes;slot.length=1;slot.aac_owner=0x7000;ProcessAacCapture(slot,buffers);
+    aac=buffers.active.at(slot.context).get();
+    assert(aac->aac_ownership_started&&aac->capture_token&&aac->decoder_owner==0x7000&&
+        tracker.Binding(aac->capture_token).state==ownership::OwnershipState::AwaitingOutput);
     decoder_ownership_layout={};decoder_ownership_layout_available=false;decoded_sink_target=nullptr;
 }
 void OwnershipDiagnosticPrivacy() {

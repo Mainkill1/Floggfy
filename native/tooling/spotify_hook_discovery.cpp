@@ -386,7 +386,12 @@ DiscoveryResult DiscoverAacHookTargets(const std::uint8_t* mapped_image,
     HookTarget ctor{},feed{};
     auto result=FindTarget(image,{TargetKind::AacInitialize,initialize,sizeof(initialize),0xc0,0x180},ctor);
     if(result!=DiscoveryResult::Found)return result;
-    result=FindTarget(image,{TargetKind::AacPush,push,sizeof(push),0x400,0x650},feed);
+    static constexpr std::uint8_t current_push[]={
+        0x4c,0x8b,0xea,0x48,0x8b,0xf9,0x4d,0x8b,0x38,0x4d,0x8b,0x60,0x08,
+        0x4d,0x03,0xe7,0x4c,0x8d,0x71,0x20,0x33,0xf6,0x39,0x77,0x58};
+    result=FindAlternativeTarget(image,
+        {TargetKind::AacPush,push,sizeof(push),0x400,0x650},
+        {TargetKind::AacPush,current_push,sizeof(current_push),0x400,0x650},feed);
     if(result!=DiscoveryResult::Found)return result;
     // Audited constructor prefix: lea rax,[rip+vtable]; mov [rcx],rax.
     const std::uint8_t lea[]={0x48,0x8d,0x05};

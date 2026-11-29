@@ -215,6 +215,22 @@ std::uint32_t Rva(const spotify::HookTargets& targets,
 } // namespace
 
 int main() {
+    // Both audited AAC feed layouts must retain the constructor/vtable proof.
+    for(bool current : {false,true}) {
+        auto aac_image=MappedImage();
+        if(current) {
+            const std::uint8_t feed[]={0x4c,0x8b,0xea,0x48,0x8b,0xf9,0x4d,0x8b,0x38,
+                0x4d,0x8b,0x60,0x08,0x4d,0x03,0xe7,0x4c,0x8d,0x71,0x20,0x33,0xf6,0x39,0x77,0x58};
+            std::memset(aac_image.data()+0x6220,0,sizeof(aac_push));
+            std::memcpy(aac_image.data()+0x6220,feed,sizeof(feed));
+        }
+        spotify::AacHookTargets aac{};
+        assert(spotify::DiscoverAacHookTargets(aac_image.data(),aac_image.size(),aac)==spotify::DiscoveryResult::Found);
+        assert(aac.initialize==0x6000&&aac.push==0x6200&&aac.destroy==0x6800);
+        Put<std::uint64_t>(aac_image,0x1a50,reinterpret_cast<std::uintptr_t>(aac_image.data())+0x6800);
+        assert(spotify::DiscoverAacHookTargets(aac_image.data(),aac_image.size(),aac)==spotify::DiscoveryResult::InconsistentLayout);
+        assert(!aac.initialize&&!aac.push&&!aac.destroy);
+    }
     spotify::HookTargets targets{};
     auto image = MappedImage();
     assert(spotify::DiscoverHookTargets(image.data(), image.size(), targets) ==

@@ -14,13 +14,15 @@ struct AacInfo {
 enum class AacParse { NeedMore,Complete,Invalid,Unsupported };
 class SpacStream {
     std::vector<uint8_t> pending_;
-    uint64_t frames_=0,audio_bytes_=0;
+    uint64_t frames_=0,audio_bytes_=0,source_bytes_=0;
+    size_t padding_bytes_=0;
     bool configured_=false,complete_=false,failed_=false;
     AacParse failure_=AacParse::Invalid;
     struct PageLayout;
     static AacParse MeasurePage(const uint8_t* bytes,size_t size,PageLayout& layout,size_t& needed);
     AacParse ParsePage(const uint8_t* page,const PageLayout& layout,
                        std::vector<std::vector<uint8_t>>* packets);
+    bool ConsumePadding(const uint8_t* bytes,size_t size);
 public:
     AacInfo info;
     // Holds at most one bounded partial page; no file or decoder operations.

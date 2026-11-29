@@ -23,7 +23,7 @@ int RunSpacStreamTests() {
         check(fragmented.Complete()&&fragmented.info.rate==44100&&fragmented.info.priming==100&&fragmented.info.total_samples==2500,"timing and priming preserved");
         check(fragmented.Duration()==2500.0/44100,"duration excludes priming");
         check(fragmented.Push(nullptr,0)==AacParse::Complete,"empty call after completion harmless");
-        const uint8_t extra=0;check(fragmented.Push(&extra,1)==AacParse::Invalid&&!fragmented.Complete(),"extra bytes after completion invalidate");
+        const uint8_t extra=1;check(fragmented.Push(&extra,1)==AacParse::Invalid&&!fragmented.Complete(),"nonzero bytes after completion invalidate");
         AacInfo info;std::vector<std::vector<uint8_t>> packets;std::string error;
         check(ReadSpac(bytes,info,packets,error)&&error.empty(),"complete extraction");
         check(info.config==spac_fixture::asc(object,object==29?1:2),"exact decoder config preserved");
@@ -31,6 +31,34 @@ int RunSpacStreamTests() {
         for(const auto& packet:packets)check(packet==std::vector<uint8_t>({0x21,0x10,0x04}),"original access units including shared byte restored");
         for(size_t cut=0;cut<bytes.size();++cut)rejected({bytes.begin(),bytes.begin()+cut},"every truncated prefix rejected by complete extraction");
     }
+    // Native streams can have zero fill up to the next 4-byte boundary after
+    // the final checksummed page. It is not an AAC access unit.
+    for(size_t length=1;length<=16;++length) {
+        auto source=spac_fixture::page(true,0,{spac_fixture::config(2,1,0)});
+        const std::vector<uint8_t> packet(length,0x21);
+        spac_fixture::append(source,spac_fixture::page(false,0,{packet}));
+        const size_t audio_end=source.size(),padding=(4-audio_end%4)%4;
+        source.resize(audio_end+padding,0);
+        AacInfo info;std::vector<std::vector<uint8_t>> packets;std::string error;
+        check(ReadSpac(source,info,packets,error)&&packets==std::vector<std::vector<uint8_t>>{packet},"alignment fill must not change access units");
+        for(size_t split=0;split<=source.size();++split) {
+            SpacStream stream;
+            check(stream.Push(source.data(),split)==(split<audio_end?AacParse::NeedMore:AacParse::Complete),"split before or within final alignment fill");
+            check(stream.Push(source.data()+split,source.size()-split)==AacParse::Complete&&stream.Complete(),"fragmented padding accepted");
+            const uint8_t zero=0;
+            check(stream.Push(&zero,1)==AacParse::Invalid&&!stream.Complete(),"zero fill cannot exceed alignment boundary");
+        }
+        auto invalid=source;invalid.push_back(0);rejected(invalid,"excess zero suffix rejected");
+        if(padding){invalid=source;invalid.back()=1;rejected(invalid,"nonzero padding rejected");}
+    }
+    // A final checksummed page can include one encoder flush packet beyond
+    // the packets required to cover priming plus the declared audible samples.
+    auto flush=spac_fixture::page(true,0,{spac_fixture::config(29)});
+    spac_fixture::append(flush,spac_fixture::page(false,0,{{0x21},{0x22},{0x23}}));
+    AacInfo flush_info;std::vector<std::vector<uint8_t>> flush_packets;std::string flush_error;
+    check(ReadSpac(flush,flush_info,flush_packets,flush_error)&&flush_packets.size()==3&&
+          flush_info.total_samples==2500,"one final flush packet preserved without extending declared duration");
+    SpacStream flush_stream;check(push(flush_stream,flush)==AacParse::Complete,"incremental final flush packet");
     // Observed native HE-AACv2 setup, paired with synthetic access units only.
     check(spac_fixture::asc(29,1)==std::vector<uint8_t>({0xeb,0x8a,0x08,0x00}),"observed HE-AACv2 config encoding");
     auto observed=spac_fixture::page(true,0,{spac_fixture::config(29,8314226,5119)});
@@ -62,7 +90,7 @@ int RunSpacStreamTests() {
     auto setup=spac_fixture::page(true,0,{spac_fixture::config()});
     auto gap=setup;spac_fixture::append(gap,spac_fixture::page(false,1,{{1},{2},{3}}));rejected(gap,"initial frame gap");
     auto duplicate=setup;spac_fixture::append(duplicate,spac_fixture::page(false,0,{{1}}));spac_fixture::append(duplicate,spac_fixture::page(false,0,{{2},{3}}));rejected(duplicate,"duplicate frame base");
-    auto excess=setup;spac_fixture::append(excess,spac_fixture::page(false,0,{{1},{2},{3},{4}}));rejected(excess,"extra access units after expected end");
+    auto excess=setup;spac_fixture::append(excess,spac_fixture::page(false,0,{{1},{2},{3},{4},{5}}));rejected(excess,"more than one flush access unit after expected end");
     auto restart=setup;spac_fixture::append(restart,setup);spac_fixture::append(restart,spac_fixture::page(false,0,{{1},{2},{3}}));rejected(restart,"repeated setup restart");
     auto bad=spac_fixture::config();bad[2]='o';rejected(spac_fixture::page(true,0,{bad}),"non-mp4a codec");
     bad=spac_fixture::config(42);SpacStream unsupported;

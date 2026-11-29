@@ -52,6 +52,55 @@ std::unique_ptr<Capture> Captured(const std::vector<uint8_t>& source) {
     assert(buffers.active.empty()&&buffers.ready.size()==1&&buffers.ready[0]->spac.Complete());
     return std::move(buffers.ready[0]);
 }
+void* NativeScopedDecode(void* context,void* result,decoded_output::Span* decoded,
+                         decoded_output::Span* encoded,bool outer) {
+    if(!outer) {
+        assert(!aac_decoder_scope.owner&&!aac_decoder_scope.reader);
+        return result;
+    }
+    const auto reader=reinterpret_cast<uintptr_t*>(context)[2];
+    assert(aac_decoder_scope.owner==reinterpret_cast<uintptr_t>(context)&&aac_decoder_scope.reader==reader);
+    // A nested unrelated decoder must not inherit the AAC reader, and must
+    // restore the outer reader before its compressed-input callback resumes.
+    assert(DecodedSinkHook(reinterpret_cast<void*>(1),result,decoded,encoded,false)==result);
+    assert(aac_decoder_scope.owner==reinterpret_cast<uintptr_t>(context)&&aac_decoder_scope.reader==reader);
+    const auto source=spac_fixture::stream(29,true);
+    AacView view{source.data(),source.size()};uint64_t status[2]{};
+    AacPushHook(reinterpret_cast<void*>(reader),status,&view);
+    SetLastError(4321);return result;
+}
+void TestDecoderScope(uintptr_t* decoder,uintptr_t reader) {
+    CaptureBuffers buffers;PlaybackQualityTracker quality;
+    decoded_sink_target=reinterpret_cast<void*>(1);
+    const auto previous_decode=original_decoded_process;original_decoded_process=NativeScopedDecode;
+    // Construction precedes ownership: only the feed under the decoder can
+    // associate this separately allocated reader with playback.
+    AacInitializeHook(reinterpret_cast<void*>(reader),false);
+    Slot observed{};
+    while(Pop(observed))ProcessCaptureEvent(observed,buffers,quality,false,true,CaptureEpoch());
+    assert(buffers.active.size()==1&&!buffers.active.begin()->second->aac_ownership_started);
+    aac_decoder_scope={7,8};decoded_output::Span decoded{},encoded{};
+    assert(DecodedSinkHook(decoder,decoder,&decoded,&encoded,true)==decoder&&GetLastError()==4321);
+    assert(aac_decoder_scope.owner==7&&aac_decoder_scope.reader==8);
+    while(Pop(observed))ProcessCaptureEvent(observed,buffers,quality,false,true,CaptureEpoch());
+    assert(buffers.ready.size()==1&&buffers.ready[0]->decoder_owner==reinterpret_cast<uintptr_t>(decoder));
+    assert(buffers.ready[0]->aac_ownership_started&&buffers.ready[0]->spac.Complete());
+    // Reusing the reader under another decoder must discard the partial stream
+    // rather than attach the previous owner's bytes to the new track.
+    CaptureBuffers changed;
+    Slot input{};input.context=reader;input.capture=true;input.epoch=CaptureEpoch();input.time=Now();
+    input.kind=AudioEventKind::AacBegin;
+    ProcessCaptureEvent(input,changed,quality,false,true,CaptureEpoch());
+    const auto source=spac_fixture::stream(29,true);
+    input.kind=AudioEventKind::AacBytes;input.aac_owner=reinterpret_cast<uintptr_t>(decoder);input.length=17;
+    memcpy(input.bytes,source.data(),input.length);
+    ProcessCaptureEvent(input,changed,quality,false,true,CaptureEpoch());
+    assert(changed.active.size()==1&&changed.active.begin()->second->decoder_owner==input.aac_owner);
+    ++input.aac_owner;
+    ProcessCaptureEvent(input,changed,quality,false,true,CaptureEpoch());
+    assert(changed.active.empty()&&changed.ready.empty());
+    aac_decoder_scope={};decoded_sink_target=nullptr;original_decoded_process=previous_decode;
+}
 void TestPipeline(const std::wstring& root) {
     const auto source=spac_fixture::stream(29,true);
     auto capture=Captured(source);
@@ -192,6 +241,9 @@ void TestPipeline(const std::wstring& root) {
 void RealSample(const std::wstring& input,const std::wstring& output) {
     const auto source=Read(input);AacInfo info;std::vector<std::vector<uint8_t>> packets;std::string error;
     assert(ReadSpac(source,info,packets,error));Tags tags;
+    const auto captured=Captured(source);
+    assert(ValidateFinalCapture(*captured)==FinalCaptureValidation::Valid);
+    assert(captured->spac.info.total_samples==info.total_samples&&captured->spac.info.config==info.config);
     tags.fields={{"TITLE","Native AAC sample"},{"HISTORY_CAPTURE","native compressed SpAC AAC packets"},{"HISTORY_COMPLETE_LISTEN","1"}};
     std::vector<uint8_t> m4a;assert(MakeAacM4a(info,packets,tags,m4a,error));
     AacFile inspected;assert(InspectAacM4a(m4a.data(),m4a.size(),inspected)&&inspected.complete);
@@ -259,6 +311,28 @@ int wmain(int argc,wchar_t** argv) {
     assert(FlushSettings(5000)&&GetPrivateProfileIntW(L"To Disk",L"AAC",9,ini.c_str())==1);
     queue=static_cast<Slot*>(HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(Slot)*capacity));assert(queue);
     event=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(event);
+    // A separately allocated reader must resolve only through the active
+    // decoder's owned-reader field and the discovered feed vtable slot.
+    uintptr_t reader_table[3]={0,0,reinterpret_cast<uintptr_t>(&NativePush)};
+    uintptr_t reader=reinterpret_cast<uintptr_t>(reader_table);
+    uintptr_t decoder[3]={0,0,reinterpret_cast<uintptr_t>(&reader)};
+    aac_targets[1]=reinterpret_cast<void*>(&NativePush);
+    SetLastError(1234);
+    const auto resolved=ResolveAacDecoder(decoder);
+    assert(resolved.owner==reinterpret_cast<uintptr_t>(decoder)&&resolved.reader==reinterpret_cast<uintptr_t>(&reader));
+    assert(GetLastError()==1234);
+    reader_table[2]=0;assert(!ResolveAacDecoder(decoder).owner);
+    reader_table[2]=reinterpret_cast<uintptr_t>(&NativePush);
+    assert(!ResolveAacDecoder(reinterpret_cast<void*>(1)).owner);
+    // Capture events carry ownership only for the exact reader in this thread.
+    aac_decoder_scope=resolved;
+    QueueAac(&reader,AudioEventKind::AacBegin,nullptr,0,Now(),CaptureEpoch());
+    Slot ownership_event{};assert(Pop(ownership_event)&&ownership_event.aac_owner==resolved.owner);
+    QueueAac(reinterpret_cast<void*>(0x1234),AudioEventKind::AacBegin,nullptr,0,Now(),CaptureEpoch());
+    assert(Pop(ownership_event)&&ownership_event.aac_owner==0);
+    aac_decoder_scope={};
+    TestDecoderScope(decoder,reinterpret_cast<uintptr_t>(&reader));
+    aac_targets[1]=nullptr;
     TestPipeline(root);
     // Disable and re-enable using the real menu setter. No hook replacement or
     // restart occurs; a fresh stream follows the same capture/parser pipeline.

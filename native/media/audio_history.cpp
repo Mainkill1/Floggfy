@@ -112,6 +112,7 @@ enum class AudioEventKind : unsigned { OggPage,FlacBegin,FlacBytes,FlacFrame,Fla
     AacBegin,AacBytes,AacError,AacDestroy,Mp3Begin,Mp3Bytes,Mp3Boundary };
 enum class FlacErrorSource : unsigned { None,ReadCallback,FrameCallback,DecoderCallback };
 struct Slot { uintptr_t context; unsigned length; double time; AudioEventKind kind;unsigned epoch; uint64_t input_length;
+    uintptr_t aac_owner;
     uint64_t sequence,mp3_generation;
     uint32_t format; bool capture;
     FlacErrorSource error_source;
@@ -687,6 +688,27 @@ static void RequestDecodedFallback(DecodedFallbackReason reason) noexcept {
         empty,unsigned(reason),std::memory_order_release,std::memory_order_relaxed);
     decoded_fallback_requested.store(true,std::memory_order_release);
 }
+// The AAC reader is separately allocated. Prove its relationship on each
+// synchronous decoder invocation rather than subtracting an invented offset.
+struct AacDecoderScope {
+    uintptr_t owner=0,reader=0;
+};
+static thread_local AacDecoderScope aac_decoder_scope;
+static AacDecoderScope ResolveAacDecoder(void* context) noexcept {
+    AacDecoderScope result{};
+    if(!context||!AACEnabled()||!aac_targets[1])return result;
+    const auto error=GetLastError();
+    uintptr_t reader=0,table=0,push=0;SIZE_T copied=0;
+    const auto read=[&](uintptr_t at,uintptr_t& value) {
+        return ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(at),
+            &value,sizeof(value),&copied)&&copied==sizeof(value);
+    };
+    const auto owner=reinterpret_cast<uintptr_t>(context);
+    if(owner<=std::numeric_limits<uintptr_t>::max()-0x10&&read(owner+0x10,reader)&&reader&&
+       read(reader,table)&&table<=std::numeric_limits<uintptr_t>::max()-0x10&&
+       read(table+0x10,push)&&push==reinterpret_cast<uintptr_t>(aac_targets[1]))result={owner,reader};
+    SetLastError(error);return result;
+}
 static void* DecodedSinkHook(void* context,void* result,decoded_output::Span* decoded,
                              decoded_output::Span* encoded,bool mode) {
     auto callback=audio_callbacks.Enter();
@@ -696,7 +718,10 @@ static void* DecodedSinkHook(void* context,void* result,decoded_output::Span* de
     const auto dump_started=dumping?Now():0;
     const auto mp3_epoch=CaptureEpoch();
     const auto mp3_generation=DownloadsEnabled()?Mp3Generation(reinterpret_cast<uintptr_t>(context),mp3_epoch,true):0;
+    const auto previous_aac_scope=aac_decoder_scope;
+    aac_decoder_scope=ResolveAacDecoder(context);
     auto* native_result=original_decoded_process(context,result,decoded,encoded,mode);
+    aac_decoder_scope=previous_aac_scope;
     const auto native_error=GetLastError();
     const bool was_enabled=decoded_accelerator.Enabled();
     const auto speed=CaptureSpeed();size_t produced=0,consumed=0,kept=0;
@@ -909,6 +934,7 @@ static void QueueAac(void* context,AudioEventKind kind,const unsigned char* byte
         if(count==capacity)RecordCaptureQueueLossLocked(reinterpret_cast<uintptr_t>(context),epoch);
         else {
             auto& s=PushCaptureSlotLocked(reinterpret_cast<uintptr_t>(context),kind,unsigned(size),time,epoch);
+            s.aac_owner=aac_decoder_scope.reader==reinterpret_cast<uintptr_t>(context)?aac_decoder_scope.owner:0;
             s.format=status;
             if(size)memcpy(s.bytes,bytes,size);
         }
@@ -943,6 +969,7 @@ static void* AacDestroyHook(void* context,unsigned flags) {
     return original_aac_destroy(context,flags);
 }
 struct Capture {
+    bool aac_ownership_started=false;
     RecordCounter stream_counter;
     Stream stream;
     bool lossless=false,metadata=false,aac=false,mp3=false,ambiguous=false;
@@ -2739,7 +2766,7 @@ static void RememberBoundCaptureIdentity(CaptureBuffers& buffers,const Media& me
 }
 static void BeginCaptureOwnership(Capture& capture,CaptureBuffers& buffers,
                                   ownership::DecoderCodec codec,uintptr_t context,
-                                  uint32_t stream,double time,unsigned epoch,uint64_t sequence=0) {
+                                  uint32_t stream,double time,unsigned epoch,uint64_t sequence=0,uintptr_t aac_owner=0) {
     capture.capture_context=context;
     capture.stream_counter.Begin(RecordKind::Stream);
     capture.association.reset();capture.exact_identity=false;capture.fallback_ambiguous=false;
@@ -2761,6 +2788,7 @@ static void BeginCaptureOwnership(Capture& capture,CaptureBuffers& buffers,
     else verified=observing; // The decoded dispatcher context is the MP3 decoder owner.
     uintptr_t owner=0;
     if(verified)ownership::NormalizeDecoderOwner(context,delta,owner);
+    if(codec==ownership::DecoderCodec::Aac&&observing)owner=aac_owner;
     capture.decoder_owner=owner;
     capture.identity_closed_at=0;
     if(owner) {
@@ -3181,7 +3209,7 @@ static void ProcessAacCapture(const Slot& s,CaptureBuffers& buffers) {
         if(found==active.end()&&active.size()>=16){Log(LogKind::Failure,"AAC decoder limit reached; stream ignored");return;}
         auto capture=std::make_unique<Capture>();capture->aac=true;capture->born=s.time;
         if(found!=active.end())buffers.RecordLostActive(found->second.get(),ownership::CaptureAbortReason::Reinitialized);
-        BeginCaptureOwnership(*capture,buffers,ownership::DecoderCodec::Aac,s.context,0,s.time,s.epoch,s.sequence);
+        capture->capture_context=s.context;capture->capture_epoch=s.epoch;
         active[s.context]=std::move(capture);return;
     }
     if(found==active.end()||!found->second->aac)return;
@@ -3192,6 +3220,13 @@ static void ProcessAacCapture(const Slot& s,CaptureBuffers& buffers) {
         return;
     }
     auto& c=*found->second;
+    if(!c.aac_ownership_started) {
+        BeginCaptureOwnership(c,buffers,ownership::DecoderCodec::Aac,s.context,0,s.time,s.epoch,s.sequence,s.aac_owner);
+        c.aac_ownership_started=true;
+    } else if(c.decoder_owner!=s.aac_owner) {
+        buffers.DiscardActive(active,found,ownership::CaptureAbortReason::InvalidData);
+        return;
+    }
     if(!c.spac.MemoryUsage()&&buffers.AvailableBytes()<65536+64) {
         buffers.DiscardActive(active,found);Log(LogKind::Failure,"AAC capture memory limit; stream discarded");return;
     }
