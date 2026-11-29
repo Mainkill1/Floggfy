@@ -145,10 +145,16 @@ static bool ReadWindowsPlaybackFallback(Settings& target,const settings_file::Sn
 static bool ReadBlockUpdates(Settings& target,const settings_file::Snapshot& file) {
     return file.ReadChoice(settings_file::Find(file.text,L"BlockUpdates",L"[Misc]"),target.block_updates,1,{0,1});
 }
-static bool ReadBlockCrashDumps(Settings& target,const settings_file::Snapshot& file) {
-    const auto current=settings_file::Find(file.text,L"BlockCrashDumps",L"[Telemetry]");
-    const auto legacy=settings_file::Find(file.text,L"BlockCrashDumps",L"[Misc]");
-    file.ReadChoice(current.present?current:legacy,target.block_crash_dumps,1,{0,1});
+static constexpr wchar_t crash_dump_key[]=L"DirectCrashDumpsToNull";
+static constexpr wchar_t legacy_crash_dump_key[]=L"BlockCrashDumps";
+static settings_file::IniValue LegacyCrashDumpSetting(std::wstring_view text) {
+    const auto telemetry=settings_file::Find(text,legacy_crash_dump_key,L"[Telemetry]");
+    return telemetry.present?telemetry:settings_file::Find(text,legacy_crash_dump_key,L"[Misc]");
+}
+static bool ReadDirectCrashDumpsToNull(Settings& target,const settings_file::Snapshot& file) {
+    const auto current=settings_file::Find(file.text,crash_dump_key,L"[Debug]");
+    const auto legacy=LegacyCrashDumpSetting(file.text);
+    file.ReadChoice(current.present?current:legacy,target.direct_crash_dumps_to_null,1,{0,1});
     return file.readable&&(!current.present||legacy.present);
 }
 static bool ReadNetworkKillSwitch(Settings& target,const settings_file::Snapshot& file) {
@@ -282,12 +288,13 @@ static bool ReadMatcherOptions(Settings& target,const settings_file::Snapshot& f
 }
 static void InsertMissingRestartDefaults(std::wstring& text) {
     MigrateCategories(text);MigrateBlockingOptions(text);
-    if(!settings_file::Find(text,L"BlockCrashDumps",L"[Telemetry]").present) {
-        const auto legacy=settings_file::Find(text,L"BlockCrashDumps",L"[Misc]");
+    if(!settings_file::Find(text,crash_dump_key,L"[Debug]").present) {
+        const auto legacy=LegacyCrashDumpSetting(text);
         const bool opted_out=legacy.present&&!legacy.duplicate&&legacy.raw_value==L"0";
-        settings_file::Set(text,L"BlockCrashDumps",opted_out?L"0":L"1",L"[Telemetry]");
+        settings_file::Set(text,crash_dump_key,opted_out?L"0":L"1",L"[Debug]");
     }
-    settings_file::Erase(text,L"BlockCrashDumps",L"[Misc]");
+    settings_file::Erase(text,legacy_crash_dump_key,L"[Telemetry]");
+    settings_file::Erase(text,legacy_crash_dump_key,L"[Misc]");
     if(!settings_file::Find(text,L"MarkedWhenDownloaded",L"[Misc]").present)
         settings_file::Set(text,L"MarkedWhenDownloaded",L"1",L"[Misc]");
     if(!settings_file::Find(text,L"MetadataCacheReadMiB",L"[History]").present)
@@ -406,7 +413,7 @@ void InitSettings(HMODULE proxy) {
     startup_options_pending|=file.ReadChoice(settings_file::Find(file.text,L"NeverPause"),settings.never_pause,-1,{-1,0,1});
     startup_options_pending|=ReadNetworkKillSwitch(settings,file);
     startup_options_pending|=ReadBlockUpdates(settings,file);
-    startup_options_pending|=ReadBlockCrashDumps(settings,file);
+    startup_options_pending|=ReadDirectCrashDumpsToNull(settings,file);
     startup_options_pending|=file.ReadChoice(CategorizedValue(file.text,L"LogLevel"),settings.log_level,1,{0,1,2,4});
     startup_options_pending|=file.readable&&(settings_file::Find(file.text,L"Log").present||settings_file::Find(file.text,L"DebugLog").present);
     startup_options_pending|=ReadRestartOptions(settings,file);
@@ -454,18 +461,18 @@ bool ReadBlockUpdatesSetting(HMODULE proxy) noexcept {
         return parsed.block_updates;
     }catch(...){return true;}
 }
-bool ReadBlockCrashDumpsSetting(HMODULE proxy) noexcept {
+bool ReadDirectCrashDumpsToNullSetting(HMODULE proxy) noexcept {
     try {
         const auto path=StartupSettingsPath(proxy);
         if(path.empty())return true;
         if(!ReadDownloads(path))return false;
         Settings parsed;
-        ReadBlockCrashDumps(parsed,settings_file::Snapshot(path));
-        return parsed.block_crash_dumps;
+        ReadDirectCrashDumpsToNull(parsed,settings_file::Snapshot(path));
+        return parsed.direct_crash_dumps_to_null;
     }catch(...){return true;}
 }
-bool BlockCrashDumps() {
-    SharedSrw guard(lock);return settings.downloads&&settings.block_crash_dumps;
+bool DirectCrashDumpsToNull() {
+    SharedSrw guard(lock);return settings.downloads&&settings.direct_crash_dumps_to_null;
 }
 Settings GetSettings() {
     SharedSrw guard(lock);return settings;

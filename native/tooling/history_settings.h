@@ -26,7 +26,7 @@ struct Settings {
     bool block_crash_reports=true,block_internal_logging=true,block_track_errors=true,block_ai_telemetry=true;
     bool block_queued_telemetry=true;
     bool dump_telemetry=false; // Restart-only opt-in readable blocked-request log.
-    bool block_crash_dumps=true; // Local Spotify Crashpad dumps, restart-only.
+    bool direct_crash_dumps_to_null=true; // Local Spotify Crashpad dumps, restart-only.
     bool block_updates=true; // Update function hooks and mapped URL redirect; independent of capture.
     bool marked_when_downloaded=true; // Local saved-date index and playlist column.
     bool network_patch=false; // INI-only startup opt-in; requires a full restart.
@@ -43,8 +43,8 @@ void InitSettings(HMODULE proxy);
 // Read only the strict default-on startup preference beside the supplied
 // module. This does not create files, start persistence, or initialize logs.
 bool ReadBlockUpdatesSetting(HMODULE proxy) noexcept;
-bool ReadBlockCrashDumpsSetting(HMODULE proxy) noexcept;
-bool BlockCrashDumps();
+bool ReadDirectCrashDumpsToNullSetting(HMODULE proxy) noexcept;
+bool DirectCrashDumpsToNull();
 Settings GetSettings();
 bool SetDownloads(bool enabled);
 bool SetOgg(bool enabled);

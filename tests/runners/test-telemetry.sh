@@ -31,7 +31,7 @@ x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" \
 python3 tools/embed_assets.py
 x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" \
     tests/windows_settings_test.cpp -lole32 -luuid -lshell32 -o "$floggfy_privacy_root/settings.exe"
-for scenario in new missing zero legacy-zero crash-dumps-zero crash-dumps-legacy-zero crash-dumps-precedence \
+for scenario in new missing zero legacy-zero crash-dumps-zero crash-dumps-legacy-zero crash-dumps-telemetry-zero crash-dumps-precedence \
     blocking-legacy-one blocking-legacy-zero blocking-precedence blocking-category-zero; do
     "$floggfy_privacy_root/settings.exe" "$scenario"
 done

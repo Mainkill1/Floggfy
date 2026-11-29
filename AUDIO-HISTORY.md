@@ -110,6 +110,9 @@ DebugNetworking=0
 DebugHookDiagnostics=0
 ; Saves raw streams and matching metadata to Save Location\DumpStreams; restart required.
 DumpStreams=0
+; With Downloads on, Floggfy stops Spotify's Crashpad helper before it can write dumps.
+; Set to 0 to allow Crashpad dumps. Restart Spotify to apply.
+DirectCrashDumpsToNull=1
 
 [Matcher]
 ; New media starts before retiring an unmatched stream (1-100).
@@ -289,6 +292,11 @@ ConvertNumberedFilenames=0
   offsets include known omitted input. Unknown loss makes logical offsets null.
   Dumps survive ordinary recording rejection and are retained until deleted.
   A clean stop adds `session_end`; its absence indicates an interrupted session.
+- `DirectCrashDumpsToNull=1` under `[Debug]` stops Spotify's Crashpad helper while
+  Downloads is on. Floggfy blocks launches it can intercept and closes the embedded
+  helper at startup if Spotify started it first and the helper loads Floggfy.
+  The helper exits before it can write a dump. Set `0` and restart Spotify to
+  allow Crashpad dumps. Windows Error Reporting uses separate system settings.
 - **DebugConnect:** `[Debug]`, default `0`; requires `LogLevel=4`. Enables cached
   Connect target observations and passive local action requests. `0` opts out of
   those observations even with deep networking enabled. No discovery, playback

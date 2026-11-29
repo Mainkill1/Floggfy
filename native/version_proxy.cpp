@@ -416,7 +416,7 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     if(name&&!_wcsicmp(name+1,L"rundll32.exe"))return 0;
     const bool spotify_main = name && !_wcsicmp(name + 1, L"Spotify.exe") && !wcsstr(GetCommandLineW(), L"--type=");
     if (!spotify_main) {
-        const bool block_crash_dumps=history::ReadBlockCrashDumpsSetting(proxy_module);
+        const bool block_crash_dumps=history::ReadDirectCrashDumpsToNullSetting(proxy_module);
         // Chrome can spawn the embedded handler before the parent's hooks are ready.
         if(block_crash_dumps&&name&&!_wcsicmp(name+1,L"Spotify.exe")) {
             bool crash_handler=false;
@@ -478,7 +478,7 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     // Do not wait for CEF: it cannot cover the separate crash reporter process.
     const int child_mode=startup_settings.block_updates?2:startup_settings.hook_all_sub_processes;
     if(privacy::PrepareCrash(startup_settings.block_telemetry&&startup_settings.block_crash_reports,
-                             proxy_module,child_mode,history::BlockCrashDumps()))
+                             proxy_module,child_mode,history::DirectCrashDumpsToNull()))
         privacy::FinalizeCrash(MH_ApplyQueued()==MH_OK);
     updates::ConfigureSpotifyDllPreload(startup_settings.block_updates);
     // Launcher mode may resume application entry now: the update loader gate
