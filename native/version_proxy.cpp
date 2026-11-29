@@ -472,6 +472,12 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
             if(updates::Attach(module)) {
                 Log(updates::Blocked()?"BlockUpdates=1; update download/ready hooks and URL redirect active":
                                        "BlockUpdates=0; update hooks active in pass-through mode");
+            } else if(updates::LastError()==ERROR_RETRY) {
+                update_hook_attempted=false;
+                if(startup_settings.block_updates&&i>=80) {
+                    TerminateProcess(GetCurrentProcess(),ERROR_DLL_INIT_FAILED);
+                    FreeLibrary(module);return 0;
+                }
             } else {
                 char line[192];
                 std::snprintf(line,sizeof(line),"Block Updates hooks unavailable; requested=%u win32_error=%lu",

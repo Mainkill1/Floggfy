@@ -71,6 +71,25 @@ std::vector<std::uint8_t> Image(std::uint32_t download_begin=0x1100,
 int main() {
     updates::Targets targets{};
     auto image=Image();
+    assert(updates::MappedImportsReady(image.data(),image.size()));
+
+    // A mapped DLL becomes visible before the loader has replaced raw IAT
+    // hint/name RVAs. Hook installation must wait rather than suspend that
+    // half-loaded module.
+    Put<std::uint32_t>(image,0x98+112+12*8,0x5400);
+    Put<std::uint32_t>(image,0x98+112+12*8+4,16);
+    Put<std::uint64_t>(image,0x5400,0x5300);
+    assert(!updates::MappedImportsReady(image.data(),image.size()));
+    Put<std::uint64_t>(image,0x5400,
+        reinterpret_cast<std::uintptr_t>(image.data())+0x5300);
+    assert(updates::MappedImportsReady(image.data(),image.size()));
+    Put<std::uint64_t>(image,0x5400,UINT64_C(0x80000000000001f8));
+    assert(updates::MappedImportsReady(image.data(),image.size()));
+    Put<std::uint32_t>(image,0x98+112+12*8,0x8ff8);
+    Put<std::uint32_t>(image,0x98+112+12*8+4,16);
+    assert(!updates::MappedImportsReady(image.data(),image.size()));
+
+    image=Image();
     assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::Found);
     assert(targets.download==0x1100&&targets.ready==0x2100);
 

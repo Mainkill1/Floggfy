@@ -26,7 +26,14 @@ int wmain(int argc,wchar_t** argv) {
     assert(!updates::Attach(GetModuleHandleW(L"kernel32.dll")));
     assert(!updates::Available()&&!updates::Blocked()&&updates::LastError()!=ERROR_SUCCESS);
 
-    HMODULE module=LoadLibraryExW(argv[1],nullptr,DONT_RESOLVE_DLL_REFERENCES);
+    HMODULE unresolved=LoadLibraryExW(argv[1],nullptr,DONT_RESOLVE_DLL_REFERENCES);
+    assert(unresolved);
+    assert(updates::Initialize(false));
+    assert(!updates::Attach(unresolved));
+    assert(!updates::Available()&&!updates::Blocked()&&updates::LastError()==ERROR_RETRY);
+    FreeLibrary(unresolved);
+
+    HMODULE module=LoadLibraryW(argv[1]);
     assert(module);
     auto download=Export<UpdateDownload>(module,"FixtureUpdateDownload");
     auto ready=Export<UpdateReady>(module,"FixtureUpdateReady");

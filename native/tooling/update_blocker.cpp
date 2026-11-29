@@ -96,10 +96,19 @@ bool Attach(HMODULE spotify) {
     MODULEINFO info{};
     if(!spotify||!K32GetModuleInformation(GetCurrentProcess(),spotify,&info,sizeof(info)))
         return Fail(GetLastError());
+    // GetModuleHandle can observe Spotify.dll after mapping but before its IAT
+    // has been fixed up. Do no full-image work until that load phase ends.
+    if(!MappedImportsReady(static_cast<const std::uint8_t*>(info.lpBaseOfDll),info.SizeOfImage))
+        return Fail(ERROR_RETRY);
     Targets targets{};
     const auto result=DiscoverTargets(static_cast<const std::uint8_t*>(info.lpBaseOfDll),
                                       info.SizeOfImage,targets);
     if(result!=DiscoveryResult::Found)return Fail(Error(result));
+    if(requested) {
+        const char* address=nullptr;
+        if(!SetUpdateUrlRedirect(spotify,true,&address)||!UpdateUrlRedirected(address))
+            return Fail(GetLastError());
+    }
     auto* const base=static_cast<std::uint8_t*>(info.lpBaseOfDll);
     void* const download=base+targets.download;
     void* const ready=base+targets.ready;

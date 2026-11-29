@@ -29,6 +29,8 @@ struct Image {
     std::uint16_t section_count=0;
     std::uint32_t exceptions=0;
     std::uint32_t exception_size=0;
+    std::size_t directories=0;
+    std::uint32_t directory_count=0;
 };
 struct Section {
     std::uint32_t rva=0;
@@ -51,6 +53,8 @@ bool Parse(const std::uint8_t* base,std::size_t available,Image& image) noexcept
        !Read(base,available,nt+24+112+3*8,image.exceptions)||
        !Read(base,available,nt+24+112+3*8+4,image.exception_size))return false;
     image.sections=std::size_t(nt)+24+optional_size;
+    image.directories=std::size_t(nt)+24+112;
+    image.directory_count=directories;
     image.base=base;image.available=available;
     return Range(available,image.sections,std::size_t(image.section_count)*section_size)&&
         image.exception_size>=runtime_function_size&&
@@ -144,6 +148,27 @@ DiscoveryResult Find(const Image& image,const char* text,std::size_t length,
     if(literal_result!=DiscoveryResult::Found)return literal_result;
     return FindOwner(image,literal,minimum_size,maximum_size,function);
 }
+}
+
+bool MappedImportsReady(const std::uint8_t* mapped_image,std::size_t available) noexcept {
+    Image image{};
+    if(!Parse(mapped_image,available,image))return false;
+    constexpr std::uint32_t iat_directory=12;
+    if(image.directory_count<=iat_directory)return true;
+    std::uint32_t rva=0,size=0;
+    const auto entry=image.directories+iat_directory*8;
+    if(!Read(image.base,image.available,entry,rva)||
+       !Read(image.base,image.available,entry+4,size))return false;
+    if(!rva&&!size)return true;
+    if(!rva||!size||size%sizeof(std::uint64_t)||!Range(image.size,rva,size))return false;
+    for(std::size_t offset=0;offset<size;offset+=sizeof(std::uint64_t)) {
+        std::uint64_t pointer=0;
+        if(!Read(image.base,image.available,std::size_t(rva)+offset,pointer))return false;
+        // Raw hint/name RVAs are ordinary 32-bit values. Ordinal imports keep
+        // IMAGE_ORDINAL_FLAG64 set and may legitimately remain in the table.
+        if(pointer&&pointer<=UINT32_MAX)return false;
+    }
+    return true;
 }
 
 DiscoveryResult DiscoverTargets(const std::uint8_t* mapped_image,std::size_t available,
