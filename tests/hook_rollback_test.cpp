@@ -33,6 +33,17 @@ int main() {
     active_callback.ObserveQuiescence(false);
     assert(!active_callback.CanRelease());
 
+    for(unsigned failure=0;failure<5;++failure) {
+        unsigned disables=0,removes=0;
+        const bool released=hooks::RollbackPair(
+            [&](unsigned index){++disables;return failure!=1+index;},
+            [&]{return failure!=3;},
+            [&](unsigned index){++removes;return failure!=4||index!=1;});
+        assert(disables==2);
+        assert(removes==(failure>=1&&failure<=3?0u:2u));
+        assert(released==(failure==0));
+    }
+
     hooks::CallbackCounter counter;
     assert(counter.Active() == 0);
     {

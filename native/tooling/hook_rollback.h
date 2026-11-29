@@ -22,6 +22,19 @@ struct RollbackStatus {
     bool CanRelease() const noexcept { return disabled && removed && quiescent; }
 };
 
+template<class Disable,class Quiesce,class Remove>
+bool RollbackPair(Disable disable,Quiesce quiesce,Remove remove) {
+    RollbackStatus result;
+    result.ObserveDisable(disable(0));
+    result.ObserveDisable(disable(1));
+    result.ObserveQuiescence(quiesce());
+    if(result.disabled&&result.quiescent) {
+        result.ObserveRemove(remove(0));
+        result.ObserveRemove(remove(1));
+    } else result.ObserveRemove(false);
+    return result.CanRelease();
+}
+
 class CallbackCounter {
 public:
     class Guard {

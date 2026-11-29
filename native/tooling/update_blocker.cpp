@@ -1,4 +1,5 @@
 #include "update_blocker.h"
+#include "hook_rollback.h"
 #include "spotify_update_discovery.h"
 #include "update_url_patch.h"
 #include "../vendor/minhook/include/MinHook.h"
@@ -23,13 +24,16 @@ std::atomic<UpdateReady> original_ready{nullptr};
 bool initialized=false,attached=false,available=false,requested=false;
 HMODULE attached_module=nullptr;
 DWORD last_error=ERROR_NOT_READY;
+hooks::CallbackCounter callbacks;
 
 void __fastcall HookUpdateDownload(void* self,void* version,void* url,void* request) {
+    auto callback=callbacks.Enter();
     if(blocking.load(std::memory_order_acquire))return;
     const auto original=original_download.load(std::memory_order_acquire);
     if(original)original(self,version,url,request);
 }
 void __fastcall HookUpdateReady(void* self,bool success,bool critical,bool apply) {
+    auto callback=callbacks.Enter();
     if(blocking.load(std::memory_order_acquire))return;
     const auto original=original_ready.load(std::memory_order_acquire);
     if(original)original(self,success,critical,apply);
@@ -55,27 +59,45 @@ template<class T> T Function(void* value) {
 bool Apply(bool enabled) {
     if(!attached)return Fail(ERROR_NOT_READY);
     const char* address=nullptr;
+    requested=enabled;
+    // Every failed transition is pass-through. A stale URL redirect may still
+    // prevent an opted-out update check until the restore is retried, but the
+    // detours never suppress either original function in that state.
+    blocking.store(false,std::memory_order_release);
     if(enabled) {
         if(!SetUpdateUrlRedirect(attached_module,true,&address)||
            !UpdateUrlRedirected(address)) {
-            available=false;return Fail(GetLastError());
+            available=true;return Fail(GetLastError());
         }
         blocking.store(true,std::memory_order_release);
     } else {
-        blocking.store(false,std::memory_order_release);
         if(!SetUpdateUrlRedirect(attached_module,false,&address)||
            UpdateUrlRedirected(address)) {
-            blocking.store(true,std::memory_order_release);
-            available=false;return Fail(GetLastError());
+            available=true;return Fail(GetLastError());
         }
     }
-    requested=enabled;available=true;last_error=ERROR_SUCCESS;return true;
+    available=true;last_error=ERROR_SUCCESS;return true;
 }
-void RemoveHooks(void* download,void* ready) {
-    MH_DisableHook(download);MH_DisableHook(ready);
-    MH_RemoveHook(download);MH_RemoveHook(ready);
+bool SafeDisable(MH_STATUS status) {
+    return status==MH_OK||status==MH_ERROR_DISABLED||status==MH_ERROR_NOT_CREATED;
+}
+bool SafeRemove(MH_STATUS status) {
+    return status==MH_OK||status==MH_ERROR_NOT_CREATED;
+}
+bool RemoveHooks(void* download,void* ready) {
+    blocking.store(false,std::memory_order_release);
+    void* targets[]={download,ready};
+    const bool released=hooks::RollbackPair(
+        [&](unsigned index){return SafeDisable(MH_DisableHook(targets[index]));},
+        [&]{
+            for(unsigned waited=0;callbacks.Active()&&waited<5000;++waited)Sleep(1);
+            return callbacks.Active()==0;
+        },
+        [&](unsigned index){return SafeRemove(MH_RemoveHook(targets[index]));});
+    if(!released)return false;
     original_download.store(nullptr,std::memory_order_release);
     original_ready.store(nullptr,std::memory_order_release);
+    return true;
 }
 }
 
@@ -104,11 +126,6 @@ bool Attach(HMODULE spotify) {
     const auto result=DiscoverTargets(static_cast<const std::uint8_t*>(info.lpBaseOfDll),
                                       info.SizeOfImage,targets);
     if(result!=DiscoveryResult::Found)return Fail(Error(result));
-    if(requested) {
-        const char* address=nullptr;
-        if(!SetUpdateUrlRedirect(spotify,true,&address)||!UpdateUrlRedirected(address))
-            return Fail(GetLastError());
-    }
     auto* const base=static_cast<std::uint8_t*>(info.lpBaseOfDll);
     void* const download=base+targets.download;
     void* const ready=base+targets.ready;
@@ -118,15 +135,33 @@ bool Attach(HMODULE spotify) {
     status=MH_CreateHook(download,reinterpret_cast<void*>(&HookUpdateDownload),&raw_download);
     if(status!=MH_OK)return Fail(ERROR_INVALID_FUNCTION);
     status=MH_CreateHook(ready,reinterpret_cast<void*>(&HookUpdateReady),&raw_ready);
-    if(status!=MH_OK){MH_RemoveHook(download);return Fail(ERROR_INVALID_FUNCTION);}
+    if(status!=MH_OK){
+        if(!SafeRemove(MH_RemoveHook(download))) {
+            original_download.store(Function<UpdateDownload>(raw_download),std::memory_order_release);
+            attached=true;attached_module=spotify;available=false;
+        }
+        return Fail(ERROR_INVALID_FUNCTION);
+    }
     original_download.store(Function<UpdateDownload>(raw_download),std::memory_order_release);
     original_ready.store(Function<UpdateReady>(raw_ready),std::memory_order_release);
     if(MH_QueueEnableHook(download)!=MH_OK||MH_QueueEnableHook(ready)!=MH_OK||
        MH_ApplyQueued()!=MH_OK) {
-        RemoveHooks(download,ready);return Fail(ERROR_DLL_INIT_FAILED);
+        const bool removed=RemoveHooks(download,ready);
+        if(!removed){attached=true;attached_module=spotify;available=false;}
+        return Fail(ERROR_DLL_INIT_FAILED);
     }
     attached=true;attached_module=spotify;
-    if(!Apply(requested))return false;
+    if(!Apply(requested)) {
+        const auto error=last_error;
+        if(requested) {
+            const char* ignored=nullptr;
+            SetUpdateUrlRedirect(spotify,false,&ignored);
+            if(RemoveHooks(download,ready)) {
+                attached=false;attached_module=nullptr;available=false;
+            } else available=false;
+        }
+        last_error=error;return false;
+    }
     return true;
 }
 bool SetBlocked(bool value) {

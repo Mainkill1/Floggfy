@@ -19,3 +19,4 @@ done
     native/tooling/spotify_update_discovery.cpp "${minhook_objects[@]}" -lpsapi \
     -o "$floggfy_test_dir/test.exe"
 "$floggfy_test_dir/test.exe" "$(wslpath -w "$floggfy_test_dir/update-hook-fixture.dll")"
+"$floggfy_test_dir/test.exe" "$(wslpath -w "$floggfy_test_dir/update-hook-fixture.dll")" --missing-url

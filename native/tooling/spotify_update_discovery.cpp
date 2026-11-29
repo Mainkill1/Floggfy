@@ -56,10 +56,19 @@ bool Parse(const std::uint8_t* base,std::size_t available,Image& image) noexcept
     image.directories=std::size_t(nt)+24+112;
     image.directory_count=directories;
     image.base=base;image.available=available;
-    return Range(available,image.sections,std::size_t(image.section_count)*section_size)&&
-        image.exception_size>=runtime_function_size&&
-        image.exception_size%runtime_function_size==0&&
-        Range(image.size,image.exceptions,image.exception_size);
+    if(!Range(available,image.sections,std::size_t(image.section_count)*section_size)||
+       image.exception_size<runtime_function_size||
+       image.exception_size%runtime_function_size||
+       !Range(image.size,image.exceptions,image.exception_size))return false;
+    std::uint32_t previous_begin=0;
+    for(std::size_t offset=0;offset<image.exception_size;offset+=runtime_function_size) {
+        std::uint32_t begin=0,end=0;
+        if(!Read(base,available,image.exceptions+offset,begin)||
+           !Read(base,available,image.exceptions+offset+4,end)||
+           begin>=end||(offset&&begin<previous_begin))return false;
+        previous_begin=begin;
+    }
+    return true;
 }
 bool GetSection(const Image& image,unsigned index,Section& value) noexcept {
     if(index>=image.section_count)return false;
@@ -85,19 +94,18 @@ bool ExecutableRange(const Image& image,std::uint32_t rva,std::size_t length) no
 bool RuntimeFunction(const Image& image,std::uint32_t instruction,std::size_t length,
                      std::uint32_t& begin,std::uint32_t& end) noexcept {
     const auto count=image.exception_size/runtime_function_size;
-    std::size_t low=0,high=count;
-    while(low<high) {
-        const auto middle=low+(high-low)/2;std::uint32_t candidate=0;
-        if(!Read(image.base,image.available,image.exceptions+middle*runtime_function_size,candidate))return false;
-        if(candidate<=instruction)low=middle+1;else high=middle;
+    bool found=false;
+    for(std::size_t index=0;index<count;++index) {
+        std::uint32_t candidate_begin=0,candidate_end=0;
+        const auto entry=image.exceptions+index*runtime_function_size;
+        if(!Read(image.base,image.available,entry,candidate_begin)||
+           !Read(image.base,image.available,entry+4,candidate_end))return false;
+        if(candidate_begin>instruction)break;
+        if(instruction<candidate_begin||std::uint64_t(instruction)+length>candidate_end)continue;
+        if(found)return false;
+        found=true;begin=candidate_begin;end=candidate_end;
     }
-    if(!low)return false;
-    const auto entry=image.exceptions+(low-1)*runtime_function_size;
-    if(!Read(image.base,image.available,entry,begin)||
-       !Read(image.base,image.available,entry+4,end)||begin>=end||
-       instruction<begin||std::uint64_t(instruction)+length>end||
-       !ExecutableRange(image,begin,end-begin))return false;
-    return true;
+    return found&&ExecutableRange(image,begin,end-begin);
 }
 DiscoveryResult FindLiteral(const Image& image,const char* text,std::size_t length,
                             std::uint32_t& literal) noexcept {
@@ -118,7 +126,7 @@ DiscoveryResult FindLiteral(const Image& image,const char* text,std::size_t leng
 DiscoveryResult FindOwner(const Image& image,std::uint32_t literal,
                           std::uint32_t minimum_size,std::uint32_t maximum_size,
                           std::uint32_t& function) noexcept {
-    bool found=false;
+    bool found=false;std::uint32_t reference=0;
     for(unsigned index=0;index<image.section_count;++index) {
         Section section{};if(!GetSection(image,index,section))return DiscoveryResult::InvalidImage;
         if(!(section.flags&executable)||section.extent<7)continue;
@@ -130,15 +138,16 @@ DiscoveryResult FindOwner(const Image& image,std::uint32_t literal,
             std::int32_t displacement=0;
             if(!Read(image.base,image.available,at+3,displacement))return DiscoveryResult::InvalidImage;
             if(std::int64_t(at)+7+displacement!=literal)continue;
-            std::uint32_t begin=0,end=0;
-            if(!RuntimeFunction(image,at,7,begin,end))continue;
-            const auto size=end-begin;
-            if(size<minimum_size||size>maximum_size)continue;
-            if(found&&function!=begin)return DiscoveryResult::AmbiguousTarget;
-            found=true;function=begin;
+            if(found)return DiscoveryResult::AmbiguousTarget;
+            found=true;reference=at;
         }
     }
-    return found?DiscoveryResult::Found:DiscoveryResult::MissingTarget;
+    if(!found)return DiscoveryResult::MissingTarget;
+    std::uint32_t end=0;
+    if(!RuntimeFunction(image,reference,7,function,end))return DiscoveryResult::InconsistentLayout;
+    const auto size=end-function;
+    return size>=minimum_size&&size<=maximum_size?DiscoveryResult::Found:
+        DiscoveryResult::InconsistentLayout;
 }
 DiscoveryResult Find(const Image& image,const char* text,std::size_t length,
                      std::uint32_t minimum_size,std::uint32_t maximum_size,
@@ -153,22 +162,46 @@ DiscoveryResult Find(const Image& image,const char* text,std::size_t length,
 bool MappedImportsReady(const std::uint8_t* mapped_image,std::size_t available) noexcept {
     Image image{};
     if(!Parse(mapped_image,available,image))return false;
-    constexpr std::uint32_t iat_directory=12;
-    if(image.directory_count<=iat_directory)return true;
+    constexpr std::uint32_t import_directory=1;
+    constexpr std::uint64_t ordinal_flag=UINT64_C(0x8000000000000000);
+    constexpr std::size_t descriptor_size=20;
+    if(image.directory_count<=import_directory)return true;
     std::uint32_t rva=0,size=0;
-    const auto entry=image.directories+iat_directory*8;
+    const auto entry=image.directories+import_directory*8;
     if(!Read(image.base,image.available,entry,rva)||
        !Read(image.base,image.available,entry+4,size))return false;
     if(!rva&&!size)return true;
-    if(!rva||!size||size%sizeof(std::uint64_t)||!Range(image.size,rva,size))return false;
-    for(std::size_t offset=0;offset<size;offset+=sizeof(std::uint64_t)) {
-        std::uint64_t pointer=0;
-        if(!Read(image.base,image.available,std::size_t(rva)+offset,pointer))return false;
-        // Raw hint/name RVAs are ordinary 32-bit values. Ordinal imports keep
-        // IMAGE_ORDINAL_FLAG64 set and may legitimately remain in the table.
-        if(pointer&&pointer<=UINT32_MAX)return false;
+    if(!rva||size<descriptor_size||!Range(image.size,rva,size))return false;
+    bool terminated=false;
+    for(std::size_t offset=0;offset+descriptor_size<=size;offset+=descriptor_size) {
+        std::uint32_t lookup=0,name=0,thunk=0,timestamp=0,forwarder=0;
+        const auto descriptor=std::size_t(rva)+offset;
+        if(!Read(image.base,image.available,descriptor,lookup)||
+           !Read(image.base,image.available,descriptor+4,timestamp)||
+           !Read(image.base,image.available,descriptor+8,forwarder)||
+           !Read(image.base,image.available,descriptor+12,name)||
+           !Read(image.base,image.available,descriptor+16,thunk))return false;
+        if(!lookup&&!timestamp&&!forwarder&&!name&&!thunk){terminated=true;break;}
+        if(!name||!thunk||!Range(image.size,name,1))return false;
+        const auto table=lookup?lookup:thunk;
+        bool table_terminated=false;
+        for(std::size_t slot=0;slot<=image.size/sizeof(std::uint64_t);++slot) {
+            const auto delta=slot*sizeof(std::uint64_t);
+            if(!Range(image.size,std::size_t(table)+delta,sizeof(std::uint64_t))||
+               !Range(image.size,std::size_t(thunk)+delta,sizeof(std::uint64_t)))return false;
+            std::uint64_t original=0,pointer=0;
+            if(!Read(image.base,image.available,std::size_t(table)+delta,original)||
+               !Read(image.base,image.available,std::size_t(thunk)+delta,pointer))return false;
+            if(!original){table_terminated=true;break;}
+            // With OriginalFirstThunk, compare the loader-owned IAT against
+            // the immutable lookup token. Without it, raw ordinal and 32-bit
+            // hint/name tokens are still recognizable in FirstThunk.
+            if(!pointer||pointer<=UINT32_MAX||(pointer&ordinal_flag)||
+               (lookup&&pointer==original))return false;
+        }
+        if(!table_terminated)return false;
     }
-    return true;
+    return terminated;
 }
 
 DiscoveryResult DiscoverTargets(const std::uint8_t* mapped_image,std::size_t available,

@@ -13,18 +13,25 @@ static_assert(sizeof(original_url) == 57 && sizeof(original_url) == sizeof(loopb
 inline bool SetUpdateUrlRedirect(HMODULE module,bool enabled,const char** address) {
     if(address)*address=nullptr;
     MODULEINFO info{};
+    if (!module) {SetLastError(ERROR_INVALID_HANDLE);return false;}
     if (!K32GetModuleInformation(GetCurrentProcess(), module, &info, sizeof(info))) return false;
     const auto base = static_cast<char*>(info.lpBaseOfDll);
     const size_t size = info.SizeOfImage;
-    if (size < sizeof(IMAGE_DOS_HEADER)) return false;
+    if (size < sizeof(IMAGE_DOS_HEADER)) {SetLastError(ERROR_BAD_EXE_FORMAT);return false;}
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < LONG(sizeof(*dos)) ||
-        size_t(dos->e_lfanew) > size || size - size_t(dos->e_lfanew) < sizeof(IMAGE_NT_HEADERS64)) return false;
+        size_t(dos->e_lfanew) > size || size - size_t(dos->e_lfanew) < sizeof(IMAGE_NT_HEADERS64)) {
+        SetLastError(ERROR_BAD_EXE_FORMAT);return false;
+    }
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
-        nt->FileHeader.SizeOfOptionalHeader != sizeof(IMAGE_OPTIONAL_HEADER64)) return false;
+        nt->FileHeader.SizeOfOptionalHeader != sizeof(IMAGE_OPTIONAL_HEADER64)) {
+        SetLastError(ERROR_BAD_EXE_FORMAT);return false;
+    }
     const size_t table = size_t(dos->e_lfanew) + sizeof(*nt);
-    if (nt->FileHeader.NumberOfSections > (size - table) / sizeof(IMAGE_SECTION_HEADER)) return false;
+    if (nt->FileHeader.NumberOfSections > (size - table) / sizeof(IMAGE_SECTION_HEADER)) {
+        SetLastError(ERROR_BAD_EXE_FORMAT);return false;
+    }
     const auto* sections = reinterpret_cast<const IMAGE_SECTION_HEADER*>(base + table);
 
     constexpr std::string_view original(original_url, sizeof(original_url));
@@ -51,20 +58,24 @@ inline bool SetUpdateUrlRedirect(HMODULE module,bool enabled,const char** addres
                 const auto found = bytes.find(original);
                 const auto patched = bytes.find(redirected);
                 if (found != bytes.npos || patched != bytes.npos) {
-                    if (match || (found != bytes.npos && patched != bytes.npos)) return false;
+                    if (match || (found != bytes.npos && patched != bytes.npos)) {
+                        SetLastError(ERROR_DUP_NAME);return false;
+                    }
                     already_redirected = patched != bytes.npos;
                     const auto needle = already_redirected ? redirected : original;
                     const auto offset = already_redirected ? patched : found;
-                    if (bytes.find(needle, offset + 1) != bytes.npos) return false;
+                    if (bytes.find(needle, offset + 1) != bytes.npos) {
+                        SetLastError(ERROR_DUP_NAME);return false;
+                    }
                     match = start + offset;
                 }
             }
             start += count;
         }
     }
-    if (!match) return false;
+    if (!match) {SetLastError(ERROR_NOT_FOUND);return false;}
     if(address)*address=match;
-    if(enabled==already_redirected)return true;
+    if(enabled==already_redirected){SetLastError(ERROR_SUCCESS);return true;}
 
     // Change private image data. The signed file on disk remains intact.
     DWORD previous = 0;
@@ -72,7 +83,8 @@ inline bool SetUpdateUrlRedirect(HMODULE module,bool enabled,const char** addres
     const auto replacement=enabled?redirected:original;
     std::memcpy(match,replacement.data(),replacement.size());
     DWORD ignored = 0;
-    return VirtualProtect(match,original.size(),previous,&ignored)!=FALSE;
+    if(!VirtualProtect(match,original.size(),previous,&ignored))return false;
+    SetLastError(ERROR_SUCCESS);return true;
 }
 
 inline bool UpdateUrlRedirected(const char* address) {

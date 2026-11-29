@@ -27,7 +27,9 @@
 #include "ui/to_disk_menu.h"
 #include "tooling/startup_ready.h"
 #include "tooling/network_kill_switch.h"
+#include "tooling/legacy_update_acl.h"
 #include "tooling/update_blocker.h"
+#include "tooling/update_startup_gate.h"
 
 // Spotify-local proxy. All version APIs go to the original System32 DLL.
 // The connectivity repair and optional native history stay inside Spotify.
@@ -432,6 +434,13 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
         history::LogEvent(cleanup.failed||cleanup.skipped?history::LogKind::Warning:history::LogKind::Activity,"privacy-queue",line);
     }
     history::ConfigureMarkedCatalog(startup_settings.root,startup_settings.marked_when_downloaded);
+    DWORD legacy_acl_error=ERROR_SUCCESS;
+    if(!updates::MigrateLegacyUpdateAcl(&legacy_acl_error)) {
+        char line[160];
+        std::snprintf(line,sizeof(line),"Legacy Update-folder permission cleanup failed; win32_error=%lu",
+            legacy_acl_error);
+        history::LogEvent(history::LogKind::Warning,"warning",line);
+    }
     if(!updates::Initialize(startup_settings.block_updates)) {
         char line[180];
         std::snprintf(line,sizeof(line),"Block Updates initialization failed; requested=%u actual=%u win32_error=%lu",
@@ -457,6 +466,9 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     bool privacy_started=false;
     HMODULE update_hook_module=nullptr;
     bool update_hook_attempted=false;
+    bool update_hook_attached=false;
+    DWORD update_hook_error=ERROR_NOT_READY;
+    updates::StartupGate update_startup_gate(startup_settings.block_updates);
     Log(network_patch_enabled?"NetworkPatch=1; legacy network compatibility patch enabled":
         "NetworkPatch=0; network compatibility hooks disabled");
     // Check for late module loads and retry temporary hook failures without
@@ -466,28 +478,30 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
         const bool spotify_loaded = GetModuleHandleExW(0, L"Spotify.dll", &module) != FALSE;
         if(spotify_loaded&&module!=update_hook_module) {
             update_hook_module=module;update_hook_attempted=false;
+            update_hook_attached=false;update_hook_error=ERROR_NOT_READY;
         }
         if(spotify_loaded&&!update_hook_attempted) {
             update_hook_attempted=true;
             if(updates::Attach(module)) {
+                update_hook_attached=true;update_hook_error=ERROR_SUCCESS;
                 Log(updates::Blocked()?"BlockUpdates=1; update download/ready hooks and URL redirect active":
                                        "BlockUpdates=0; update hooks active in pass-through mode");
-            } else if(updates::LastError()==ERROR_RETRY) {
-                update_hook_attempted=false;
-                if(startup_settings.block_updates&&i>=80) {
-                    TerminateProcess(GetCurrentProcess(),ERROR_DLL_INIT_FAILED);
-                    FreeLibrary(module);return 0;
-                }
             } else {
-                char line[192];
-                std::snprintf(line,sizeof(line),"Block Updates hooks unavailable; requested=%u win32_error=%lu",
-                    unsigned(startup_settings.block_updates),updates::LastError());
-                history::LogEvent(history::LogKind::Warning,"warning",line);
-                if(startup_settings.block_updates) {
-                    TerminateProcess(GetCurrentProcess(),ERROR_DLL_INIT_FAILED);
-                    FreeLibrary(module);return 0;
-                }
+                update_hook_error=updates::LastError();
+                if(updates::AttachmentFailureRetryable(update_hook_error))update_hook_attempted=false;
             }
+        }
+        const auto startup_action=update_startup_gate.Observe(
+            spotify_loaded,update_hook_attached,update_hook_error,GetTickCount64());
+        if(startup_action==updates::StartupAction::Ready)startup::SignalReady();
+        if(startup_action==updates::StartupAction::Terminate) {
+            char line[192];
+            std::snprintf(line,sizeof(line),"Block Updates hooks unavailable; requested=1 win32_error=%lu",
+                update_hook_error);
+            history::LogEvent(history::LogKind::Warning,"warning",line);
+            TerminateProcess(GetCurrentProcess(),ERROR_DLL_INIT_FAILED);
+            if(spotify_loaded)FreeLibrary(module);
+            return 0;
         }
         HMODULE cef;
         if(GetModuleHandleExW(0,L"libcef.dll",&cef)) {
@@ -518,7 +532,6 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
         history::DrainDecodedConnectMessages();
         privacy::DrainStatus();
         DrainProcessLaunchStatus();
-        if(i==0)startup::SignalReady();
         Sleep(i < 600 ? 25 : 1000);
     }
     return 0;

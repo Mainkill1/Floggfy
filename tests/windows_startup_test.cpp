@@ -24,6 +24,14 @@ int wmain(int argc,wchar_t** argv) {
   assert(argc==2);std::wstring folder=argv[1],exe=folder+L"\\Spotify.exe",dll=folder+L"\\Floggfy.dll",ini=folder+L"\\SpotifyHistory.ini";
   PROCESS_INFORMATION process{};std::wstring error;
   auto command=L"\""+exe+L"\"";STARTUPINFOW info{};info.cb=sizeof(info);
+  // A protected child that intentionally terminates must not be mistaken for
+  // a ten-second readiness timeout (the GUI suppresses the empty error).
+  HANDLE probe_ready=CreateEventW(nullptr,TRUE,FALSE,nullptr);assert(probe_ready);
+  PROCESS_INFORMATION exiting{};std::wstring exit_command=L"cmd.exe /d /c exit 7";
+  assert(CreateProcessW(nullptr,exit_command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,
+      nullptr,nullptr,&info,&exiting));
+  assert(startup::WaitForStartup(probe_ready,exiting.hProcess,10000)==startup::StartupWait::Exited);
+  CloseHandle(exiting.hThread);CloseHandle(exiting.hProcess);CloseHandle(probe_ready);
   // The issue's normal startup skips the adjacent DLL.
   assert(CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,folder.c_str(),&info,&process));
   assert(WaitForSingleObject(process.hProcess,10000)==WAIT_OBJECT_0);

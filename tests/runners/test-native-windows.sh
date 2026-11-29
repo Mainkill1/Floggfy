@@ -80,7 +80,7 @@ root=Path(sys.argv[1]);fixture=root/'startup-fixture';fixture.mkdir(exist_ok=Tru
 shutil.copy2(root/'Spotify-startup-host.exe',fixture/'Spotify.exe')
 shutil.copy2('build/version.dll',fixture/'Floggfy.dll')
 location=subprocess.check_output(['wslpath','-w',str(fixture/'Media')],text=True).strip()
-(fixture/'SpotifyHistory.ini').write_text('[To Disk]\nDownloads=0\nMenu=0\nMetadata=0\nLog=0\nSave Location='+location+'\n')
+(fixture/'SpotifyHistory.ini').write_text('[To Disk]\nDownloads=0\nMenu=0\nMetadata=0\nLog=0\nSave Location='+location+'\n[Misc]\nBlockUpdates=0\n')
 PYFIXTURE
 "$floggfy_test_root/windows-startup-test.exe" "$(wslpath -w "$floggfy_test_root/startup-fixture")"
 
@@ -101,6 +101,9 @@ x86_64-w64-mingw32-g++ "${common[@]}" tests/windows_settings_sections_test.cpp -
 x86_64-w64-mingw32-g++ "${common[@]}" tests/windows_network_reconnect_test.cpp -o "$floggfy_test_root/windows-network-reconnect-test.exe"
 "$floggfy_test_root/windows-network-reconnect-test.exe"
 bash tests/runners/test-update-blocker.sh
+x86_64-w64-mingw32-g++ "${common[@]}" -municode tests/windows_legacy_update_acl_test.cpp \
+ native/tooling/legacy_update_acl.cpp -ladvapi32 -lshell32 -lole32 -luuid -o "$floggfy_test_root/windows-legacy-update-acl-test.exe"
+"$floggfy_test_root/windows-legacy-update-acl-test.exe"
 
 bash tests/runners/test-artwork-policy.sh
 

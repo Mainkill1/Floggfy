@@ -30,6 +30,20 @@ void Function(std::vector<std::uint8_t>& image,unsigned index,std::uint32_t begi
     Put<std::uint32_t>(image,pdata+index*12+4,end);
     Put<std::uint32_t>(image,pdata+index*12+8,0x7800);
 }
+void Imports(std::vector<std::uint8_t>& image,std::uint64_t first,
+             std::uint64_t second=0) {
+    constexpr std::uint32_t descriptors=0x6000,lookup=0x6100,iat=0x6200,name=0x6300;
+    Put<std::uint32_t>(image,0x98+112+1*8,descriptors);
+    Put<std::uint32_t>(image,0x98+112+1*8+4,40);
+    Put<std::uint32_t>(image,descriptors,lookup);
+    Put<std::uint32_t>(image,descriptors+12,name);
+    Put<std::uint32_t>(image,descriptors+16,iat);
+    Put<std::uint64_t>(image,lookup,first);
+    Put<std::uint64_t>(image,lookup+8,second);
+    Put<std::uint64_t>(image,iat,first);
+    Put<std::uint64_t>(image,iat+8,second);
+    Bytes(image,name,"fixture.dll",12);
+}
 void Section(std::vector<std::uint8_t>& image,std::size_t at,const char* name,
              std::uint32_t rva,std::uint32_t size,std::uint32_t flags) {
     Bytes(image,at,name,std::strlen(name));
@@ -73,20 +87,33 @@ int main() {
     auto image=Image();
     assert(updates::MappedImportsReady(image.data(),image.size()));
 
-    // A mapped DLL becomes visible before the loader has replaced raw IAT
-    // hint/name RVAs. Hook installation must wait rather than suspend that
-    // half-loaded module.
-    Put<std::uint32_t>(image,0x98+112+12*8,0x5400);
-    Put<std::uint32_t>(image,0x98+112+12*8+4,16);
-    Put<std::uint64_t>(image,0x5400,0x5300);
+    // A mapped DLL becomes visible before named and ordinal imports have been
+    // replaced in each descriptor's FirstThunk table. Both forms must wait.
+    Imports(image,0x6400);
     assert(!updates::MappedImportsReady(image.data(),image.size()));
-    Put<std::uint64_t>(image,0x5400,
+    Put<std::uint64_t>(image,0x6200,
         reinterpret_cast<std::uintptr_t>(image.data())+0x5300);
     assert(updates::MappedImportsReady(image.data(),image.size()));
-    Put<std::uint64_t>(image,0x5400,UINT64_C(0x80000000000001f8));
+
+    image=Image();
+    Imports(image,UINT64_C(0x80000000000001f8));
+    assert(!updates::MappedImportsReady(image.data(),image.size()));
+    Put<std::uint64_t>(image,0x6200,
+        reinterpret_cast<std::uintptr_t>(image.data())+0x5400);
     assert(updates::MappedImportsReady(image.data(),image.size()));
-    Put<std::uint32_t>(image,0x98+112+12*8,0x8ff8);
-    Put<std::uint32_t>(image,0x98+112+12*8+4,16);
+
+    image=Image();
+    Imports(image,0x6400,UINT64_C(0x8000000000000068));
+    Put<std::uint64_t>(image,0x6200,
+        reinterpret_cast<std::uintptr_t>(image.data())+0x5300);
+    assert(!updates::MappedImportsReady(image.data(),image.size()));
+    Put<std::uint64_t>(image,0x6208,
+        reinterpret_cast<std::uintptr_t>(image.data())+0x5400);
+    assert(updates::MappedImportsReady(image.data(),image.size()));
+
+    image=Image();
+    Imports(image,UINT64_C(0x80000000000001f8));
+    Put<std::uint32_t>(image,0x6000,0); // No OriginalFirstThunk fallback.
     assert(!updates::MappedImportsReady(image.data(),image.size()));
 
     image=Image();
@@ -114,10 +141,26 @@ int main() {
     assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::AmbiguousTarget);
 
     image=Image();
+    Lea(image,0x1100+0x500,0x5100);
+    assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::AmbiguousTarget);
+
+    image=Image();
+    Function(image,2,0x3000,0x3100);
+    Put<std::uint32_t>(image,0x98+112+3*8+4,36);
+    Lea(image,0x3050,0x5100);
+    assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::AmbiguousTarget);
+
+    image=Image();
     Bytes(image,0x5300,download_text,sizeof(download_text));
     assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::AmbiguousTarget);
 
     image=Image();
     Put<std::uint32_t>(image,0x98+112+3*8+4,25);
     assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::InvalidImage);
+
+    image=Image();
+    Function(image,1,0x1200,0x1800);
+    Function(image,2,0x2100,0x2320);
+    Put<std::uint32_t>(image,0x98+112+3*8+4,36);
+    assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::InconsistentLayout);
 }
