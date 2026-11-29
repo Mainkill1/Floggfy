@@ -128,8 +128,8 @@ BlockQueuedTelemetry=1
 DumpTelemetry=0
 
 [Misc]
-; Block updates by denying access to the local Spotify Update folder.
-BlockUpdates=0
+; Block update download/application functions and redirect the in-memory update URL.
+BlockUpdates=1
 ; Work around Spotify falsely reporting no internet. AKA NCIS patch.
 NetworkPatch=0
 ; Nuke all networking abilities (AKA Offline mode only with no telemetry)
@@ -163,12 +163,11 @@ ConvertNumberedFilenames=0
   INI content. Ordinary menu saves preserve existing restart-only entries
   (`NetworkPatch`, `DumpStreams`, `SaveUnmatched`, matcher settings and debug switches),
   including edits made after startup; only missing keys receive defaults.
-- **BlockUpdates:** `[Misc]`, default `0`. The Misc checkbox denies the current
-  Windows user read/write access to `%LOCALAPPDATA%\Spotify\Update`. Enabled
-  startup also scans the loaded `Spotify.dll` and redirects a unique match for
-  the update URL to loopback. Changes to the URL redirect take effect on the
-  next full restart. Disabling restores folder permissions from the parent
-  Spotify folder.
+- **BlockUpdates:** `[Misc]`, default `1`. The Misc checkbox suppresses the
+  audited update-download and update-ready functions and redirects the unique
+  mapped update URL to loopback. Both layers toggle live, and the signed
+  `Spotify.dll` on disk is unchanged. Enabled startup closes Spotify silently
+  if the hooks or URL redirect cannot be validated.
 - **NetworkKillSwitch:** `[Misc]`, default `0` shows the control off. `-1` hides it and
   disables its hooks; `1` shows it on. With `NetworkKillSwitchTelemetryLock=1`
   (default), menu changes restart Spotify. Enabling immediately blocks networking

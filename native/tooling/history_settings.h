@@ -26,7 +26,7 @@ struct Settings {
     bool block_crash_reports=true,block_internal_logging=true,block_track_errors=true,block_ai_telemetry=true;
     bool block_queued_telemetry=true;
     bool dump_telemetry=false; // Restart-only opt-in readable blocked-request log.
-    bool block_updates=false; // Local Update-folder access policy; independent of capture.
+    bool block_updates=true; // Update function hooks and mapped URL redirect; independent of capture.
     bool marked_when_downloaded=true; // Local saved-date index and playlist column.
     bool network_patch=false; // INI-only startup opt-in; requires a full restart.
     int capture_speed=-1; // -1 hides the menu; 0 and 1 both capture at normal speed.
@@ -56,7 +56,7 @@ bool SetAutoSkipDownloaded(bool enabled);
 bool SetNeverPause(bool enabled);
 // Caller applies networking enforcement before persisting this preference.
 bool SetNetworkKillSwitch(bool enabled);
-// Caller applies the Update-folder policy before persisting this preference.
+// Caller applies the update hooks and URL redirect before persisting this preference.
 bool SetBlockUpdates(bool enabled);
 bool SetMarkedWhenDownloaded(bool enabled);
 // INI-only user preference; changing optional enrichment never resets capture.

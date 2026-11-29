@@ -143,7 +143,7 @@ static bool ReadWindowsPlaybackFallback(Settings& target,const settings_file::Sn
     return file.ReadChoice(CategorizedValue(file.text,L"WindowsPlaybackFallback"),target.windows_playback_fallback,0,{0,1});
 }
 static bool ReadBlockUpdates(Settings& target,const settings_file::Snapshot& file) {
-    return file.ReadChoice(settings_file::Find(file.text,L"BlockUpdates",L"[Misc]"),target.block_updates,0,{0,1});
+    return file.ReadChoice(settings_file::Find(file.text,L"BlockUpdates",L"[Misc]"),target.block_updates,1,{0,1});
 }
 static bool ReadNetworkKillSwitch(Settings& target,const settings_file::Snapshot& file) {
     return network::ReadConfiguredMode(file,target.network_kill_switch);

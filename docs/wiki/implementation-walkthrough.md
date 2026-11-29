@@ -29,8 +29,10 @@ feature and keeps the app responsive when an optional component is unavailable.
 The separate launcher loads the same Floggfy library for that install mode.
 The startup monitor groups activation work where it can and keeps checking for
 late-loaded components. The kill switch applies to supported networking in
-participating Spotify processes. Block Updates manages the local Update
-directory's access rules.
+participating Spotify processes. Block Updates discovers two update-specific
+functions through their string references and x64 unwind entries, hooks them,
+and reversibly redirects the mapped update URL without modifying Spotify.dll on
+disk.
 
 Startup and [operations](operations-and-safety.md) are described in
 [version_proxy.cpp](../../native/version_proxy.cpp) and

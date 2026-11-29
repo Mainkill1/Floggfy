@@ -9,7 +9,7 @@ void QueueDiagnostic(const char*) {}
 }
 int main() {
     using namespace history;
-    assert(Settings{}.capture_speed==-1&&Settings{}.network_kill_switch==0&&!Settings{}.block_updates);
+    assert(Settings{}.capture_speed==-1&&Settings{}.network_kill_switch==0&&Settings{}.block_updates);
     assert(Settings{}.hook_all_sub_processes);
     assert(Settings{}.network_kill_switch_telemetry_lock);
     for(bool kill:{false,true})for(bool lock:{false,true}) {
@@ -119,12 +119,12 @@ int main() {
     }
     for(const wchar_t* value:{L"",L"2",L"01",L"-1",L"true",L" 1",L"1\nBlockUpdates=1"}) {
         assert(settings_file::Write(path,std::wstring(L"[Misc]\nBlockUpdates=")+value+L"\n"));
-        assert(ReadBlockUpdates(parsed,path)&&!parsed.block_updates);
+        assert(ReadBlockUpdates(parsed,path)&&parsed.block_updates);
     }
     assert(settings_file::Write(path,L"[To Disk]\nBlockUpdates=1\n"));
-    assert(ReadBlockUpdates(parsed,path)&&!parsed.block_updates); // Only Misc enables it.
+    assert(ReadBlockUpdates(parsed,path)&&parsed.block_updates); // Only Misc can override the default.
     assert(DeleteFileW(path.c_str()));assert(CreateDefaultIni(path));
-    assert(GetPrivateProfileIntW(L"Misc",L"BlockUpdates",9,path.c_str())==0);
+    assert(GetPrivateProfileIntW(L"Misc",L"BlockUpdates",9,path.c_str())==1);
     assert(GetPrivateProfileIntW(L"Misc",L"NetworkKillSwitch",9,path.c_str())==0);
     assert(GetPrivateProfileIntW(L"Misc",L"HookAllSubProcesses",9,path.c_str())==1);
     for(const wchar_t* key:{L"UpdateExistingMetadata",L"TrackNumberInFilename",L"ConvertNumberedFilenames"}) {
