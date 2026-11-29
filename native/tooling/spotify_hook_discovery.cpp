@@ -239,6 +239,22 @@ DiscoveryResult FindTarget(const Image& image, const Pattern& pattern,
     return DiscoveryResult::Found;
 }
 
+DiscoveryResult FindAlternativeTarget(const Image& image,const Pattern& legacy,
+                                      const Pattern& current,HookTarget& target) noexcept {
+    HookTarget first{},second{};
+    const auto legacy_result=FindTarget(image,legacy,first);
+    if(legacy_result!=DiscoveryResult::Found&&legacy_result!=DiscoveryResult::MissingTarget)
+        return legacy_result;
+    const auto current_result=FindTarget(image,current,second);
+    if(current_result!=DiscoveryResult::Found&&current_result!=DiscoveryResult::MissingTarget)
+        return current_result;
+    if(legacy_result==DiscoveryResult::Found&&current_result==DiscoveryResult::Found&&
+       first.rva!=second.rva)return DiscoveryResult::AmbiguousTarget;
+    if(legacy_result==DiscoveryResult::Found){target=first;return DiscoveryResult::Found;}
+    if(current_result==DiscoveryResult::Found){target=second;return DiscoveryResult::Found;}
+    return DiscoveryResult::MissingTarget;
+}
+
 bool Gap(std::uint32_t lower, std::uint32_t upper,
          std::uint32_t minimum, std::uint32_t maximum) noexcept {
     return upper > lower && upper - lower >= minimum && upper - lower <= maximum;
@@ -335,9 +351,8 @@ DiscoveryResult DiscoverHookTargets(const std::uint8_t* mapped_image,
     if (!ParseImage(mapped_image, available, image))
         return DiscoveryResult::InvalidImage;
     for (std::size_t index = 0; index < std::size(kPatterns); ++index) {
-        auto result = FindTarget(image, kPatterns[index], targets.entries[index]);
-        if (result == DiscoveryResult::MissingTarget)
-            result = FindTarget(image, kCurrentPatterns[index], targets.entries[index]);
+        const auto result=FindAlternativeTarget(image,kPatterns[index],kCurrentPatterns[index],
+                                                targets.entries[index]);
         if (result != DiscoveryResult::Found) {
             targets = {};
             return result;
@@ -423,13 +438,12 @@ DiscoveryResult DiscoverDecodedOutputTarget(const std::uint8_t* mapped_image,
         0x41,0xff,0x52,0x08,0x48,0x8b,0x4c,0x24,0x50,0x48,0x29,0x4b,
         0x08,0x48,0x8d,0x04,0x8d,0x00,0x00,0x00,0x00};
     HookTarget found{};
-    auto result=FindTarget(image,{TargetKind::DecodedOutput,prefix,sizeof(prefix),0x80,0xa0},found);
-    bool current=false;
-    if(result==DiscoveryResult::MissingTarget) {
-        result=FindTarget(image,{TargetKind::DecodedOutput,current_prefix,sizeof(current_prefix),0x80,0xa0},found);
-        current=result==DiscoveryResult::Found;
-    }
+    const Pattern legacy_pattern{TargetKind::DecodedOutput,prefix,sizeof(prefix),0x80,0xa0};
+    const Pattern current_pattern{TargetKind::DecodedOutput,current_prefix,sizeof(current_prefix),0x80,0xa0};
+    const auto result=FindAlternativeTarget(image,legacy_pattern,current_pattern,found);
     if(result!=DiscoveryResult::Found)return result;
+    const bool current=Range(image.image_size,found.rva,sizeof(current_prefix))&&
+        !std::memcmp(image.base+found.rva,current_prefix,sizeof(current_prefix));
     const auto decode_offset=current?0x4a:0x4e;
     const auto finish_offset=current?0x5f:0x62;
     const auto* decode_bytes=current?current_decode:decode;
@@ -447,9 +461,9 @@ DiscoveryResult DiscoverDecodedOutputTarget(const std::uint8_t* mapped_image,
     static constexpr std::uint8_t stereo[]={0x48,0x8b,0x53,0x20,0x48,0xd1,0xea,0x48,0x8b,0x01,0xff,0x90,0xc8,0x00,0x00,0x00};
     static constexpr std::uint8_t current_stereo[]={0x48,0x8b,0x57,0x20,0x48,0xd1,0xea,0x48,0x8b,0x01,0xff,0x90,0xc8,0x00,0x00,0x00};
     HookTarget caller{};
-    auto caller_result=FindTarget(image,{TargetKind::DecodedOutput,stereo,sizeof(stereo),0x600,0x800},caller);
-    if(caller_result==DiscoveryResult::MissingTarget)
-        caller_result=FindTarget(image,{TargetKind::DecodedOutput,current_stereo,sizeof(current_stereo),0x600,0x800},caller);
+    const auto caller_result=FindAlternativeTarget(image,
+        {TargetKind::DecodedOutput,stereo,sizeof(stereo),0x600,0x800},
+        {TargetKind::DecodedOutput,current_stereo,sizeof(current_stereo),0x600,0x800},caller);
     if(caller_result!=DiscoveryResult::Found)return caller_result;
     const auto call=caller.rva+(current?0x29f:0x2c9);
     const auto stereo_offset=current?0x455:0x48c;

@@ -17,6 +17,10 @@ constexpr std::uint8_t ogg[] = {
     0x0f,0xb6,0x47,0x1a,0x8d,0x48,0x1b,0x3b,0xe9,0x0f,0x8c,0x1e,0x01,
     0x00,0x00,0x33,0xd2,0x85,0xc0,0x74,0x20,0x44,0x8b,0x43,0x1c,
 };
+constexpr std::uint8_t current_ogg[] = {
+    0x0f,0xb6,0x47,0x1a,0x8d,0x50,0x1b,0x3b,0xea,0x0f,0x8c,0x20,0x01,
+    0x00,0x00,0x45,0x33,0xc0,0x84,0xc0,0x74,0x1f,0x44,0x8b,0x4b,0x1c,
+};
 constexpr std::uint8_t sniff[] = {
     0x48,0x89,0x55,0x88,0x4c,0x8b,0xf9,0xc7,0x44,0x24,0x3c,0x4f,0x67,
     0x67,0x53,0xc7,0x44,0x24,0x40,0x53,0x70,0x41,0x43,0x66,0xc7,0x44,
@@ -81,7 +85,8 @@ struct Function {
 
 std::vector<std::uint8_t> MappedImage(std::uint32_t shift = 0,
                                       bool duplicate_ogg = false,
-                                      bool inconsistent_layout = false) {
+                                      bool inconsistent_layout = false,
+                                      bool cross_family_ogg = false) {
     std::vector<std::uint8_t> image(0x50000);
     Put<std::uint16_t>(image, 0, 0x5a4d);
     Put<std::uint32_t>(image, 0x3c, 0x80);
@@ -129,6 +134,8 @@ std::vector<std::uint8_t> MappedImage(std::uint32_t shift = 0,
     functions.reserve(functions.size()+2);
     if (duplicate_ogg)
         functions.push_back({0x3b000, 0x3b1b4, 103, ogg, sizeof(ogg)});
+    if (cross_family_ogg)
+        functions.push_back({0x3b000, 0x3b1b4, 103, current_ogg, sizeof(current_ogg)});
 
     static constexpr std::uint8_t stereo[]={0x48,0x8b,0x53,0x20,0x48,0xd1,0xea,0x48,0x8b,0x01,0xff,0x90,0xc8,0x00,0x00,0x00};
     functions.push_back({0x40000+shift,0x40700+shift,0x48c,stereo,sizeof(stereo)});
@@ -283,6 +290,9 @@ int main() {
            spotify::DiscoveryResult::MissingTarget);
 
     image = MappedImage(0, true);
+    assert(spotify::DiscoverHookTargets(image.data(), image.size(), targets) ==
+           spotify::DiscoveryResult::AmbiguousTarget);
+    image = MappedImage(0, false, false, true);
     assert(spotify::DiscoverHookTargets(image.data(), image.size(), targets) ==
            spotify::DiscoveryResult::AmbiguousTarget);
 
