@@ -4,16 +4,53 @@
 #include "../native/tooling/update_blocker.h"
 #include "../native/tooling/update_startup_gate.h"
 #include "../native/tooling/update_url_patch.h"
+#include "../native/tooling/spotify_update_discovery.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 
+namespace updates { bool AttachAfterLoaderReturn(HMODULE module); }
+
 namespace {
 using UpdateDownload=void (__fastcall*)(void*,void*,void*,void*);
 using UpdateReady=void (__fastcall*)(void*,bool,bool,bool);
 using Count=unsigned long long (__fastcall*)();
+
+struct PendingImport {
+    void** slot=nullptr;
+    void* resolved=nullptr;
+};
+
+PendingImport MakeImportPending(HMODULE module) {
+    MODULEINFO info{};assert(K32GetModuleInformation(GetCurrentProcess(),module,&info,sizeof(info)));
+    auto* base=static_cast<std::uint8_t*>(info.lpBaseOfDll);
+    auto* dos=reinterpret_cast<IMAGE_DOS_HEADER*>(base);assert(dos->e_magic==IMAGE_DOS_SIGNATURE);
+    auto* nt=reinterpret_cast<IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);assert(nt->Signature==IMAGE_NT_SIGNATURE);
+    const auto directory=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    assert(directory.VirtualAddress&&directory.Size>=sizeof(IMAGE_IMPORT_DESCRIPTOR));
+    auto* descriptor=reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base+directory.VirtualAddress);
+    for(;descriptor->OriginalFirstThunk&&descriptor->FirstThunk;++descriptor) {
+        auto* names=reinterpret_cast<IMAGE_THUNK_DATA64*>(base+descriptor->OriginalFirstThunk);
+        auto* iat=reinterpret_cast<IMAGE_THUNK_DATA64*>(base+descriptor->FirstThunk);
+        for(;names->u1.AddressOfData;++names,++iat) {
+            auto* slot=reinterpret_cast<void**>(&iat->u1.Function);
+            const auto resolved=*slot;
+            DWORD protection=0;assert(VirtualProtect(slot,sizeof(void*),PAGE_READWRITE,&protection));
+            *slot=reinterpret_cast<void*>(names->u1.AddressOfData);
+            DWORD ignored=0;assert(VirtualProtect(slot,sizeof(void*),protection,&ignored));
+            return {slot,resolved};
+        }
+    }
+    assert(false);return {};
+}
+
+void RestoreImport(const PendingImport& pending) {
+    DWORD protection=0;assert(VirtualProtect(pending.slot,sizeof(void*),PAGE_READWRITE,&protection));
+    *pending.slot=pending.resolved;
+    DWORD ignored=0;assert(VirtualProtect(pending.slot,sizeof(void*),protection,&ignored));
+}
 
 template<class T> T Export(HMODULE module,const char* name) {
     const auto raw=GetProcAddress(module,name);T value=nullptr;
@@ -60,6 +97,19 @@ int wmain(int argc,wchar_t** argv) {
     auto download_count=Export<Count>(module,"FixtureDownloadCalls");
     auto ready_count=Export<Count>(module,"FixtureReadyCalls");
     auto arguments_ok=Export<Count>(module,"FixtureArgumentsOk");
+
+    if(argc==3&&!wcscmp(argv[2],L"--loader-return")) {
+        const auto pending=MakeImportPending(module);
+        MODULEINFO info{};assert(K32GetModuleInformation(GetCurrentProcess(),module,&info,sizeof(info)));
+        assert(!updates::MappedImportsReady(static_cast<const std::uint8_t*>(info.lpBaseOfDll),info.SizeOfImage));
+        assert(updates::Initialize(true));
+        assert(updates::AttachAfterLoaderReturn(module));
+        RestoreImport(pending);
+        download(nullptr,nullptr,nullptr,nullptr);ready(nullptr,true,true,true);
+        assert(download_count()==0&&ready_count()==0);
+        std::puts("PASS: loader-return attach blocks before unresolved lazy import use");
+        return 0;
+    }
 
     if(argc==3&&!wcscmp(argv[2],L"--missing-url")) {
         MODULEINFO info{};assert(K32GetModuleInformation(GetCurrentProcess(),module,&info,sizeof(info)));

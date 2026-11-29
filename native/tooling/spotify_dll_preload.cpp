@@ -21,7 +21,6 @@ std::atomic<int> configured{-1};
 std::atomic<int> protection{0}; // 0=pending, 1=attaching, 2=attached, 3=failed
 std::atomic<bool> installed{false};
 std::atomic<bool> required{true};
-std::atomic<DWORD> install_error{ERROR_NOT_READY};
 
 template<class T>
 T Function(FARPROC value) noexcept {
@@ -94,7 +93,7 @@ void Protect(HMODULE module) noexcept {
     WaitForConfiguration();
     int expected = 0;
     if (protection.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-        const bool attached = Attach(module);
+        const bool attached = AttachAfterLoaderReturn(module);
         protection.store(attached ? 2 : 3, std::memory_order_release);
         if (!attached && required.load(std::memory_order_acquire)) FailClosed();
         return;
@@ -133,12 +132,12 @@ struct ImportPatch {
 }
 
 bool InstallSpotifyDllPreload(HMODULE owner) noexcept {
-    if (!owner) { install_error.store(ERROR_INVALID_HANDLE); return false; }
+    if (!owner) return false;
     if (installed.load(std::memory_order_acquire)) return true;
     const auto host = GetModuleHandleW(nullptr);
     const DWORD size = MappedImageSize(host);
     const auto kernel = GetModuleHandleW(L"kernel32.dll");
-    if (!host || !size || !kernel) { install_error.store(ERROR_BAD_EXE_FORMAT); return false; }
+    if (!host || !size || !kernel) return false;
 
     struct Api {
         const char* name;
@@ -152,9 +151,7 @@ bool InstallSpotifyDllPreload(HMODULE owner) noexcept {
         {"LoadLibraryExA", reinterpret_cast<void*>(&HookLoadLibraryExA),
          GetProcAddress(kernel, "LoadLibraryExA")},
     };
-    if (!apis[0].original || !apis[1].original || !apis[2].original) {
-        install_error.store(ERROR_PROC_NOT_FOUND); return false;
-    }
+    if (!apis[0].original || !apis[1].original || !apis[2].original) return false;
     original_w.store(Function<LoadW>(apis[0].original), std::memory_order_release);
     original_ex_w.store(Function<LoadExW>(apis[1].original), std::memory_order_release);
     original_ex_a.store(Function<LoadExA>(apis[2].original), std::memory_order_release);
@@ -164,20 +161,17 @@ bool InstallSpotifyDllPreload(HMODULE owner) noexcept {
     unsigned count = 0;
     for (const auto& api : apis) {
         const auto slots = hooks::FindImportSlots(image, size, nullptr, api.name);
-        if (slots.malformed) { install_error.store(ERROR_INVALID_DATA); goto rollback; }
+        if (slots.malformed) goto rollback;
         for (void** slot : {slots.normal, slots.delay}) {
             if (!slot) continue;
             if (*slot == api.replacement) continue;
-            if (count == 6 || !WriteSlot(slot, api.replacement, &patches[count].previous)) {
-                install_error.store(GetLastError());
+            if (count == 6 || !WriteSlot(slot, api.replacement, &patches[count].previous))
                 goto rollback;
-            }
             patches[count++].slot = slot;
         }
     }
-    if (!count) { install_error.store(ERROR_PROC_NOT_FOUND); return false; }
+    if (!count) return false;
     installed.store(true, std::memory_order_release);
-    install_error.store(ERROR_SUCCESS, std::memory_order_release);
     return true;
 
 rollback:
@@ -200,10 +194,6 @@ void ConfigureSpotifyDllPreload(bool block_required) noexcept {
 
 bool SpotifyDllPreloadInstalled() noexcept {
     return installed.load(std::memory_order_acquire);
-}
-
-DWORD SpotifyDllPreloadError() noexcept {
-    return install_error.load(std::memory_order_acquire);
 }
 
 } // namespace updates

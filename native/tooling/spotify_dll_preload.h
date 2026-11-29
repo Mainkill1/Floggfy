@@ -14,7 +14,6 @@ bool InstallSpotifyDllPreload(HMODULE owner) noexcept;
 void ConfigureSpotifyDllPreload(bool required) noexcept;
 
 bool SpotifyDllPreloadInstalled() noexcept;
-DWORD SpotifyDllPreloadError() noexcept;
 
 } // namespace updates
 

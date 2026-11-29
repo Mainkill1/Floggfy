@@ -99,17 +99,7 @@ bool RemoveHooks(void* download,void* ready) {
     original_ready.store(nullptr,std::memory_order_release);
     return true;
 }
-}
-
-bool Initialize(bool enabled) {
-    Lock lock;
-    if(attached)return Apply(enabled);
-    initialized=true;requested=enabled;available=false;
-    blocking.store(false,std::memory_order_release);
-    last_error=ERROR_SUCCESS;return true;
-}
-bool Attach(HMODULE spotify) {
-    Lock lock;
+bool AttachLocked(HMODULE spotify,bool require_imports_ready) {
     if(!initialized)return Fail(ERROR_NOT_READY);
     if(attached) {
         if(spotify!=attached_module)return Fail(ERROR_ALREADY_EXISTS);
@@ -118,9 +108,12 @@ bool Attach(HMODULE spotify) {
     MODULEINFO info{};
     if(!spotify||!K32GetModuleInformation(GetCurrentProcess(),spotify,&info,sizeof(info)))
         return Fail(GetLastError());
-    // GetModuleHandle can observe Spotify.dll after mapping but before its IAT
-    // has been fixed up. Do no full-image work until that load phase ends.
-    if(!MappedImportsReady(static_cast<const std::uint8_t*>(info.lpBaseOfDll),info.SizeOfImage))
+    // Polling can observe Spotify.dll while the Windows loader is still
+    // resolving imports. A synchronous loader wrapper calls the alternate
+    // entry only after LoadLibrary has returned and may legitimately observe
+    // lazy import tokens that Spotify resolves later.
+    if(require_imports_ready&&
+       !MappedImportsReady(static_cast<const std::uint8_t*>(info.lpBaseOfDll),info.SizeOfImage))
         return Fail(ERROR_RETRY);
     Targets targets{};
     const auto result=DiscoverTargets(static_cast<const std::uint8_t*>(info.lpBaseOfDll),
@@ -163,6 +156,23 @@ bool Attach(HMODULE spotify) {
         last_error=error;return false;
     }
     return true;
+}
+}
+
+bool Initialize(bool enabled) {
+    Lock lock;
+    if(attached)return Apply(enabled);
+    initialized=true;requested=enabled;available=false;
+    blocking.store(false,std::memory_order_release);
+    last_error=ERROR_SUCCESS;return true;
+}
+bool Attach(HMODULE spotify) {
+    Lock lock;
+    return AttachLocked(spotify,true);
+}
+bool AttachAfterLoaderReturn(HMODULE spotify) {
+    Lock lock;
+    return AttachLocked(spotify,false);
 }
 bool SetBlocked(bool value) {
     Lock lock;return Apply(value);
