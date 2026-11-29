@@ -179,11 +179,11 @@ ConvertNumberedFilenames=0
   INI content. Ordinary menu saves preserve existing restart-only entries
   (`NetworkPatch`, `DumpStreams`, `SaveUnmatched`, matcher settings and debug switches),
   including edits made after startup; only missing keys receive defaults.
-- **BlockUpdates:** `[Misc]`, default `1`. The Misc checkbox suppresses the
-  audited update-download and update-ready functions and redirects the unique
-  mapped update URL to loopback. Both layers toggle live, and the signed
-  `Spotify.dll` on disk is unchanged. Enabled startup closes Spotify silently
-  if the hooks or URL redirect cannot be validated.
+- `BlockUpdates=1` under `[Misc]` suppresses the update-download and update-ready
+  functions and redirects the mapped update URL. To allow an update, quit
+  Spotify, set `BlockUpdates=0`, then reopen Spotify. Set it back to `1` and
+  restart after updating. With blocking enabled, startup closes Spotify
+  silently if the hooks or URL redirect cannot be validated.
 - **NetworkKillSwitch:** `[Misc]`, default `0` shows the control off. `-1` hides it and
   disables its hooks; `1` shows it on. With `NetworkKillSwitchTelemetryLock=1`
   (default), menu changes restart Spotify. Enabling immediately blocks networking

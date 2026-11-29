@@ -144,6 +144,12 @@ int main(int argc,char** argv) {
     if(scenario=="lyrics-zero") assert(WritePrivateProfileStringW(L"To Disk",L"Lyrics",L"0",path.c_str()));
     if(scenario=="zero") assert(WritePrivateProfileStringW(L"To Disk",L"Downloads",L"0",path.c_str()));
     if(scenario=="legacy-zero") assert(WritePrivateProfileStringW(L"History",L"Enabled",L"0",path.c_str()));
+    if(scenario=="crash-dumps-zero")
+      assert(WritePrivateProfileStringW(L"Telemetry",L"BlockCrashDumps",L"0",path.c_str()));
+    if(scenario=="crash-dumps-legacy-zero"||scenario=="crash-dumps-precedence")
+      assert(WritePrivateProfileStringW(L"Misc",L"BlockCrashDumps",L"0",path.c_str()));
+    if(scenario=="crash-dumps-precedence")
+      assert(WritePrivateProfileStringW(L"Telemetry",L"BlockCrashDumps",L"1",path.c_str()));
     if(scenario.rfind("speed-",0)==0) {
       const wchar_t* speed=scenario=="speed-zero"?L"0":scenario=="speed-2-limit-3"?L"2":scenario=="speed-4-limit-3"?L"4":L"10";
       assert(WritePrivateProfileStringW(L"To Disk",L"CaptureSpeed",speed,path.c_str()));
@@ -162,8 +168,13 @@ int main(int argc,char** argv) {
     if(scenario=="fallback-invalid") assert(WritePrivateProfileStringW(L"To Disk",L"Windows Playback Fallback",L"2",path.c_str()));
     if(scenario=="fallback-padded") assert(WritePrivateProfileStringW(L"To Disk",L"Windows Playback Fallback",L"01",path.c_str()));
   }
+  const bool block_crash_dumps=scenario!="crash-dumps-zero"&&scenario!="crash-dumps-legacy-zero";
+  const bool downloads=scenario!="zero"&&scenario!="legacy-zero";
+  assert(history::ReadBlockCrashDumpsSetting(nullptr)==(downloads&&block_crash_dumps));
   history::InitSettings(nullptr);
   auto s=history::GetSettings();
+  assert(s.block_crash_dumps==block_crash_dumps);
+  assert(history::BlockCrashDumps()==(downloads&&block_crash_dumps));
   assert(s.read_spotify_disk_cache==(scenario!="fallback-options"));
   assert(s.fetch_missing_metadata);
   assert(s.fetch_missing_artwork==(scenario!="fallback-options"));
@@ -246,6 +257,8 @@ int main(int argc,char** argv) {
     assert(history::SetNeverPause(expected_never_pause==1));
   }
   assert(history::CaptureEpoch()==never_pause_epoch&&history::FlushSettings(5000));
+  assert(GetPrivateProfileIntW(L"Telemetry",L"BlockCrashDumps",9,path.c_str())==unsigned(block_crash_dumps));
+  assert(GetPrivateProfileIntW(L"Misc",L"BlockCrashDumps",9,path.c_str())==9);
   assert(int(GetPrivateProfileIntW(L"To Disk",L"NeverPause",99,path.c_str()))==expected_never_pause);
   assert(s.auto_skip_downloaded==(scenario=="auto-skip-one"));
   const auto epoch=history::CaptureEpoch();

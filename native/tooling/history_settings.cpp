@@ -145,6 +145,12 @@ static bool ReadWindowsPlaybackFallback(Settings& target,const settings_file::Sn
 static bool ReadBlockUpdates(Settings& target,const settings_file::Snapshot& file) {
     return file.ReadChoice(settings_file::Find(file.text,L"BlockUpdates",L"[Misc]"),target.block_updates,1,{0,1});
 }
+static bool ReadBlockCrashDumps(Settings& target,const settings_file::Snapshot& file) {
+    const auto current=settings_file::Find(file.text,L"BlockCrashDumps",L"[Telemetry]");
+    const auto legacy=settings_file::Find(file.text,L"BlockCrashDumps",L"[Misc]");
+    file.ReadChoice(current.present?current:legacy,target.block_crash_dumps,1,{0,1});
+    return file.readable&&(!current.present||legacy.present);
+}
 static bool ReadNetworkKillSwitch(Settings& target,const settings_file::Snapshot& file) {
     return network::ReadConfiguredMode(file,target.network_kill_switch);
 }
@@ -276,6 +282,12 @@ static bool ReadMatcherOptions(Settings& target,const settings_file::Snapshot& f
 }
 static void InsertMissingRestartDefaults(std::wstring& text) {
     MigrateCategories(text);MigrateBlockingOptions(text);
+    if(!settings_file::Find(text,L"BlockCrashDumps",L"[Telemetry]").present) {
+        const auto legacy=settings_file::Find(text,L"BlockCrashDumps",L"[Misc]");
+        const bool opted_out=legacy.present&&!legacy.duplicate&&legacy.raw_value==L"0";
+        settings_file::Set(text,L"BlockCrashDumps",opted_out?L"0":L"1",L"[Telemetry]");
+    }
+    settings_file::Erase(text,L"BlockCrashDumps",L"[Misc]");
     if(!settings_file::Find(text,L"MarkedWhenDownloaded",L"[Misc]").present)
         settings_file::Set(text,L"MarkedWhenDownloaded",L"1",L"[Misc]");
     if(!settings_file::Find(text,L"MetadataCacheReadMiB",L"[History]").present)
@@ -361,18 +373,26 @@ bool FlushSettings(unsigned timeout_ms) {
         WaitForSingleObject(persist_done,10);
     }
 }
-void InitSettings(HMODULE proxy) {
+static std::wstring StartupSettingsPath(HMODULE proxy) {
     wchar_t path[2048]; DWORD n=GetModuleFileNameW(proxy,path,2048);
-    if(!n || n>=2048) return;
-    wchar_t* slash=wcsrchr(path,L'\\'); if(!slash) return; *slash=0;
-    ini=std::wstring(path)+L"\\SpotifyHistory.ini";
+    if(!n || n>=2048)return {};
+    wchar_t* slash=wcsrchr(path,L'\\'); if(!slash)return {}; *slash=0;
+    return std::wstring(path)+L"\\SpotifyHistory.ini";
+}
+static bool ReadDownloads(const std::wstring& path) {
+    const auto legacy=GetPrivateProfileIntW(L"History",L"Enabled",1,path.c_str());
+    return GetPrivateProfileIntW(L"To Disk",L"Downloads",legacy,path.c_str())!=0;
+}
+void InitSettings(HMODULE proxy) {
+    ini=StartupSettingsPath(proxy);
+    if(ini.empty())return;
     DWORD attributes=GetFileAttributesW(ini.c_str());
     const bool default_ini_failed=attributes==INVALID_FILE_ATTRIBUTES &&
        win32::PathMissing(GetLastError()) &&
        !CreateDefaultIni(ini);
     const settings_file::Snapshot file(ini);
     const bool migration_failed=!default_ini_failed&&(!file.readable||(!file.unicode&&!settings_file::Write(ini,file.text)));
-    settings.downloads=GetPrivateProfileIntW(L"To Disk",L"Downloads",GetPrivateProfileIntW(L"History",L"Enabled",1,ini.c_str()),ini.c_str())!=0;
+    settings.downloads=ReadDownloads(ini);
     settings.menu=GetPrivateProfileIntW(L"To Disk",L"Menu",1,ini.c_str())!=0;
     settings.ogg=GetPrivateProfileIntW(L"To Disk",L"Ogg",1,ini.c_str())!=0;
     settings.flac=GetPrivateProfileIntW(L"To Disk",L"FLAC",1,ini.c_str())!=0;
@@ -386,6 +406,7 @@ void InitSettings(HMODULE proxy) {
     startup_options_pending|=file.ReadChoice(settings_file::Find(file.text,L"NeverPause"),settings.never_pause,-1,{-1,0,1});
     startup_options_pending|=ReadNetworkKillSwitch(settings,file);
     startup_options_pending|=ReadBlockUpdates(settings,file);
+    startup_options_pending|=ReadBlockCrashDumps(settings,file);
     startup_options_pending|=file.ReadChoice(CategorizedValue(file.text,L"LogLevel"),settings.log_level,1,{0,1,2,4});
     startup_options_pending|=file.readable&&(settings_file::Find(file.text,L"Log").present||settings_file::Find(file.text,L"DebugLog").present);
     startup_options_pending|=ReadRestartOptions(settings,file);
@@ -425,17 +446,26 @@ void InitSettings(HMODULE proxy) {
 }
 bool ReadBlockUpdatesSetting(HMODULE proxy) noexcept {
     try {
-        wchar_t path[2048]{};
-        const DWORD length=GetModuleFileNameW(proxy,path,2048);
-        if(!length||length>=2048)return true;
-        wchar_t* slash=wcsrchr(path,L'\\');
-        if(!slash)return true;
-        *slash=L'\0';
-        const settings_file::Snapshot file(std::wstring(path)+L"\\SpotifyHistory.ini");
+        const auto path=StartupSettingsPath(proxy);
+        if(path.empty())return true;
+        const settings_file::Snapshot file(path);
         Settings parsed;
         ReadBlockUpdates(parsed,file);
         return parsed.block_updates;
     }catch(...){return true;}
+}
+bool ReadBlockCrashDumpsSetting(HMODULE proxy) noexcept {
+    try {
+        const auto path=StartupSettingsPath(proxy);
+        if(path.empty())return true;
+        if(!ReadDownloads(path))return false;
+        Settings parsed;
+        ReadBlockCrashDumps(parsed,settings_file::Snapshot(path));
+        return parsed.block_crash_dumps;
+    }catch(...){return true;}
+}
+bool BlockCrashDumps() {
+    SharedSrw guard(lock);return settings.downloads&&settings.block_crash_dumps;
 }
 Settings GetSettings() {
     SharedSrw guard(lock);return settings;

@@ -31,7 +31,8 @@ x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" \
 python3 tools/embed_assets.py
 x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" \
     tests/windows_settings_test.cpp -lole32 -luuid -lshell32 -o "$floggfy_privacy_root/settings.exe"
-for scenario in new blocking-legacy-one blocking-legacy-zero blocking-precedence blocking-category-zero; do
+for scenario in new missing zero legacy-zero crash-dumps-zero crash-dumps-legacy-zero crash-dumps-precedence \
+    blocking-legacy-one blocking-legacy-zero blocking-precedence blocking-category-zero; do
     "$floggfy_privacy_root/settings.exe" "$scenario"
 done
 x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" \
@@ -43,7 +44,7 @@ mkdir -p "$floggfy_privacy_root/crash"
 x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" -municode \
     tests/windows_telemetry_crash_test.cpp native/tooling/spotify_child_process.cpp native/tooling/process_startup_loader.cpp \
     build/telemetry-tests/minhook-*.o -o "$floggfy_privacy_root/crash/Spotify.exe"
-for mode in --disabled --rollback-before-apply --rollback-after-apply; do
+for mode in --disabled --block-dumps --rollback-before-apply --rollback-after-apply; do
     "$floggfy_privacy_root/crash/Spotify.exe" "$mode"
 done
 "$floggfy_privacy_root/crash/Spotify.exe"

@@ -13,11 +13,11 @@ struct CrashStatus {
  std::uint64_t children_loaded=0;
  std::uint64_t child_failures=0;
  std::uint64_t unsupported_debug_launches=0;
+ std::uint64_t local_dumps_blocked=0;
 };
-// Restart-only. Queue the shared CreateProcessW hook used by launcher child
-// loading and crash URL filtering; the caller owns ApplyQueued. Existing
-// processes, launches before activation, and other launch APIs are uncovered.
-bool PrepareCrash(bool enabled,HMODULE floggfy_module=nullptr,int child_mode=-1) noexcept;
+// Restart-only. Queue startup launch hooks for the child loader and Crashpad.
+// The caller owns ApplyQueued.
+bool PrepareCrash(bool enabled,HMODULE floggfy_module=nullptr,int child_mode=-1,bool block_local_dumps=false) noexcept;
 void FinalizeCrash(bool applied) noexcept;
 CrashStatus GetCrashStatus() noexcept;
 }

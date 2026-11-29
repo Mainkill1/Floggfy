@@ -31,6 +31,7 @@ void CheckForwarding() {
 }
 }
 int wmain(int argc,wchar_t** argv) {
+ if(argc>1&&!wcscmp(argv[1],L"--type=crashpad-handler"))return 0;
  if(argc>1&&!wcscmp(argv[1],L"--child")){
   bool database=false,client=false,url=false,expect_url=false;
   for(int i=2;i<argc;++i){
@@ -45,14 +46,15 @@ int wmain(int argc,wchar_t** argv) {
  std::wstring self=module,folder=self.substr(0,self.find_last_of(L"\\")+1);
  const std::wstring child=folder+L"crashpad_handler.exe";
  assert(CopyFileW(self.c_str(),child.c_str(),FALSE));
- const bool enabled=!(argc>1&&!wcscmp(argv[1],L"--disabled"));
+ const bool suppress_dumps=argc>1&&!wcscmp(argv[1],L"--block-dumps");
+ const bool enabled=!suppress_dumps&&!(argc>1&&!wcscmp(argv[1],L"--disabled"));
  const bool rollback_before=argc>1&&!wcscmp(argv[1],L"--rollback-before-apply");
  const bool rollback_after=argc>1&&!wcscmp(argv[1],L"--rollback-after-apply");
- const bool protected_launches=enabled&&!rollback_before&&!rollback_after;
+ const bool protected_launches=(enabled||suppress_dumps)&&!rollback_before&&!rollback_after;
  SetLastError(123);
- const bool ready=privacy::PrepareCrash(enabled);
+ const bool ready=privacy::PrepareCrash(enabled,nullptr,-1,suppress_dumps);
  assert(GetLastError()==123);
- assert(ready==enabled);
+ assert(ready==(enabled||suppress_dumps));
  if(ready){
   if(!rollback_before)assert(MH_ApplyQueued()==MH_OK);
   SetLastError(123);privacy::FinalizeCrash(protected_launches);assert(GetLastError()==123);
@@ -68,6 +70,32 @@ int wmain(int argc,wchar_t** argv) {
   DWORD code=99;assert(GetExitCodeProcess(process.hProcess,&code));
   CloseHandle(process.hThread);CloseHandle(process.hProcess);assert(code==0);
  };
+ const auto launch_handler=[&](const std::wstring& path,bool named,decltype(&CreateProcessW) create=CreateProcessW) {
+  std::wstring line=L"\""+path+L"\" --type=crashpad-handler \"--database=C:\\crash data\"";
+  STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION process{};
+  const bool started=create(named?path.c_str():nullptr,line.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&startup,&process);
+  if(suppress_dumps)assert(!started&&GetLastError()==ERROR_ACCESS_DISABLED_BY_POLICY);
+  else {
+   assert(started&&WaitForSingleObject(process.hProcess,10000)==WAIT_OBJECT_0);
+   DWORD code=99;assert(GetExitCodeProcess(process.hProcess,&code)&&code==0);
+   CloseHandle(process.hThread);CloseHandle(process.hProcess);
+  }
+ };
+ launch_handler(self,true);launch_handler(self,false);
+ if(suppress_dumps) {
+  launch_handler(child,true);
+  const auto direct=GetProcAddress(GetModuleHandleW(L"KernelBase.dll"),"CreateProcessW");
+  decltype(&CreateProcessW) create=nullptr;
+  static_assert(sizeof(create)==sizeof(direct));std::memcpy(&create,&direct,sizeof(create));
+  assert(create);
+  launch_handler(self,true,create);
+  launch_handler(child,false,create);
+  launch(self,true,true); // Ordinary Spotify launch still works.
+  assert(privacy::GetCrashStatus().local_dumps_blocked==5);
+  assert(DeleteFileW(child.c_str()));
+  puts("PASS: embedded and standalone Crashpad launches blocked, ordinary Spotify launch allowed");
+  return 0;
+ }
  launch(child,true,!protected_launches);launch(child,false,!protected_launches);
  const auto lookalike=folder+L"crashpad_handler.exe.evil.exe";
  assert(CopyFileW(self.c_str(),lookalike.c_str(),FALSE));launch(lookalike,true,true);
