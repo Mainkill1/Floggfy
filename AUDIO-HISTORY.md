@@ -6,6 +6,21 @@ Vorbis, FLAC, MP3, or optionally AAC bytes that Spotify already reads for playba
 does not request tracks, run FFmpeg, transcode audio, or require an external
 runtime helper.
 
+## Shared capture boundary
+
+Audio capture uses one validated shared decoder-dispatcher hook for Ogg, FLAC,
+SpAC/AAC and MP3. It queues only the compressed bytes consumed by that call.
+The worker identifies the format, assembles split Ogg pages, and runs the existing
+codec validators before publication. The dispatcher context supplies the owner
+for every format; codec-specific reader hooks and ownership offsets are no longer
+required at startup.
+
+Playback identity, metadata, menu and update protection retain their separate
+hooks. Unknown or ambiguous dispatcher layouts disable capture. This reduces the
+number of audio hook locations to maintain; it does not guarantee compatibility
+with future Spotify builds. Format preferences and the AAC packet-tail fixes
+continue to apply.
+
 ## Requirements and startup
 
 - Use the Windows x64 Spotify desktop app with the x64 Floggfy files.
@@ -28,7 +43,8 @@ runtime helper.
 The top-left **To Disk** menu keeps Downloads, Latest Downloads, song details
 and optional Capture Speed/Never Pause controls together. **Allowed Formats**
 contains Ogg, FLAC, AAC, Podcasts and Include Lyrics (last). **Misc** contains
-Save Location, Auto Skip Downloaded, Block Updates and the optional Network Kill Switch. **Fallbacks** contains
+Save Location, Auto Skip Downloaded and the optional Network Kill Switch.
+Update protection defaults on through the INI-only `BlockUpdates=1` setting. **Fallbacks** contains
 Windows Playback Fallback.
 Checkbox labels and capture switches change immediately when clicked. INI
 persistence runs in a background worker.

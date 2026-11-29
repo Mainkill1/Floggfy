@@ -1944,3 +1944,43 @@ Spotify PID 39800 loaded the Spotify-local VERSION.dll after restart. The INI
 hash at installation was `522b2575d3272ed98c9a7e35dab8fb99c70d2e5a199c35e90061dc384e11e0f7`
 and remained unchanged; the user had edited it since the earlier validation.
 The prior DLL is preserved as `version.dll.backup-before-mp3-ready-test`.
+
+
+## 2026-11-29 single audio capture hook
+
+Production startup now requires the shared decoder dispatcher and installs it as
+its only audio capture hook. The separate playback-identity hook remains. Legacy
+codec callbacks/discovery helpers remain available to historical fixtures, but
+startup no longer discovers or installs them. Update protection was not changed.
+
+The shared hook copies only validated consumed input spans into the bounded queue.
+Worker routing preserves format preferences, direct decoder ownership and the
+existing Ogg/FLAC/AAC/MP3 validation/publication pipeline. Tests cover one-byte
+headers/pages, 17-byte and large feeds, incomplete/corrupt input, queue loss,
+memory refusal, decoder reuse, delayed worker draining across native playback
+changes, MP3 frame-tail continuation and switches to/from other codecs. A bounded
+STREAMINFO probe preserves FLAC quality observation while saving is disabled.
+
+Verification completed locally:
+
+- `bash tests/runners/test-native.sh`: exit 0.
+- `bash tests/runners/test-native-windows.sh`: exit 0.
+- Final `bash tests/runners/test-aac.sh`: exit 0, including the shared capture gate.
+- `bash build-native.sh`: exit 0; existing vendor unused-function warnings remain.
+- Read-only discovery found the shared dispatcher, playback caller and update
+  targets in Spotify 1.3.10.2586 and 1.3.11.2657. The pre-existing Connect discovery
+  mismatch remains; this change does not repair that separate capability.
+- Real diagnostic AAC inputs (374,096 and 529,752 bytes), FLAC (609,443 bytes), Ogg
+  (74,056 bytes), and a previously validated saved MP3 (602,906 bytes) were replayed
+  through `DecodedSinkHook`, with no codec-specific callback calls. Resulting
+  recordings passed final source validation and independent FFmpeg decoding with
+  `-xerror -err_detect explode`. All five capture and decode runs exited 0.
+  Ogg output excludes the initial 167-byte non-Vorbis page. AAC output preserves
+  the verified alignment/extra-final-access-unit behavior.
+
+`bash tests/runners/test-aac.sh --universal INPUT_FILE OUTPUT_FILE` repeats a local
+source replay through the shared hook. Test input audio is not included in Git.
+
+The candidate was not installed into the running Spotify session. Replay tests
+exercise capture and publication data handling, not a fresh live detour session;
+that remains the next installation check. No GitHub changes were made.

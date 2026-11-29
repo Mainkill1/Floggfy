@@ -1,12 +1,22 @@
 # Native FLAC capture
 
-## Observed format and implemented boundary
+## Current capture boundary
+
+FLAC now uses the shared decoder-dispatcher hook alongside Ogg, AAC and MP3.
+Consumed `fLaC` input is copied into the bounded queue, then the worker validates
+STREAMINFO and compressed-frame coverage using the existing FLAC reader. FLAC
+initialization/read/frame/error hooks are no longer installed. The shared
+callback supplies the decoder owner directly.
+
+The following records the earlier investigation and its historical hook locations.
+
+## Historical format and wrapper boundary
 
 Spotify 1.3.1.234 x64 Lossless playback reports format `4` with the native `fLaC`
 header. Its Ogg parser receives zero calls. This format mismatch explained why
 Ogg-only capture could not save these tracks; it is not evidence of hook detection.
 
-The current implementation hooks the pinned native FLAC wrapper:
+The earlier implementation hooked the native FLAC wrapper:
 
 | Spotify.dll RVA | Function | Verified arguments |
 | --- | --- | --- |

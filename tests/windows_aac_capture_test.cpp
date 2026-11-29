@@ -101,6 +101,136 @@ void TestDecoderScope(uintptr_t* decoder,uintptr_t reader) {
     assert(changed.active.empty()&&changed.ready.empty());
     aac_decoder_scope={};decoded_sink_target=nullptr;original_decoded_process=previous_decode;
 }
+// This native stand-in consumes the exact supplied input span. Capture must
+// come only from the shared dispatcher: no codec callbacks are invoked.
+void* NativeUniversalDecode(void*,void* result,decoded_output::Span*,decoded_output::Span* encoded,bool) {
+    encoded->data=static_cast<unsigned char*>(encoded->data)+encoded->size;
+    encoded->size=0;SetLastError(7654);return result;
+}
+std::vector<uint8_t> UniversalMp3Fixture() {
+    std::vector<uint8_t> bytes(10+4*417,0);std::memcpy(bytes.data(),"ID3",3);bytes[3]=4;
+    for(size_t at=10;at<bytes.size();at+=417){bytes[at]=0xff;bytes[at+1]=0xfb;bytes[at+2]=0x90;}
+    std::memcpy(bytes.data()+46,"Xing",4);bytes[53]=1;bytes[57]=3;return bytes;
+}
+void TestUniversalCapture() {
+    const auto saved=original_decoded_process;original_decoded_process=NativeUniversalDecode;
+    decoded_sink_target=reinterpret_cast<void*>(1);
+    const std::vector<std::vector<uint8_t>> sources={spac_fixture::stream(29,true),
+        recording_fixture::fixture(),recording_fixture::ogg(),UniversalMp3Fixture()};
+    const auto context=reinterpret_cast<void*>(0x4560);
+    const auto drain=[&](CaptureBuffers& buffers) {
+        PlaybackQualityTracker quality;Slot slot{};
+        while(Pop(slot))ProcessCaptureEvent(slot,buffers,quality,false,true,CaptureEpoch());
+    };
+    const auto feed=[&](const std::vector<uint8_t>& source,size_t chunk,CaptureBuffers* buffers) {
+        for(size_t offset=0;offset<source.size();) {
+            const auto amount=std::min(chunk,source.size()-offset);
+            decoded_output::Span decoded{},encoded{const_cast<unsigned char*>(source.data()+offset),amount};
+            assert(DecodedSinkHook(context,context,&decoded,&encoded,false)==context&&GetLastError()==7654);
+            offset+=amount;if(buffers)drain(*buffers);
+        }
+    };
+    for(const auto chunk:{size_t(1),size_t(17),size_t(65536)})for(const auto& source:sources) {
+        CaptureBuffers buffers;ResetMp3Probes();
+        feed(source,chunk,&buffers);
+        assert(buffers.ready.size()==1&&buffers.active.empty()&&buffers.ogg_active.empty());
+        assert(buffers.ready[0]->decoder_owner==reinterpret_cast<uintptr_t>(context));
+        assert(ValidateFinalCapture(*buffers.ready[0])==FinalCaptureValidation::Valid);
+    }
+    // Native playback changes may precede the worker draining the old bytes.
+    // Both complete recordings must survive that ordinary FIFO ordering.
+    {
+        CaptureBuffers buffers;ResetMp3Probes();std::array<unsigned char,16> id{};id[0]=1;
+        QueueMp3Playback(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(sources[0],65536,nullptr);id[0]=2;
+        QueueMp3Playback(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(sources[0],65536,nullptr);drain(buffers);
+        assert(buffers.ready.size()==2);
+    }
+    // A freed/reused decoder address can next host any of the supported codecs.
+    {
+        CaptureBuffers buffers;ResetMp3Probes();
+        for(const auto index:{3u,3u,0u,0u,1u,1u,2u,2u,0u})feed(sources[index],17,&buffers);
+        assert(buffers.ready.size()==9);
+        for(const auto& capture:buffers.ready)assert(ValidateFinalCapture(*capture)==FinalCaptureValidation::Valid);
+    }
+    {
+        CaptureBuffers buffers;ResetMp3Probes();auto joined=sources[2];
+        joined.insert(joined.end(),sources[2].begin(),sources[2].end());
+        feed(joined,sources[2].size()+17,&buffers);assert(buffers.ready.size()==2);
+    }
+    {
+        CaptureBuffers buffers;ResetMp3Probes();ResetCaptureQueueLosses();
+        const auto prior_limit=memory_limit;memory_limit=0;feed(sources[0],17,&buffers);
+        memory_limit=prior_limit;feed(sources[0],17,&buffers);
+        assert(buffers.ready.empty()&&buffers.active.empty());
+        const auto loss=TakeCaptureQueueLosses();assert(loss.count);ApplyCaptureQueueLosses(buffers,loss,Now());
+        ResetMp3Probes();ResetCaptureQueueLosses();
+    }
+    {
+        CaptureBuffers buffers;ResetMp3Probes();auto joined=sources[3];
+        joined.insert(joined.end(),sources[3].begin(),sources[3].end());
+        feed(joined,sources[3].size()+900,&buffers);assert(buffers.ready.size()==2&&buffers.active.empty());
+    }
+    {
+        CaptureBuffers buffers;ResetMp3Probes();std::array<unsigned char,16> id{};id[0]=1;
+        QueueMp3Playback(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        auto partial=sources[3];partial.resize(partial.size()/2);feed(partial,17,&buffers);
+        id[0]=2;QueueMp3Playback(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(sources[0],17,&buffers);
+        assert(std::count_if(buffers.ready.begin(),buffers.ready.end(),[](const auto& c){return c->aac&&c->spac.Complete();})==1);
+        feed(sources[3],17,&buffers);
+        assert(std::count_if(buffers.ready.begin(),buffers.ready.end(),[](const auto& c){return c->mp3&&c->mp3_info.DeclaredComplete();})==1);
+    }
+    {
+        CaptureBuffers buffers;ResetMp3Probes();std::array<unsigned char,16> id{};id[0]=1;
+        QueueMp3Playback(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(std::vector<uint8_t>(sources[3].begin(),sources[3].begin()+300),17,&buffers);
+        id[0]=2;QueueMp3Playback(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(std::vector<uint8_t>(sources[3].begin()+300,sources[3].end()),17,&buffers);
+        feed(sources[3],17,&buffers);
+        assert(buffers.ready.size()==2&&buffers.active.empty());
+        for(const auto& c:buffers.ready)assert(ValidateFinalCapture(*c)==FinalCaptureValidation::Valid);
+    }
+    // Quality display must observe a fresh FLAC header even while saving is off
+    // and no playback identity is available, including a byte-at-a-time header.
+    {
+        assert(SetFlac(false));CaptureBuffers buffers;PlaybackQualityTracker quality;
+        for(unsigned n=0;n<2;++n) {
+            const auto rate=n?48000u:44100u;const double time=100+10*n;
+            const auto key=std::to_string(n);quality.Media(key,L"Quality",0,16./rate,time);
+            const auto source=recording_fixture::fixture(rate,n?24:16);
+            Slot slot{};slot.kind=AudioEventKind::EncodedBytes;slot.context=0x4560;
+            slot.epoch=CaptureEpoch();slot.time=time;slot.mp3_generation=1;slot.length=1;
+            for(auto byte:source){slot.bytes[0]=byte;ProcessCaptureEvent(slot,buffers,quality,true,true,CaptureEpoch());}
+            quality.Media(key,L"Quality",0,16./rate,time+2);
+            assert(quality.Snapshot().rate==rate&&buffers.ready.empty()&&buffers.active.empty());
+        }
+        assert(SetFlac(true));
+    }
+    // Midstream attachment, damaged CRC and truncated input never pass validation.
+    for(auto source:sources) {
+        CaptureBuffers buffers;ResetMp3Probes();source.resize(source.size()/2);feed(source,17,&buffers);
+        assert(buffers.ready.empty());
+    }
+    {
+        CaptureBuffers buffers;ResetMp3Probes();auto source=sources[0];source.back()^=1;feed(source,17,&buffers);
+        assert(buffers.ready.empty());
+    }
+    // A full queue must quarantine already queued fragments of the same stream.
+    {
+        CaptureBuffers buffers;ResetMp3Probes();ResetCaptureQueueLosses();
+        feed(sources[0],17,nullptr);
+        while(count<capacity)PushMp3SlotLocked(0x9990,AudioEventKind::Mp3Bytes,nullptr,0,Now(),CaptureEpoch(),1);
+        feed(sources[0],17,nullptr);
+        const auto loss=TakeCaptureQueueLosses();assert(loss.count);
+        ApplyCaptureQueueLosses(buffers,loss,Now());
+        drain(buffers);assert(buffers.ready.empty()&&buffers.active.empty());
+        head=tail=count=0;ResetCaptureQueueLosses();
+    }
+    decoded_sink_target=nullptr;original_decoded_process=saved;ResetMp3Probes();
+    puts("PASS: one shared capture hook preserves all four formats, fragmented headers/pages, reused contexts, FIFO generations, MP3 continuations, quality-only observation and loss/budget rejection");
+}
 void TestPipeline(const std::wstring& root) {
     const auto source=spac_fixture::stream(29,true);
     auto capture=Captured(source);
@@ -238,6 +368,30 @@ void TestPipeline(const std::wstring& root) {
     capture=Captured(source);assert(Publish(*capture,heard,CaptureEpoch())==Publication::AlreadyPresent&&Read(path)==unrelated);
     assert(DeleteFileW(path.c_str())&&DeleteFileW(duplicate.c_str()));
 }
+void RealUniversalSample(const std::wstring& input,const std::wstring& output) {
+    const auto source=Read(input);CaptureBuffers buffers;PlaybackQualityTracker quality;
+    original_decoded_process=NativeUniversalDecode;decoded_sink_target=reinterpret_cast<void*>(1);ResetMp3Probes();
+    const auto context=reinterpret_cast<void*>(0x4560);
+    for(size_t at=0;at<source.size();) {
+        const auto amount=std::min(size_t(16381),source.size()-at);
+        decoded_output::Span decoded{},encoded{const_cast<unsigned char*>(source.data()+at),amount};
+        DecodedSinkHook(context,context,&decoded,&encoded,false);at+=amount;Slot slot{};
+        while(Pop(slot))ProcessCaptureEvent(slot,buffers,quality,false,true,CaptureEpoch());
+    }
+    if(buffers.ready.size()!=1)std::fprintf(stderr,"REAL shared input: ready=%zu active=%zu ogg=%zu bytes=%zu\n",
+        buffers.ready.size(),buffers.active.size(),buffers.ogg_active.size(),source.size());
+    assert(buffers.ready.size()==1);auto& capture=*buffers.ready[0];
+    assert(ValidateFinalCapture(capture)==FinalCaptureValidation::Valid);
+    assert(capture.decoder_owner==reinterpret_cast<uintptr_t>(context));
+    const auto bytes=capture.data.Flatten();std::vector<uint8_t> container;
+    if(capture.aac) {
+        AacInfo info;std::vector<std::vector<uint8_t>> packets;std::string error;
+        assert(ReadSpac(bytes,info,packets,error));assert(MakeAacM4a(info,packets,{},container,error));
+    } else container=bytes;
+    Write(output,container);
+    std::printf("PASS real shared capture: codec=%u input=%zu saved=%zu duration=%.6f\n",
+        unsigned(capture.Encoding().codec),source.size(),container.size(),capture.Duration());
+}
 void RealSample(const std::wstring& input,const std::wstring& output) {
     const auto source=Read(input);AacInfo info;std::vector<std::vector<uint8_t>> packets;std::string error;
     assert(ReadSpac(source,info,packets,error));Tags tags;
@@ -311,6 +465,10 @@ int wmain(int argc,wchar_t** argv) {
     assert(FlushSettings(5000)&&GetPrivateProfileIntW(L"To Disk",L"AAC",9,ini.c_str())==1);
     queue=static_cast<Slot*>(HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(Slot)*capacity));assert(queue);
     event=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(event);
+    if(argc==4&&!std::wcscmp(argv[1],L"--universal")) {
+        RealUniversalSample(argv[2],argv[3]);assert(FlushSettings(5000));return 0;
+    }
+    TestUniversalCapture();
     // A separately allocated reader must resolve only through the active
     // decoder's owned-reader field and the discovered feed vtable slot.
     uintptr_t reader_table[3]={0,0,reinterpret_cast<uintptr_t>(&NativePush)};

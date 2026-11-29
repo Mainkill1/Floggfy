@@ -109,7 +109,7 @@ spotify::DecoderOwnershipLayout decoder_ownership_layout{};
 bool decoder_ownership_layout_available=false;
 hooks::CallbackCounter audio_callbacks;
 enum class AudioEventKind : unsigned { OggPage,FlacBegin,FlacBytes,FlacFrame,FlacError,FlacEnd,
-    AacBegin,AacBytes,AacError,AacDestroy,Mp3Begin,Mp3Bytes,Mp3Boundary };
+    AacBegin,AacBytes,AacError,AacDestroy,Mp3Begin,Mp3Bytes,Mp3Boundary,EncodedBytes };
 enum class FlacErrorSource : unsigned { None,ReadCallback,FrameCallback,DecoderCallback };
 struct Slot { uintptr_t context; unsigned length; double time; AudioEventKind kind;unsigned epoch; uint64_t input_length;
     uintptr_t aac_owner;
@@ -161,7 +161,7 @@ struct Mp3ProbeSlot {
     uintptr_t context=0;unsigned epoch=0;Mp3ProbeState state=Mp3ProbeState::Empty;
     unsigned length=0;unsigned char bytes[10]{};
     uint64_t generation=0;std::array<unsigned char,16> playback_id{};bool identity_known=false;
-    unsigned callbacks=0;bool prior_inflight=false;
+    unsigned callbacks=0;bool prior_inflight=false;bool universal=false;
 };
 std::array<Mp3ProbeSlot,32> mp3_probes{};
 unsigned mp3_probe_next=0;uint64_t mp3_probe_generation=0;
@@ -259,7 +259,7 @@ static unsigned SlotsFor(size_t bytes) noexcept {
 static Slot& PushCaptureSlotLocked(uintptr_t context,AudioEventKind kind,unsigned length,
                                    double time,unsigned epoch,bool capture=true) noexcept {
     auto& slot=queue[tail];slot.context=context;slot.kind=kind;slot.length=length;
-    slot.time=time;slot.epoch=epoch;slot.capture=capture;slot.sequence=++producer_sequence;
+    slot.time=time;slot.epoch=epoch;slot.capture=capture;slot.sequence=++producer_sequence;slot.aac_owner=0;
     tail=(tail+1)%capacity;++count;
     return slot;
 }
@@ -284,7 +284,7 @@ static Mp3ProbeSlot* Mp3Probe(uintptr_t context,unsigned epoch) noexcept {
         probe={};probe.context=context;probe.epoch=epoch;probe.state=Mp3ProbeState::Probing;probe.generation=++mp3_probe_generation;return &probe;
     }
     auto& probe=mp3_probes[mp3_probe_next++%mp3_probes.size()];
-    if(probe.state==Mp3ProbeState::Capturing)RecordCaptureQueueLossLocked(probe.context,probe.epoch,probe.generation);
+    if(probe.state==Mp3ProbeState::Capturing)RecordCaptureQueueLossLocked(probe.context,probe.epoch,probe.universal?0:probe.generation);
     probe={};probe.context=context;probe.epoch=epoch;probe.state=Mp3ProbeState::Probing;probe.generation=++mp3_probe_generation;return &probe;
 }
 static uint64_t Mp3Generation(uintptr_t context,unsigned epoch,bool entering=false) noexcept {
@@ -319,12 +319,12 @@ static void QueueMp3Playback(uintptr_t context,unsigned epoch,
     probe->prior_inflight=probe->prior_inflight||probe->callbacks!=0;probe->callbacks=0;
     probe->generation=++mp3_probe_generation;probe->length=0;
     probe->playback_id=instance;if(probe->state!=Mp3ProbeState::Capturing)probe->state=Mp3ProbeState::Probing;
-    if(count==capacity){RecordCaptureQueueLossLocked(context,epoch,prior_generation);probe->state=Mp3ProbeState::Rejected;return;}
+    if(count==capacity){RecordCaptureQueueLossLocked(context,epoch,probe->universal?0:prior_generation);probe->state=Mp3ProbeState::Rejected;return;}
     auto& boundary=PushMp3SlotLocked(context,AudioEventKind::Mp3Boundary,nullptr,0,time,epoch,probe->generation);
     boundary.format=probe->prior_inflight?1:0;boundary.input_length=prior_generation;
     if(event)SetEvent(event);
 }
-static void QueueMp3Encoded(uintptr_t context,const unsigned char* bytes,size_t length,
+[[maybe_unused]] static void QueueMp3Encoded(uintptr_t context,const unsigned char* bytes,size_t length,
                             double time,unsigned epoch,uint64_t expected_generation=0) noexcept {
     if(!queue||!context||!bytes||!length)return;
     if(length>max_decoded_callback_bytes){QueueGuard guard;RecordCaptureQueueLossLocked(context,epoch,expected_generation?expected_generation:Mp3Probe(context,epoch)->generation);if(event)SetEvent(event);return;}
@@ -354,9 +354,32 @@ static void QueueMp3Encoded(uintptr_t context,const unsigned char* bytes,size_t 
     if(remaining)PushMp3BytesLocked(context,bytes+copied,remaining,time,epoch,probe->generation);
     if(event)SetEvent(event);
 }
+// All audio formats enter through the same audited dispatcher. Copy only the
+// consumed span; parsing and allocation remain on the worker thread.
+static void QueueEncoded(uintptr_t context,const unsigned char* bytes,size_t length,
+                         double time,unsigned epoch,uint64_t generation) noexcept {
+    if(!queue||!context||!bytes||!length)return;
+    QueueGuard guard;auto* probe=Mp3Probe(context,epoch);probe->universal=true;
+    if(probe->generation!=generation||probe->state==Mp3ProbeState::Rejected)return;
+    if(length>max_decoded_callback_bytes||SlotsFor(length)>capacity-count) {
+        RecordCaptureQueueLossLocked(context,epoch);probe->state=Mp3ProbeState::Rejected;
+        if(event)SetEvent(event);
+        return;
+    }
+    probe->state=Mp3ProbeState::Capturing;
+    while(length) {
+        const auto amount=std::min(length,sizeof(Slot::bytes));
+        PushMp3SlotLocked(context,AudioEventKind::EncodedBytes,bytes,amount,time,epoch,generation);
+        bytes+=amount;length-=amount;
+    }
+    if(event)SetEvent(event);
+}
 static void ReleaseMp3Probe(uintptr_t context,unsigned epoch,uint64_t generation=0) noexcept {
     AcquireSRWLockExclusive(&queue_lock);
-    for(auto& probe:mp3_probes)if(probe.context==context&&probe.epoch==epoch&&(!generation||probe.generation==generation)){probe={};break;}
+    for(auto& probe:mp3_probes)if(probe.context==context&&probe.epoch==epoch&&(!generation||probe.generation==generation)){
+        if(!probe.universal)probe={};
+        break;
+    }
     ReleaseSRWLockExclusive(&queue_lock);
 }
 static void ResetMp3Probes() noexcept {
@@ -453,7 +476,7 @@ static void DrainTiming(double now,double& deadline) {
     if(!HookDiagnosticsEnabled()||now<deadline)return;
     LogTiming();deadline=now+10;
 }
-static spotify::DiscoveryResult DiscoverTargets(HMODULE module,spotify::HookTargets& targets) {
+[[maybe_unused]] static spotify::DiscoveryResult DiscoverTargets(HMODULE module,spotify::HookTargets& targets) {
     auto* base=reinterpret_cast<unsigned char*>(module);
     auto* dos=reinterpret_cast<IMAGE_DOS_HEADER*>(base);
     if(dos->e_magic!=IMAGE_DOS_SIGNATURE || dos->e_lfanew<=0 || dos->e_lfanew>4096)
@@ -475,12 +498,14 @@ static const char* DiscoveryFailure(spotify::DiscoveryResult result) {
     return "unknown discovery failure";
 }
 
-static void* DiscoveredTarget(HMODULE module,const spotify::HookTargets& targets,
+[[maybe_unused]] static void* DiscoveredTarget(HMODULE module,const spotify::HookTargets& targets,
                               spotify::TargetKind kind) {
     const auto rva=spotify::TargetRva(targets,kind);
     return rva?reinterpret_cast<unsigned char*>(module)+rva:nullptr;
 }
-static int32_t Hook(void* sync,OggPage* page) {
+// Legacy codec callbacks remain available to historical event/replay fixtures.
+// StartAudioHistory installs only DecodedSinkHook for production audio capture.
+[[maybe_unused]] static int32_t Hook(void* sync,OggPage* page) {
     auto callback=audio_callbacks.Enter();
     NativeTimer timing(native_ogg_timing);
     int32_t result=original(sync,page);timing.Finish();
@@ -506,6 +531,13 @@ static bool Pop(Slot& s) {
     bool ready=false;
     {
         QueueGuard guard(false);
+        while(count&&queue[head].kind==AudioEventKind::EncodedBytes) {
+            const auto& queued=queue[head];bool accepted=false;
+            for(const auto& probe:mp3_probes)if(probe.context==queued.context&&probe.epoch==queued.epoch&&
+                (probe.generation!=queued.mp3_generation||probe.state!=Mp3ProbeState::Rejected)){accepted=true;break;}
+            if(accepted)break;
+            head=(head+1)%capacity;--count;
+        }
         ready=count!=0;
         if(ready) {
             const auto& queued=queue[head];
@@ -536,14 +568,14 @@ static void FlacEvent(void* context,AudioEventKind kind,const void* bytes=nullpt
     }
     SetEvent(event);
 }
-static void* FlacInitHook(void* context,void* result) {
+[[maybe_unused]] static void* FlacInitHook(void* context,void* result) {
     auto callback=audio_callbacks.Enter();
     FlacEvent(context,AudioEventKind::FlacBegin);
     NativeTimer timing(native_init_timing);
     auto native_result=original_flac_init(context,result);timing.Finish();
     return native_result;
 }
-static int FlacReadHook(void* context,unsigned char* buffer,size_t* length) {
+[[maybe_unused]] static int FlacReadHook(void* context,unsigned char* buffer,size_t* length) {
     auto callback=audio_callbacks.Enter();
     size_t requested=*length;
     NativeTimer timing(native_read_timing);
@@ -554,7 +586,7 @@ static int FlacReadHook(void* context,unsigned char* buffer,size_t* length) {
     else if(status!=0 || *length>requested) FlacEvent(context,AudioEventKind::FlacError,nullptr,0,unsigned(status),FlacErrorSource::ReadCallback,requested,*length);
     return status;
 }
-static int FlacFrameHook(void* context,const void* frame,const void* pcm) {
+[[maybe_unused]] static int FlacFrameHook(void* context,const void* frame,const void* pcm) {
     auto callback=audio_callbacks.Enter();
     NativeTimer timing(native_frame_timing);
     int status=original_flac_frame(context,frame,pcm);timing.Finish();
@@ -562,7 +594,7 @@ static int FlacFrameHook(void* context,const void* frame,const void* pcm) {
     else FlacEvent(context,AudioEventKind::FlacError,nullptr,0,unsigned(status),FlacErrorSource::FrameCallback);
     return status;
 }
-static void FlacErrorHook(void* context,unsigned error) {
+[[maybe_unused]] static void FlacErrorHook(void* context,unsigned error) {
     auto callback=audio_callbacks.Enter();
     NativeTimer timing(native_error_timing);
     original_flac_error(context,error);timing.Finish();
@@ -717,7 +749,7 @@ static void* DecodedSinkHook(void* context,void* result,decoded_output::Span* de
     const bool dumping=stream_dump::Enabled();const auto dump_epoch=dumping?CaptureEpoch():0;
     const auto dump_started=dumping?Now():0;
     const auto mp3_epoch=CaptureEpoch();
-    const auto mp3_generation=DownloadsEnabled()?Mp3Generation(reinterpret_cast<uintptr_t>(context),mp3_epoch,true):0;
+    const auto mp3_generation=(DownloadsEnabled()||quality_enabled.load(std::memory_order_relaxed))?Mp3Generation(reinterpret_cast<uintptr_t>(context),mp3_epoch,true):0;
     const auto previous_aac_scope=aac_decoder_scope;
     aac_decoder_scope=ResolveAacDecoder(context);
     auto* native_result=original_decoded_process(context,result,decoded,encoded,mode);
@@ -738,6 +770,8 @@ static void* DecodedSinkHook(void* context,void* result,decoded_output::Span* de
     if(dumping&&encoded_valid&&consumed)
         stream_dump::Input(reinterpret_cast<uintptr_t>(context),dump_epoch,static_cast<const unsigned char*>(encoded_before.data),consumed,dump_started,Now(),valid);
     if(!valid) {
+        {QueueGuard guard;RecordCaptureQueueLossLocked(reinterpret_cast<uintptr_t>(context),mp3_epoch);
+         if(context){auto* probe=Mp3Probe(reinterpret_cast<uintptr_t>(context),mp3_epoch);probe->state=Mp3ProbeState::Rejected;probe->universal=true;}}
         decoded_accelerator.Disable();InterlockedIncrement(&decoded_activity_dropped);
         if(event)SetEvent(event);
     } else {
@@ -754,8 +788,8 @@ static void* DecodedSinkHook(void* context,void* result,decoded_output::Span* de
                 DecodedFallbackReason::OddSamples;
         }
         const auto time=Now();const auto epoch=CaptureEpoch();
-        if(DownloadsEnabled()&&consumed&&epoch==mp3_epoch)
-            QueueMp3Encoded(reinterpret_cast<uintptr_t>(context),static_cast<const unsigned char*>(encoded_before.data),consumed,time,epoch,mp3_generation);
+        if((DownloadsEnabled()||quality_enabled.load(std::memory_order_relaxed))&&consumed&&epoch==mp3_epoch)
+            QueueEncoded(reinterpret_cast<uintptr_t>(context),static_cast<const unsigned char*>(encoded_before.data),consumed,time,epoch,mp3_generation);
         if(epoch==mp3_epoch)QueueDecodedActivity(reinterpret_cast<uintptr_t>(context),produced,consumed,kept,time,epoch,mp3_generation);
     }
     FinishMp3Callback(reinterpret_cast<uintptr_t>(context),mp3_epoch,mp3_generation);
@@ -803,7 +837,7 @@ static int PlaybackPumpHook(void* owner,void* second,void* third) {
             // Decoder boundaries must be queued before native processing even
             // when the metadata worker currently owns the diagnostic lock.
             stream_dump::Playback(decoder,epoch,instance.bytes,observed_at,&field);
-            if(DownloadsEnabled())QueueMp3Playback(decoder,epoch,instance.bytes,observed_at);
+            if(DownloadsEnabled()||quality_enabled.load(std::memory_order_relaxed))QueueMp3Playback(decoder,epoch,instance.bytes,observed_at);
             if(!TryAcquireSRWLockExclusive(&playback_identity_lock))return call_original();
             const auto refresh_floor=playback_identity_refresh_floor.load(std::memory_order_acquire);
             const auto next_sequence=playback_identity_sequence==UINT64_MAX?1:playback_identity_sequence+1;
@@ -941,13 +975,13 @@ static void QueueAac(void* context,AudioEventKind kind,const unsigned char* byte
     }
     SetEvent(event);
 }
-static void* AacInitializeHook(void* context,bool mode) {
+[[maybe_unused]] static void* AacInitializeHook(void* context,bool mode) {
     auto callback=audio_callbacks.Enter();
     auto result=original_aac_initialize(context,mode);
     if(AACEnabled())QueueAac(context,AudioEventKind::AacBegin,nullptr,0,Now(),CaptureEpoch());
     return result;
 }
-static void* AacPushHook(void* context,void* status,const AacView* input) {
+[[maybe_unused]] static void* AacPushHook(void* context,void* status,const AacView* input) {
     auto callback=audio_callbacks.Enter();
     if(!AACEnabled())return original_aac_push(context,status,input);
     const auto epoch=CaptureEpoch();const auto time=Now();
@@ -963,7 +997,7 @@ static void* AacPushHook(void* context,void* status,const AacView* input) {
     else if(size)QueueAac(context,AudioEventKind::AacBytes,bytes,size,time,epoch);
     return result;
 }
-static void* AacDestroyHook(void* context,unsigned flags) {
+[[maybe_unused]] static void* AacDestroyHook(void* context,unsigned flags) {
     auto callback=audio_callbacks.Enter();
     if(AACEnabled())QueueAac(context,AudioEventKind::AacDestroy,nullptr,0,Now(),CaptureEpoch());
     return original_aac_destroy(context,flags);
@@ -2268,6 +2302,16 @@ static DWORD WINAPI SaveWorker(LPVOID) {
     DrainReleaseAudits();
     return 0;
 }
+enum class EncodedCodec { Unknown,Ogg,Flac,Aac,Mp3,Rejected };
+struct EncodedCaptureState {
+    EncodedCodec codec=EncodedCodec::Unknown;
+    unsigned epoch=0;uint64_t generation=0;double last=0;
+    size_t length=0;
+    bool complete=false,continue_mp3=false;unsigned padding=0;
+    std::array<unsigned char,42> quality_prefix{};size_t quality_prefix_size=0;double quality_start=0;
+    // The largest possible Ogg page, also used to collect the four-byte probe.
+    std::array<unsigned char,65307> bytes{};
+};
 struct CaptureBuffers {
     ownership::DecoderOwnershipTracker* ownership_tracker=nullptr;
     RecordingHistory history;
@@ -2280,6 +2324,7 @@ struct CaptureBuffers {
     bool unidentified_advertisement=false;
     std::string unidentified_successor_uri;
     std::string unidentified_successor_instance;
+    std::map<uintptr_t,std::unique_ptr<EncodedCaptureState>> encoded;
     std::map<uintptr_t,std::unique_ptr<Capture>> active;
     struct OggKey {
         uintptr_t context=0;uint32_t serial=0;
@@ -2300,7 +2345,7 @@ struct CaptureBuffers {
         for(const auto& item:ready)visit(*item);
     }
     size_t AvailableBytes() const {
-        size_t used=publishing_reserved.load();
+        size_t used=publishing_reserved.load()+encoded.size()*(sizeof(EncodedCaptureState)+64);
         ForEachCapture([&](const Capture& item){used+=item.Capacity();});
         return used<memory_limit?memory_limit-used:0;
     }
@@ -2396,7 +2441,7 @@ static bool CompleteMp3Capture(std::map<uintptr_t,std::unique_ptr<Capture>>::ite
                                CaptureBuffers&,double,bool release_probe=true);
 static void RefreshCaptureBudget(CaptureBuffers& buffers) {
     MemoryBudgetLock lock;
-    size_t used=0;
+    size_t used=buffers.encoded.size()*(sizeof(EncodedCaptureState)+64);
     const auto account=[&](Capture& capture) {
         capture.retained_reserved=capture.Capacity();used+=capture.retained_reserved;
     };
@@ -2442,7 +2487,7 @@ static void ReleaseCaptureBuffers(CaptureBuffers& buffers) {
     });
     for(auto& capture:buffers.ready)
         CheckBeforeRelease(*capture,"worker shutdown",buffers.ownership_tracker);
-    buffers.active.clear();buffers.ogg_active.clear();buffers.ready.clear();
+    buffers.active.clear();buffers.ogg_active.clear();buffers.ready.clear();buffers.encoded.clear();
     RefreshCaptureBudget(buffers);
 }
 static bool ApplyCaptureQueueLosses(CaptureBuffers& buffers,const CaptureQueueLossBatch& loss,double now) {
@@ -2453,7 +2498,7 @@ static bool ApplyCaptureQueueLosses(CaptureBuffers& buffers,const CaptureQueueLo
     constexpr auto reason=ownership::CaptureAbortReason::QueueLoss;
     if(loss.global) {
         buffers.ForEachActiveCapture([&](Capture& capture){buffers.RecordLostActive(&capture,reason,true);});
-        buffers.active.clear();buffers.ogg_active.clear();
+        buffers.active.clear();buffers.ogg_active.clear();buffers.encoded.clear();
         for(auto& capture:buffers.ready)if(!capture->exact_identity) {
             capture->ambiguous=true;capture->retention_reason="global capture queue loss";
             TraceCaptureDisposition(*capture,"retained-unresolved","global-capture-queue-loss");
@@ -2467,7 +2512,13 @@ static bool ApplyCaptureQueueLosses(CaptureBuffers& buffers,const CaptureQueueLo
     unsigned affected=0;
     for(unsigned index=0;index<loss.count;++index) {
         const auto& missing=loss.entries[index];
-        ReleaseMp3Probe(missing.context,missing.epoch,missing.mp3_generation);
+        bool universal=false;
+        {QueueGuard guard;for(auto& probe:mp3_probes)if(probe.context==missing.context&&probe.epoch==missing.epoch&&probe.universal) {
+            universal=true;probe.state=Mp3ProbeState::Rejected;break;
+        }}
+        if(!universal)ReleaseMp3Probe(missing.context,missing.epoch,missing.mp3_generation);
+        const auto encoded=buffers.encoded.find(missing.context);
+        if(encoded!=buffers.encoded.end())encoded->second->codec=EncodedCodec::Rejected;
         auto active=buffers.active.find(missing.context);
         if(active!=buffers.active.end()&&active->second->mp3&&
            active->second->capture_epoch==missing.epoch&&missing.mp3_generation&&
@@ -2788,7 +2839,7 @@ static void BeginCaptureOwnership(Capture& capture,CaptureBuffers& buffers,
     else verified=observing; // The decoded dispatcher context is the MP3 decoder owner.
     uintptr_t owner=0;
     if(verified)ownership::NormalizeDecoderOwner(context,delta,owner);
-    if(codec==ownership::DecoderCodec::Aac&&observing)owner=aac_owner;
+    if(observing&&aac_owner)ownership::NormalizeDecoderOwner(aac_owner,0,owner);
     capture.decoder_owner=owner;
     capture.identity_closed_at=0;
     if(owner) {
@@ -3036,7 +3087,7 @@ static void ProcessFlacCapture(const Slot& s,CaptureBuffers& buffers) {
             LogCaptureContext(s,found->second.get(),"context-reinitialized");
         }
         auto c=std::make_unique<Capture>(); c->lossless=true; c->born=s.time;
-        BeginCaptureOwnership(*c,buffers,ownership::DecoderCodec::Flac,s.context,0,s.time,s.epoch,s.sequence);
+        BeginCaptureOwnership(*c,buffers,ownership::DecoderCodec::Flac,s.context,0,s.time,s.epoch,s.sequence,s.aac_owner);
         active[s.context]=std::move(c);return;
     }
     if(found==active.end() || !found->second->lossless) return;
@@ -3147,7 +3198,7 @@ static void ProcessOggCapture(const Slot& s,CaptureBuffers& buffers) {
             buffers.MoveToReady(active,previous);
         }
         auto c=std::make_unique<Capture>(); c->born=s.time;
-        BeginCaptureOwnership(*c,buffers,ownership::DecoderCodec::Ogg,s.context,page.serial,s.time,s.epoch,s.sequence);
+        BeginCaptureOwnership(*c,buffers,ownership::DecoderCodec::Ogg,s.context,page.serial,s.time,s.epoch,s.sequence,s.aac_owner);
         active[key]=std::move(c);
         char line[160]; snprintf(line,sizeof(line),"BOS ctx=%llx seq=%u serial=%u rate=%u channels=%u",
             static_cast<unsigned long long>(s.context),page.sequence,page.serial,page.rate,page.channels); Log(LogKind::Diagnostic,line);
@@ -3342,8 +3393,138 @@ static void ProcessMp3Capture(const Slot& s,CaptureBuffers& buffers) {
     if(found!=active.end()&&found->second->mp3&&found->second->mp3_scan.DeclaredComplete())
         CompleteMp3Capture(found,buffers,s.time);
 }
+static void ProcessCaptureEvent(const Slot&,CaptureBuffers&,PlaybackQualityTracker&,bool,bool,unsigned);
+static void RetireEncodedContext(CaptureBuffers& buffers,uintptr_t context,double time) {
+    const auto active=buffers.active.find(context);
+    if(active!=buffers.active.end())buffers.RetainUnresolved(buffers.active,active,time,"shared decoder stream boundary");
+    for(auto it=buffers.ogg_active.begin();it!=buffers.ogg_active.end();)
+        if(it->first.context==context)it=buffers.RetainUnresolved(buffers.ogg_active,it,time,"shared decoder stream boundary");
+        else ++it;
+}
+static void ProcessEncodedCapture(const Slot& s,CaptureBuffers& buffers,PlaybackQualityTracker& quality,
+                                  bool observing_quality,bool enabled,unsigned epoch) {
+    if(s.epoch!=epoch||(!enabled&&!observing_quality))return;
+    auto found=buffers.encoded.find(s.context);
+    if(found==buffers.encoded.end()) {
+        if(buffers.encoded.size()>=32) {
+            const auto oldest=std::min_element(buffers.encoded.begin(),buffers.encoded.end(),
+                [](const auto& a,const auto& b){return a.second->last<b.second->last;});
+            RetireEncodedContext(buffers,oldest->first,s.time);buffers.encoded.erase(oldest);
+        }
+        if(buffers.AvailableBytes()<sizeof(EncodedCaptureState)+64) {
+            QueueGuard guard;auto* probe=Mp3Probe(s.context,s.epoch);probe->state=Mp3ProbeState::Rejected;
+            RecordCaptureQueueLossLocked(s.context,s.epoch);return;
+        }
+        auto state=std::make_unique<EncodedCaptureState>();state->epoch=epoch;state->generation=s.mp3_generation;
+        found=buffers.encoded.emplace(s.context,std::move(state)).first;
+    }
+    auto& state=*found->second;state.last=s.time;
+    if(state.epoch!=epoch||state.generation!=s.mp3_generation) {
+        // Retain MP3's partial source only until the next generation's
+        // prefix proves whether this is a continuation or a codec switch.
+        const auto active=buffers.active.find(s.context);
+        const bool continuing=state.codec==EncodedCodec::Mp3&&active!=buffers.active.end()&&active->second->mp3;
+        if(!continuing)RetireEncodedContext(buffers,s.context,s.time);
+        state={};state.continue_mp3=continuing;
+        state.epoch=epoch;state.generation=s.mp3_generation;state.last=s.time;
+    }
+    // Saving can be disabled while the quality menu still observes playback.
+    // A validated STREAMINFO at an input boundary restarts that observation;
+    // it never creates a capture or authorizes publication.
+    if(observing_quality&&!FlacEnabled()&&
+       (state.codec==EncodedCodec::Unknown||state.codec==EncodedCodec::Flac)) {
+        if(!state.quality_prefix_size&&s.length&&s.bytes[0]=='f')state.quality_start=s.time;
+        if(state.quality_prefix_size||(s.length&&s.bytes[0]=='f')) {
+            const auto amount=std::min(size_t(s.length),state.quality_prefix.size()-state.quality_prefix_size);
+            std::memcpy(state.quality_prefix.data()+state.quality_prefix_size,s.bytes,amount);
+            state.quality_prefix_size+=amount;
+            if(std::memcmp(state.quality_prefix.data(),"fLaC",std::min(size_t(4),state.quality_prefix_size)))
+                state.quality_prefix_size=0;
+            else if(state.quality_prefix_size==state.quality_prefix.size()) {
+                FlacInfo info;
+                if(ParseFlacStreamInfo(state.quality_prefix.data(),state.quality_prefix.size(),info)==FlacParse::Valid) {
+                    quality.FlacBegin(s.context,state.quality_start);
+                    quality.FlacBytes(s.context,state.quality_prefix.data(),state.quality_prefix.size(),state.quality_prefix.size());
+                }
+                state.quality_prefix_size=0;
+            }
+        }
+    }
+    const auto emit=[&](AudioEventKind kind,const unsigned char* bytes,size_t size) {
+        Slot item{};item.context=s.context;item.time=s.time;item.epoch=s.epoch;item.sequence=s.sequence;
+        item.kind=kind;item.length=unsigned(size);item.input_length=size;item.mp3_generation=s.mp3_generation;
+        item.aac_owner=s.context;
+        item.capture=state.codec==EncodedCodec::Ogg?OggEnabled():state.codec==EncodedCodec::Flac?FlacEnabled():
+                     state.codec==EncodedCodec::Aac?AACEnabled():DownloadsEnabled();
+        if(size)std::memcpy(item.bytes,bytes,size);
+        const auto ready=buffers.ready.size();
+        ProcessCaptureEvent(item,buffers,quality,observing_quality,enabled,epoch);
+        if(buffers.ready.size()>ready&&buffers.active.find(s.context)==buffers.active.end()&&
+           std::none_of(buffers.ogg_active.begin(),buffers.ogg_active.end(),
+               [&](const auto& item){return item.first.context==s.context;}))state.complete=true;
+    };
+    const auto data_kind=[&] {return state.codec==EncodedCodec::Flac?AudioEventKind::FlacBytes:
+        state.codec==EncodedCodec::Aac?AudioEventKind::AacBytes:AudioEventKind::Mp3Bytes;};
+    const unsigned char* input=s.bytes;size_t remaining=s.length;
+next_stream:
+    if(state.complete) {
+        // SpAC may end with up to three zero alignment bytes in a later feed.
+        // Once completed, a reused decoder must supply a fresh format header.
+        if(state.codec==EncodedCodec::Aac||state.codec==EncodedCodec::Ogg)while(remaining&&!*input&&state.padding<3) {
+            ++input;--remaining;++state.padding;
+        }
+        if(!remaining)return;
+        state.codec=EncodedCodec::Unknown;state.length=0;state.complete=false;state.padding=0;
+    }
+    if(state.codec==EncodedCodec::Unknown) {
+        const auto amount=std::min(remaining,size_t(4)-state.length);
+        std::memcpy(state.bytes.data()+state.length,input,amount);state.length+=amount;input+=amount;remaining-=amount;
+        if(state.length<4)return;
+        const auto* bytes=state.bytes.data();
+        if(!std::memcmp(bytes,"OggS",4))state.codec=EncodedCodec::Ogg;
+        else if(!std::memcmp(bytes,"fLaC",4))state.codec=EncodedCodec::Flac;
+        else if(!std::memcmp(bytes,"SpAC",4))state.codec=EncodedCodec::Aac;
+        else if(state.continue_mp3||!std::memcmp(bytes,"ID3",3)||!Mp3FrameHeader{binary::ReadBig32(bytes)}.Error())state.codec=EncodedCodec::Mp3;
+        else {state.codec=EncodedCodec::Rejected;return;}
+        if(state.continue_mp3&&state.codec!=EncodedCodec::Mp3)RetireEncodedContext(buffers,s.context,s.time);
+        if(state.codec!=EncodedCodec::Ogg) {
+            if(!state.continue_mp3||state.codec!=EncodedCodec::Mp3)
+                emit(state.codec==EncodedCodec::Flac?AudioEventKind::FlacBegin:
+                     state.codec==EncodedCodec::Aac?AudioEventKind::AacBegin:AudioEventKind::Mp3Begin,nullptr,0);
+            emit(data_kind(),bytes,4);state.length=0;
+        }
+        state.continue_mp3=false;
+    }
+    if(state.codec==EncodedCodec::Rejected)return;
+    if(state.codec!=EncodedCodec::Ogg) {
+        if(remaining)emit(data_kind(),input,remaining);
+        return;
+    }
+    while(remaining) {
+        size_t needed=27;
+        if(state.length>=27) {
+            if(std::memcmp(state.bytes.data(),"OggS",4)||state.bytes[4]||(state.bytes[5]&~7)) {
+                RetireEncodedContext(buffers,s.context,s.time);state.codec=EncodedCodec::Rejected;return;
+            }
+            needed+=state.bytes[26];
+            if(state.length>=needed)for(size_t i=27;i<27u+state.bytes[26];++i)needed+=state.bytes[i];
+        }
+        const auto amount=std::min(remaining,needed-state.length);
+        std::memcpy(state.bytes.data()+state.length,input,amount);state.length+=amount;input+=amount;remaining-=amount;
+        if(state.length<27u+state.bytes[26])continue;
+        needed=27u+state.bytes[26];for(size_t i=27;i<27u+state.bytes[26];++i)needed+=state.bytes[i];
+        if(state.length==needed) {
+            emit(AudioEventKind::OggPage,state.bytes.data(),needed);state.length=0;
+            if(state.complete&&remaining)goto next_stream;
+        }
+    }
+}
 static void ProcessCaptureEvent(const Slot& s,CaptureBuffers& buffers,PlaybackQualityTracker& quality,
                                 bool observing_quality,bool enabled,unsigned epoch) {
+    if(s.kind==AudioEventKind::EncodedBytes) {
+        CaptureBudgetScope budget(buffers);
+        ProcessEncodedCapture(s,buffers,quality,observing_quality,enabled,epoch);return;
+    }
     if(observing_quality&&(!enabled||!s.capture)) ObserveCodecQuality(s,quality);
     if(!enabled || !s.capture || s.epoch!=epoch) return;
     CaptureBudgetScope budget(buffers);
@@ -4165,7 +4346,7 @@ static DWORD WINAPI Worker(LPVOID) {
     SetCaptureAccelerationAvailable(false);
     return 0;
 }
-static bool NeedPlaybackIdentity(spotify::DiscoveryResult discovery) {
+[[maybe_unused]] static bool NeedPlaybackIdentity(spotify::DiscoveryResult discovery) {
     return discovery==spotify::DiscoveryResult::Found;
 }
 }
@@ -4178,71 +4359,28 @@ void StartAudioHistory(HMODULE spotify_module,HMODULE proxy) {
     quality_enabled.store(preferences.menu,std::memory_order_relaxed);
     StartSongDestinationWorker(preferences.menu);
     if(output.empty()) { Log(LogKind::Failure,"save location unavailable; history initialization will retry"); audio_init.Retry(now); return; }
-    spotify::HookTargets discovered{};
-    const auto discovery=DiscoverTargets(spotify_module,discovered);
-    if(discovery!=spotify::DiscoveryResult::Found) {
-        char message[220];snprintf(message,sizeof(message),
-            "Spotify audio target discovery failed: %s; capture disabled",
-            DiscoveryFailure(discovery));Log(LogKind::Failure,message);
+    auto* base=reinterpret_cast<unsigned char*>(spotify_module);
+    auto* dos=reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if(!base||dos->e_magic!=IMAGE_DOS_SIGNATURE||dos->e_lfanew<=0||dos->e_lfanew>4096) {
         audio_init.MarkUnsupported();return;
     }
-    target=DiscoveredTarget(spotify_module,discovered,spotify::TargetKind::OggPageSeek);
-    flac_targets[0]=DiscoveredTarget(spotify_module,discovered,spotify::TargetKind::FlacInit);
-    flac_targets[1]=DiscoveredTarget(spotify_module,discovered,spotify::TargetKind::FlacRead);
-    flac_targets[2]=DiscoveredTarget(spotify_module,discovered,spotify::TargetKind::FlacFrame);
-    flac_targets[3]=DiscoveredTarget(spotify_module,discovered,spotify::TargetKind::FlacError);
-    {
-        auto* base=reinterpret_cast<unsigned char*>(spotify_module);
-        auto* dos=reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-        auto* nt=reinterpret_cast<IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);
-        spotify::DecodedOutputTarget decoded{};
-        const auto decoded_discovery=spotify::DiscoverDecodedOutputTarget(
-            base,nt->OptionalHeader.SizeOfImage,decoded);
-        spotify::DecoderOwnershipLayout layout{};
-        const auto ownership_discovery=spotify::DiscoverDecoderOwnershipLayout(
-            base,nt->OptionalHeader.SizeOfImage,layout);
-        if(ownership_discovery==spotify::DiscoveryResult::Found) {
-            decoder_ownership_layout=layout;decoder_ownership_layout_available=true;
-            decoded_sink_target=base+layout.decoded_output;
-            if(DebugLoggingEnabled()) {
-                char line[260];snprintf(line,sizeof(line),
-                    "ownership event=layout decoded_rva=%u ogg_delta=%d flac_delta=%d aac_delta=%d aac_verified=%d",
-                    layout.decoded_output,layout.ogg_capture_to_decoder,layout.flac_capture_to_decoder,
-                    layout.aac_capture_to_decoder,layout.aac_verified);Log(LogKind::Diagnostic,line);
-            }
-        } else {
-            char line[160];snprintf(line,sizeof(line),
-                "ownership event=layout-unavailable reason=%s",
-                DiscoveryFailure(ownership_discovery));Log(LogKind::Diagnostic,line);
-            if(decoded_discovery==spotify::DiscoveryResult::Found)decoded_sink_target=base+decoded.rva;
-        }
-        if(NeedPlaybackIdentity(decoded_discovery)) {
-            playback_pump_target=base+decoded.caller_rva;
-            playback_pump_decoder_offset=decoded.decoder_offset;
-            char line[180];snprintf(line,sizeof(line),
-                "identity-bridge event=layout caller_rva=%u decoder_offset=%d",
-                decoded.caller_rva,decoded.decoder_offset);Log(LogKind::Diagnostic,line);
-        }
-        if(!decoded_sink_target) {
-            SetCaptureAccelerationAvailable(false);
-            if(preferences.capture_speed>1) {
-                SetCaptureSpeed(1);preferences=GetSettings();
-                Log(LogKind::Warning,"capture acceleration unsupported on this Spotify build; 1x remains active");
-            }
-        }
+    auto* nt=reinterpret_cast<IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);
+    if(nt->Signature!=IMAGE_NT_SIGNATURE||nt->FileHeader.Machine!=IMAGE_FILE_MACHINE_AMD64) {
+        audio_init.MarkUnsupported();return;
     }
-    // Prepare optional AAC hooks even when capture starts disabled, so the
-    // format menu can enable future streams without restarting Spotify.
-    // Disabled callbacks pass through without copying or queuing input.
-    {
-        auto* base=reinterpret_cast<unsigned char*>(spotify_module);
-        auto* dos=reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-        auto* nt=reinterpret_cast<IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);
-        spotify::AacHookTargets aac;
-        if(spotify::DiscoverAacHookTargets(base,nt->OptionalHeader.SizeOfImage,aac)==spotify::DiscoveryResult::Found) {
-            aac_targets[0]=base+aac.initialize;aac_targets[1]=base+aac.push;aac_targets[2]=base+aac.destroy;
-        } else Log(preferences.aac?LogKind::Warning:LogKind::Diagnostic,"optional AAC capture unsupported on this Spotify build; FLAC/Ogg remain available");
+    spotify::DecodedOutputTarget decoded{};
+    const auto discovery=spotify::DiscoverDecodedOutputTarget(base,nt->OptionalHeader.SizeOfImage,decoded);
+    if(discovery!=spotify::DiscoveryResult::Found) {
+        char message[220];snprintf(message,sizeof(message),
+            "Spotify shared audio target discovery failed: %s; capture disabled",DiscoveryFailure(discovery));
+        Log(LogKind::Failure,message);audio_init.MarkUnsupported();return;
     }
+    decoded_sink_target=base+decoded.rva;
+    playback_pump_target=base+decoded.caller_rva;
+    playback_pump_decoder_offset=decoded.decoder_offset;
+    // The dispatcher supplies its actual decoder object for every format.
+    // No codec-specific entry point or embedded-reader offset is required.
+    decoder_ownership_layout={};decoder_ownership_layout_available=false;
     auto release_resources=[] {
         if(event) { CloseHandle(event); event=nullptr; }
         if(save_event) { CloseHandle(save_event); save_event=nullptr; }
@@ -4287,7 +4425,7 @@ void StartAudioHistory(HMODULE spotify_module,HMODULE proxy) {
         return;
     }
     auto close_threads=[&] {CloseHandle(publisher);CloseHandle(worker);publisher=nullptr;worker=nullptr;};
-    void* created_targets[10]={};unsigned created_count=0;
+    void* created_targets[2]={};unsigned created_count=0;
     auto rollback=[&] {
         hooks::RollbackStatus result;
         auto disabled=[](MH_STATUS value){return value==MH_OK||value==MH_ERROR_DISABLED||value==MH_ERROR_NOT_CREATED;};
@@ -4310,51 +4448,9 @@ void StartAudioHistory(HMODULE spotify_module,HMODULE proxy) {
         return result;
     };
     MH_STATUS status=MH_Initialize(); if(status==MH_ERROR_ALREADY_INITIALIZED) status=MH_OK;
-    if(status==MH_OK) status=create_hook(target,reinterpret_cast<void*>(Hook),reinterpret_cast<void**>(&original));
-    void* flac_callbacks[]={reinterpret_cast<void*>(FlacInitHook),reinterpret_cast<void*>(FlacReadHook),reinterpret_cast<void*>(FlacFrameHook),reinterpret_cast<void*>(FlacErrorHook)};
-    void** flac_originals[]={reinterpret_cast<void**>(&original_flac_init),reinterpret_cast<void**>(&original_flac_read),reinterpret_cast<void**>(&original_flac_frame),reinterpret_cast<void**>(&original_flac_error)};
-    for(unsigned i=0;status==MH_OK && i<4;i++) {
-        status=create_hook(flac_targets[i],flac_callbacks[i],flac_originals[i]);
-        if(status==MH_OK) status=MH_QueueEnableHook(flac_targets[i]);
-    }
-    if(status==MH_OK&&aac_targets[0]) {
-        void* callbacks[]={reinterpret_cast<void*>(AacInitializeHook),reinterpret_cast<void*>(AacPushHook),reinterpret_cast<void*>(AacDestroyHook)};
-        void** originals[]={reinterpret_cast<void**>(&original_aac_initialize),reinterpret_cast<void**>(&original_aac_push),reinterpret_cast<void**>(&original_aac_destroy)};
-        const auto first_aac=created_count;auto aac_status=MH_OK;
-        for(unsigned i=0;aac_status==MH_OK&&i<3;++i) {
-            aac_status=create_hook(aac_targets[i],callbacks[i],originals[i]);
-            if(aac_status==MH_OK)aac_status=MH_QueueEnableHook(aac_targets[i]);
-        }
-        if(aac_status!=MH_OK) {
-            // None of these detours has been activated. Remove just the
-            // optional group and retain the supported FLAC/Ogg capability.
-            bool removed_all=true;
-            for(unsigned i=first_aac;i<created_count;++i) {
-                const auto removed=MH_RemoveHook(created_targets[i]);
-                if(removed!=MH_OK){status=removed;removed_all=false;}
-            }
-            // Keep failed removals in the shared rollback registry.
-            if(removed_all) {
-                created_count=first_aac;
-                for(auto& address:aac_targets)address=nullptr;
-            }
-            Log(preferences.aac?LogKind::Warning:LogKind::Diagnostic,"optional AAC hook preparation failed; AAC capture unavailable");
-        }
-    }
-    if(status==MH_OK&&decoded_sink_target) {
-        const auto first_optional=created_count;
-        const auto optional=hooks::PrepareOptional(
-            [&]{return create_hook(decoded_sink_target,reinterpret_cast<void*>(DecodedSinkHook),reinterpret_cast<void**>(&original_decoded_process))==MH_OK;},
-            [&]{return MH_QueueEnableHook(decoded_sink_target)==MH_OK;},
-            [&]{const auto removed=MH_RemoveHook(decoded_sink_target);if(removed!=MH_OK)status=removed;return removed==MH_OK;});
-        if(optional!=hooks::OptionalPreparation::Ready) {
-            if(optional==hooks::OptionalPreparation::Unavailable) {
-                created_count=first_optional;decoded_sink_target=nullptr;original_decoded_process=nullptr;
-                SetCaptureAccelerationAvailable(false);SetCaptureSpeed(1);
-            }
-            Log(LogKind::Warning,"optional acceleration hook preparation failed; 1x capture remains available");
-        }
-    }
+    if(status==MH_OK)status=create_hook(decoded_sink_target,reinterpret_cast<void*>(DecodedSinkHook),
+        reinterpret_cast<void**>(&original_decoded_process));
+    if(status==MH_OK)status=MH_QueueEnableHook(decoded_sink_target);
     if(status==MH_OK&&playback_pump_target) {
         const auto first_optional=created_count;
         const auto optional=hooks::PrepareOptional(
@@ -4369,7 +4465,6 @@ void StartAudioHistory(HMODULE spotify_module,HMODULE proxy) {
             Log(LogKind::Diagnostic,"identity-bridge event=hook-unavailable; ordinary capture unchanged");
         }
     }
-    if(status==MH_OK) status=MH_QueueEnableHook(target);
     bool apply_attempted=false;
     if(status==MH_OK) {apply_attempted=true;status=MH_ApplyQueued();}
     if(status!=MH_OK) {
@@ -4391,7 +4486,7 @@ void StartAudioHistory(HMODULE spotify_module,HMODULE proxy) {
     close_threads();
     SetCaptureAccelerationAvailable(decoded_sink_target!=nullptr);
     if(decoded_sink_target) {
-        char message[96];snprintf(message,sizeof(message),"capture acceleration available; selected speed=%ux",CaptureSpeed());
+        char message[96];snprintf(message,sizeof(message),"single audio capture hook active; selected speed=%ux",CaptureSpeed());
         Log(LogKind::Activity,message);
     }
     audio_init.Activate();
