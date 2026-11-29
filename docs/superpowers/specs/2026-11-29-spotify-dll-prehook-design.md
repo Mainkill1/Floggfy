@@ -26,7 +26,7 @@ Add a focused loader-gate component that patches the host executable's normal an
 
 The startup worker reads the strict `BlockUpdates` setting and configures the gate. If a `Spotify.dll` load reaches the wrapper first, it waits for that configuration. With blocking enabled, attachment failure terminates the process before the wrapper returns. With blocking disabled, failure remains pass-through. Launcher readiness means the loader gate is armed and configured, not that `Spotify.dll` is already present.
 
-Helpers follow the same path. Their worker performs a read-only strict settings snapshot rather than starting the settings writer or logger, configures the gate, and then signals readiness. Existing child injection remains responsible for placing Floggfy in managed helper processes before entry.
+Helpers follow the same path. Their worker performs a read-only strict settings snapshot rather than starting the settings writer or logger, configures the gate, and then signals readiness. Because update hooks are process-local, enabled update blocking forces child injection for ordinary Spotify helper launches even when the optional general helper setting is launcher-only or off. Chromium-owned `CREATE_SUSPENDED` launches remain untouched.
 
 ## Validation
 

@@ -67,6 +67,21 @@ int wmain(int argc,wchar_t** argv) {
   assert(code==0);
   CloseHandle(process.hThread);CloseHandle(process.hProcess);
   assert(SetEnvironmentVariableW(L"FLOGGFY_STARTUP_VERSION_CHILD_TEST",nullptr));
+  // Update protection is process-local. Automatic version.dll installs must
+  // therefore carry the proxy into Spotify helpers even when the general
+  // helper preference remains at its default launcher-only mode.
+  assert(WritePrivateProfileStringW(L"Misc",L"HookAllSubProcesses",L"1",ini.c_str()));
+  assert(WritePrivateProfileStringW(L"Misc",L"BlockUpdates",L"1",ini.c_str()));
+  assert(SetEnvironmentVariableW(L"FLOGGFY_STARTUP_VERSION_CHILD_TEST",L"1"));
+  command=L"\""+exe+L"\" --load-local-version";
+  assert(CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,folder.c_str(),&info,&process));
+  assert(WaitForSingleObject(process.hProcess,15000)==WAIT_OBJECT_0);
+  assert(GetExitCodeProcess(process.hProcess,&code));
+  if(code)std::fprintf(stderr,"automatic update-protected child coverage exit=%lu\n",code);
+  assert(code==0);
+  CloseHandle(process.hThread);CloseHandle(process.hProcess);
+  assert(SetEnvironmentVariableW(L"FLOGGFY_STARTUP_VERSION_CHILD_TEST",nullptr));
+  assert(WritePrivateProfileStringW(L"Misc",L"BlockUpdates",L"0",ini.c_str()));
   assert(WritePrivateProfileStringW(L"Misc",L"HookAllSubProcesses",L"1",ini.c_str()));
   assert(SetEnvironmentVariableW(L"FLOGGFY_STARTUP_VERSION_CHILD_DISABLED_TEST",L"1"));
   command=L"\""+exe+L"\" --load-local-version";

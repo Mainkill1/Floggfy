@@ -419,7 +419,11 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
         updates::ConfigureSpotifyDllPreload(block_updates);
         // Every recursively loaded child has independent Winsock state.
         if(!network::Initialize(proxy_module,false,-1))LogHelperNetworkFailure();
-        if(privacy::PrepareCrash(false,proxy_module))privacy::FinalizeCrash(MH_ApplyQueued()==MH_OK);
+        // Update hooks are process-local, so an enabled blocker must carry the
+        // proxy into helper descendants regardless of the optional general
+        // helper preference. Mode 2 also permits automatic version.dll loads.
+        if(privacy::PrepareCrash(false,proxy_module,block_updates?2:-1))
+            privacy::FinalizeCrash(MH_ApplyQueued()==MH_OK);
         startup::SignalReady();
         return 0;
     }
@@ -463,8 +467,9 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
                                  "NetworkKillSwitch=0; Winsock hooks ready, networking allowed");
     // Attach this independent launch guard as early as the settings allow.
     // Do not wait for CEF: it cannot cover the separate crash reporter process.
+    const int child_mode=startup_settings.block_updates?2:startup_settings.hook_all_sub_processes;
     if(privacy::PrepareCrash(startup_settings.block_telemetry&&startup_settings.block_crash_reports,
-                             proxy_module,startup_settings.hook_all_sub_processes))
+                             proxy_module,child_mode))
         privacy::FinalizeCrash(MH_ApplyQueued()==MH_OK);
     // Launcher mode may resume application entry now: the update loader gate
     // is configured and future Spotify helper launches will receive Floggfy.
