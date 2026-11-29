@@ -208,7 +208,8 @@ DiscoveryResult DiscoverTargets(const std::uint8_t* mapped_image,std::size_t ava
                                 Targets& targets) noexcept {
     targets={};Image image{};
     if(!Parse(mapped_image,available,image))return DiscoveryResult::InvalidImage;
-    auto result=Find(image,download_text,sizeof(download_text),0x900,0xc00,targets.download);
+    // 1.2.97 and 1.3.1 use a larger frame for the same update download path.
+    auto result=Find(image,download_text,sizeof(download_text),0x900,0xd80,targets.download);
     if(result!=DiscoveryResult::Found){targets={};return result;}
     result=Find(image,ready_text,sizeof(ready_text),0x180,0x300,targets.ready);
     if(result!=DiscoveryResult::Found){targets={};return result;}

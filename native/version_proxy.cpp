@@ -30,7 +30,6 @@
 #include "tooling/legacy_update_acl.h"
 #include "tooling/update_blocker.h"
 #include "tooling/spotify_dll_preload.h"
-#include "tooling/update_startup_gate.h"
 
 // Spotify-local proxy. All version APIs go to the original System32 DLL.
 // The connectivity repair and optional native history stay inside Spotify.
@@ -477,25 +476,21 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     const bool network_patch_enabled=startup_settings.network_patch;
     const bool decoded_messages_enabled=startup_settings.debug_networking;
     bool privacy_started=false;
-    HMODULE update_hook_module=nullptr;
-    bool update_hook_attempted=false;
+    bool update_status_logged=false;
     Log(network_patch_enabled?"NetworkPatch=1; legacy network compatibility patch enabled":
         "NetworkPatch=0; network compatibility hooks disabled");
-    // Check for late module loads and retry temporary hook failures without
-    // delaying the application entry point.
     for (unsigned i = 0;; ++i) {
         HMODULE module = nullptr;
-        const bool spotify_loaded = GetModuleHandleExW(0, L"Spotify.dll", &module) != FALSE;
-        if(spotify_loaded&&module!=update_hook_module) {
-            update_hook_module=module;update_hook_attempted=false;
-        }
-        if(spotify_loaded&&!update_hook_attempted) {
-            update_hook_attempted=true;
-            if(updates::Attach(module)) {
+        const bool executable_loaded=updates::SpotifyDllExecutableLoadComplete();
+        // An extra reference to the inspection mapping would keep Spotify
+        // from unloading it before the executable load.
+        const bool spotify_loaded=(executable_loaded||!updates::SpotifyDllPreloadInstalled())&&
+            GetModuleHandleExW(0,L"Spotify.dll",&module)!=FALSE;
+        if(executable_loaded&&!update_status_logged) {
+            update_status_logged=true;
+            if(updates::Available()) {
                 Log(updates::Blocked()?"BlockUpdates=1; update download/ready hooks and URL redirect active":
                                        "BlockUpdates=0; update hooks active in pass-through mode");
-            } else {
-                if(updates::AttachmentFailureRetryable(updates::LastError()))update_hook_attempted=false;
             }
         }
         HMODULE cef;

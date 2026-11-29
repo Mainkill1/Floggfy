@@ -51,6 +51,10 @@ int wmain(int argc, wchar_t** argv) {
     if (!main_only)
         ok = Expect("helper immediate load", Run(folder, L"--type=renderer --helper"), 0) && ok;
     ok = Expect("main immediate load", Run(folder, L"--main"), 0) && ok;
+    ok = Expect("main inspection then executable load", Run(folder, L"--inspect-first"), 0) && ok;
+    if (!main_only)
+        ok = Expect("helper inspection then executable load",
+                    Run(folder, L"--type=renderer --inspect-first"), 0) && ok;
 
     if (!WritePrivateProfileStringW(L"Misc", L"BlockUpdates", L"0", ini.c_str())) return 5;
     ok = Expect("disabled pass-through", Run(folder, L"--disabled"), 0) && ok;
@@ -60,11 +64,13 @@ int wmain(int argc, wchar_t** argv) {
 
     if (!InstallFixture(folder, L"\\Spotify-bad.dll")) return 6;
     if (!WritePrivateProfileStringW(L"Misc", L"BlockUpdates", L"1", ini.c_str())) return 7;
+    ok = Expect("unsupported inspection is allowed",
+                Run(folder, L"--inspect-first --inspect-only"), 0) && ok;
     ok = Expect("enabled discovery failure", Run(folder, L"--bad-enabled"),
                 ERROR_DLL_INIT_FAILED) && ok;
 
     if (!ok) return 1;
-    std::puts("PASS: main/helper Spotify.dll loads are protected before return; opt-out passes through; enabled failure closes");
+    std::puts("PASS: main/helper executable loads are protected before return; inspection and opt-out pass through; enabled failure closes");
     return 0;
 }
 

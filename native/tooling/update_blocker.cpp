@@ -60,17 +60,18 @@ bool Apply(bool enabled) {
     if(!attached)return Fail(ERROR_NOT_READY);
     const char* address=nullptr;
     requested=enabled;
-    // Every failed transition is pass-through. A stale URL redirect may still
-    // prevent an opted-out update check until the restore is retried, but the
-    // detours never suppress either original function in that state.
-    blocking.store(false,std::memory_order_release);
     if(enabled) {
+        // Revalidation can run concurrently with either detour. Keep already
+        // blocked callbacks suppressed throughout URL validation.
         if(!SetUpdateUrlRedirect(attached_module,true,&address)||
            !UpdateUrlRedirected(address)) {
+            blocking.store(false,std::memory_order_release);
             available=true;return Fail(GetLastError());
         }
         blocking.store(true,std::memory_order_release);
     } else {
+        // Opt-out passes through even if restoration has to be retried.
+        blocking.store(false,std::memory_order_release);
         if(!SetUpdateUrlRedirect(attached_module,false,&address)||
            UpdateUrlRedirected(address)) {
             available=true;return Fail(GetLastError());

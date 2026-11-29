@@ -104,6 +104,10 @@ void Protect(HMODULE module) noexcept {
         FailClosed();
 }
 
+constexpr DWORD inspection_load = DONT_RESOLVE_DLL_REFERENCES |
+    LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE |
+    LOAD_LIBRARY_AS_IMAGE_RESOURCE;
+
 HMODULE WINAPI HookLoadLibraryW(LPCWSTR path) {
     const auto original = original_w.load(std::memory_order_acquire);
     const auto module = original ? original(path) : nullptr;
@@ -114,14 +118,16 @@ HMODULE WINAPI HookLoadLibraryW(LPCWSTR path) {
 HMODULE WINAPI HookLoadLibraryExW(LPCWSTR path, HANDLE file, DWORD flags) {
     const auto original = original_ex_w.load(std::memory_order_acquire);
     const auto module = original ? original(path, file, flags) : nullptr;
-    Protect(module);
+    // Spotify inspects the image before unloading it and loading it for
+    // execution. Windows can reuse the same address for the second mapping.
+    if (!(flags & inspection_load)) Protect(module);
     return module;
 }
 
 HMODULE WINAPI HookLoadLibraryExA(LPCSTR path, HANDLE file, DWORD flags) {
     const auto original = original_ex_a.load(std::memory_order_acquire);
     const auto module = original ? original(path, file, flags) : nullptr;
-    Protect(module);
+    if (!(flags & inspection_load)) Protect(module);
     return module;
 }
 
@@ -185,15 +191,15 @@ rollback:
 void ConfigureSpotifyDllPreload(bool block_required) noexcept {
     required.store(block_required, std::memory_order_release);
     configured.store(block_required ? 1 : 0, std::memory_order_release);
-    if (!installed.load(std::memory_order_acquire)) {
-        if (block_required) FailClosed();
-        return;
-    }
-    Protect(GetModuleHandleW(L"Spotify.dll"));
+    if (block_required && !SpotifyDllPreloadInstalled()) FailClosed();
 }
 
 bool SpotifyDllPreloadInstalled() noexcept {
     return installed.load(std::memory_order_acquire);
+}
+
+bool SpotifyDllExecutableLoadComplete() noexcept {
+    return protection.load(std::memory_order_acquire) >= 2;
 }
 
 } // namespace updates

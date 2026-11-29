@@ -39,7 +39,27 @@ int wmain(int argc, wchar_t** argv) {
     if (!proxy) return 12;
     if (!LoadLibraryW(L"kernel32.dll")) return 15;
 
-    const auto spotify = LoadLibraryW((folder + L"Spotify.dll").c_str());
+    const auto path = folder + L"Spotify.dll";
+    if (HasArgument(argc, argv, L"--inspect-first")) {
+        const auto inspection = LoadLibraryExW(path.c_str(), nullptr,
+            DONT_RESOLVE_DLL_REFERENCES | LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!inspection) return 17;
+        const auto entry = Export<const unsigned char*>(inspection, "FixtureUpdateDownload");
+        if (!entry) return 18;
+        Sleep(150);
+        // The fixture starts with mov, so a jump here means the temporary
+        // inspection view consumed the executable load's protection.
+        if (entry[0] != 0x48) return 19;
+        if (!FreeLibrary(inspection)) return 22;
+        const auto deadline = GetTickCount64() + 1000;
+        while (GetModuleHandleW(L"Spotify.dll")) {
+            if (GetTickCount64() >= deadline) return 23;
+            Sleep(1);
+        }
+        if (HasArgument(argc, argv, L"--inspect-only")) return 0;
+    }
+
+    const auto spotify = LoadLibraryW(path.c_str());
     if (!spotify) return 13;
     if (HasArgument(argc, argv, L"--bad-enabled")) return 77;
 

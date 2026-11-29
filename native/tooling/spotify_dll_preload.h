@@ -14,6 +14,9 @@ bool InstallSpotifyDllPreload(HMODULE owner) noexcept;
 void ConfigureSpotifyDllPreload(bool required) noexcept;
 
 bool SpotifyDllPreloadInstalled() noexcept;
+// The executable mapping passed through the loader gate. Holding a reference
+// before this can accidentally keep an inspection mapping loaded.
+bool SpotifyDllExecutableLoadComplete() noexcept;
 
 } // namespace updates
 

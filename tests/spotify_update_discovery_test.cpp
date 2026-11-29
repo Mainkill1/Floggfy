@@ -53,7 +53,8 @@ void Section(std::vector<std::uint8_t>& image,std::size_t at,const char* name,
     Put<std::uint32_t>(image,at+36,flags);
 }
 std::vector<std::uint8_t> Image(std::uint32_t download_begin=0x1100,
-                                std::uint32_t ready_begin=0x2100) {
+                                std::uint32_t ready_begin=0x2100,
+                                std::uint32_t download_size=0xa50) {
     std::vector<std::uint8_t> image(image_size);
     Put<std::uint16_t>(image,0,0x5a4d);
     Put<std::uint32_t>(image,0x3c,0x80);
@@ -70,7 +71,7 @@ std::vector<std::uint8_t> Image(std::uint32_t download_begin=0x1100,
     Section(image,sections,".text",text,0x3000,0x60000020);
     Section(image,sections+40,".rdata",data,0x1800,0x40000040);
     Section(image,sections+80,".pdata",pdata,0x1000,0x40000040);
-    const auto download_end=download_begin+0xa50;
+    const auto download_end=download_begin+download_size;
     const auto ready_end=ready_begin+0x220;
     Function(image,0,download_begin,download_end);
     Function(image,1,ready_begin,ready_end);
@@ -123,6 +124,15 @@ int main() {
     image=Image(0x1200,0x2300);
     assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::Found);
     assert(targets.download==0x1200&&targets.ready==0x2300);
+
+    // The audited 1.2.97 and 1.3.1 download routines have larger frames.
+    for (const std::uint32_t size : {0xd68u, 0xd67u}) {
+        image=Image(0x1100,0x2100,size);
+        assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::Found);
+        assert(targets.download==0x1100&&targets.ready==0x2100);
+    }
+    image=Image(0x1100,0x2100,0xe50);
+    assert(updates::DiscoverTargets(image.data(),image.size(),targets)==updates::DiscoveryResult::InconsistentLayout);
 
     image=Image();
     std::memset(image.data()+0x5200,0,sizeof(ready_text));

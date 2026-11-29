@@ -7,9 +7,11 @@
 #include "../native/tooling/spotify_update_discovery.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 namespace updates { bool AttachAfterLoaderReturn(HMODULE module); }
 
@@ -146,6 +148,21 @@ int wmain(int argc,wchar_t** argv) {
     assert(updates::SetBlocked(true));
     assert(updates::Blocked()&&updates::Available());
     download(nullptr,nullptr,nullptr,nullptr);ready(nullptr,true,true,true);
+    assert(download_count()==1&&ready_count()==1);
+
+    // A redundant attach while Spotify is running must keep both detours
+    // blocked throughout URL validation.
+    std::atomic<bool> checking{true};
+    std::thread verify([&] {
+        for (int retry=0;retry<100;++retry) assert(updates::Attach(module));
+        checking.store(false,std::memory_order_release);
+    });
+    do {
+        download(nullptr,nullptr,nullptr,nullptr);
+        ready(nullptr,true,true,true);
+        SwitchToThread();
+    } while (checking.load(std::memory_order_acquire));
+    verify.join();
     assert(download_count()==1&&ready_count()==1);
 
     assert(updates::SetBlocked(false));
