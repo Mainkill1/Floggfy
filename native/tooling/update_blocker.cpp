@@ -3,17 +3,21 @@
 #include "update_blocker.h"
 #include <aclapi.h>
 #include "windows_known_folder.h"
+#include <cstring>
 #include <string>
 #include <vector>
 #include <new>
 
 namespace updates {
 namespace {
-// Specific data/metadata bits, deliberately excluding READ_CONTROL, WRITE_DAC,
-// SYNCHRONIZE and DELETE so the same account can remove this policy.
+// Specific data/metadata bits plus deletion. READ_CONTROL and WRITE_DAC stay
+// available so the same account can always remove this policy without first
+// deleting or replacing the protected directory.
 constexpr DWORD deny_mask = FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES |
-    FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
+    FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES |
+    FILE_DELETE_CHILD | DELETE;
 constexpr BYTE deny_flags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+constexpr char sentinel_contents[] = "Floggfy update block\n";
 SRWLOCK state_lock = SRWLOCK_INIT;
 struct Lock {
     Lock() { AcquireSRWLockExclusive(&state_lock); }
@@ -29,6 +33,54 @@ std::wstring parent_path, update_path;
 std::vector<BYTE> user_sid;
 bool initialized = false, blocked = false, available = false;
 DWORD last_error = ERROR_NOT_READY;
+
+std::wstring SentinelPath() { return update_path + L"\\.floggfy-update-block"; }
+bool ProtectSentinel(const std::wstring& path) {
+    PACL acl=nullptr;PSECURITY_DESCRIPTOR descriptor=nullptr;
+    DWORD error=GetNamedSecurityInfoW(const_cast<wchar_t*>(path.c_str()),SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION,nullptr,nullptr,&acl,nullptr,&descriptor);
+    if(error==ERROR_SUCCESS)
+        error=SetNamedSecurityInfoW(const_cast<wchar_t*>(path.c_str()),SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION,
+            nullptr,nullptr,acl,nullptr);
+    LocalFree(descriptor);
+    if(error!=ERROR_SUCCESS){SetLastError(error);return false;}
+    return true;
+}
+bool Sentinel(bool create) {
+    const auto path=SentinelPath();
+    if(create) {
+        Handle created(CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,
+            CREATE_NEW,FILE_ATTRIBUTE_HIDDEN,nullptr));
+        if(created.value!=INVALID_HANDLE_VALUE) {
+            DWORD written=0;
+            if(WriteFile(created.value,sentinel_contents,sizeof(sentinel_contents)-1,&written,nullptr)&&
+               written==sizeof(sentinel_contents)-1&&ProtectSentinel(path))return true;
+            const DWORD error=GetLastError();
+            CloseHandle(created.value);created.value=INVALID_HANDLE_VALUE;
+            DeleteFileW(path.c_str());SetLastError(error);return false;
+        }
+        if(GetLastError()!=ERROR_FILE_EXISTS&&GetLastError()!=ERROR_ALREADY_EXISTS)return false;
+    }
+    Handle existing(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,
+        OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+    if(existing.value==INVALID_HANDLE_VALUE) {
+        if(!create&&win32::PathMissing(GetLastError()))return true;
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};char contents[sizeof(sentinel_contents)]{};DWORD read=0;
+    if(!GetFileInformationByHandle(existing.value,&info)||
+       (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||
+       info.nFileSizeHigh||info.nFileSizeLow!=sizeof(sentinel_contents)-1||
+       !ReadFile(existing.value,contents,sizeof(contents),&read,nullptr)||
+       read!=sizeof(sentinel_contents)-1||
+       std::memcmp(contents,sentinel_contents,sizeof(sentinel_contents)-1)) {
+        SetLastError(ERROR_INVALID_DATA);return false;
+    }
+    if(create)return ProtectSentinel(path);
+    CloseHandle(existing.value);existing.value=INVALID_HANDLE_VALUE;
+    return DeleteFileW(path.c_str())!=FALSE;
+}
 
 void RefreshAfterFailure();
 bool Fail(DWORD error) {
@@ -134,8 +186,10 @@ bool Change(bool enable, bool startup = false) {
             blocked = true; available = true; last_error = ERROR_SUCCESS; return true;
         }
     }
+    if (enable && !Sentinel(true)) return Fail(GetLastError());
     if (!enable && !marker && startup) {
         // A default-off launch must not reset an unrelated custom ACL.
+        if(!Sentinel(false))return Fail(GetLastError());
         blocked = false; available = true; last_error = ERROR_SUCCESS; return true;
     }
     DWORD expected_access = 0;
@@ -235,6 +289,7 @@ bool Change(bool enable, bool startup = false) {
     } else if (HasMarker(verified.dacl) || (granted & deny_mask) != (expected_access & deny_mask)) {
         return verification_failure(ERROR_ACCESS_DENIED);
     }
+    if (!enable && !Sentinel(false))return Fail(GetLastError());
     blocked = enable; available = true; last_error = ERROR_SUCCESS;
     return true;
 }

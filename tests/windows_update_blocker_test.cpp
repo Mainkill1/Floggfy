@@ -134,6 +134,9 @@ int main() {
     Check(!Open(update, FILE_LIST_DIRECTORY), "folder ordinary read blocked");
     Check(!Open(update, FILE_ADD_FILE), "folder ordinary write blocked");
     Check(Open(update, READ_CONTROL | WRITE_DAC), "ACL can still be restored");
+    Check(!RemoveDirectoryW(update.c_str()) &&
+          (GetFileAttributesW(update.c_str())&FILE_ATTRIBUTE_DIRECTORY),
+          "enabled blocker keeps a nonempty Update path against deletion");
     const auto blocked = Dacl(update);
     const unsigned writes_before = security_writes;
     Check(updates::SetBlocked(true) && Dacl(update) == blocked, "repeated enable idempotent");

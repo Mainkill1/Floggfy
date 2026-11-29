@@ -58,6 +58,51 @@ constexpr Pattern kPatterns[] = {
     {TargetKind::FlacError, kFlacError, sizeof(kFlacError), 0x60, 0x200},
 };
 
+// Spotify 1.3.11 rebuilt the same codec functions with different register
+// allocation and stack slots. Keep the prior anchors for older clients, then
+// try these independently audited anchors. FindTarget still resolves the
+// containing .pdata entry and Consistent still validates the complete layout.
+constexpr std::uint8_t kCurrentOggPageSeek[] = {
+    0x0f,0xb6,0x47,0x1a,0x8d,0x50,0x1b,0x3b,0xea,0x0f,0x8c,0x20,0x01,
+    0x00,0x00,0x45,0x33,0xc0,0x84,0xc0,0x74,0x1f,0x44,0x8b,0x4b,0x1c,
+};
+constexpr std::uint8_t kCurrentFormatSniff[] = {
+    0xc7,0x44,0x24,0x34,0x4f,0x67,0x67,0x53,0xc7,0x44,0x24,0x38,0x53,
+    0x70,0x41,0x43,0x66,0xc7,0x44,0x24,0x30,0x49,0x44,0xc6,0x44,0x24,
+    0x32,0x33,0xc7,0x44,0x24,0x3c,0x66,0x74,0x79,0x70,0xc7,0x44,0x24,
+    0x40,0x66,0x4c,0x61,0x43,0xc7,0x44,0x24,0x44,0x52,0x49,0x46,0x46,
+    0xc7,0x44,0x24,0x48,0x57,0x41,0x56,0x45,
+};
+constexpr std::uint8_t kCurrentFlacInit[] = {
+    0x48,0x8b,0x96,0xd8,0x00,0x00,0x00,0x48,0x89,0x86,0xd8,0x00,0x00,
+    0x00,0x48,0x85,0xd2,0x74,0x0a,0x48,0x8b,0xcf,0xff,0x96,0xd0,0x00,
+    0x00,0x00,
+};
+constexpr std::uint8_t kCurrentFlacRead[] = {
+    0x4c,0x8d,0x41,0x10,0x45,0x84,0xc9,0x74,0x09,0x48,0x8b,0x49,0x18,
+    0x49,0x2b,0x08,0xeb,0x1b,0x48,0x8b,0x49,0x30,0x48,0x3b,0x0a,0x72,
+    0x05,0x48,0x2b,0x0a,
+};
+constexpr std::uint8_t kCurrentFlacFrame[] = {
+    0x48,0x8b,0xf9,0x38,0x81,0xb1,0x00,0x00,0x00,0x75,0x72,0x38,0x81,
+    0x84,0x00,0x00,0x00,0x74,0x6a,0x83,0x7a,0x08,0x02,0x75,0x64,0x48,
+    0x39,0x41,0x08,0x74,0x5e,0x49,0x39,0x00,0x74,0x59,0x49,0x39,0x40,
+    0x08,
+};
+constexpr std::uint8_t kCurrentFlacError[] = {
+    0x0f,0xb6,0x81,0xb0,0x00,0x00,0x00,0x48,0x8b,0xd9,0x48,0x63,0xfa,
+    0x0b,0xc7,0x75,0x25,
+};
+constexpr Pattern kCurrentPatterns[] = {
+    {TargetKind::OggPageSeek, kCurrentOggPageSeek, sizeof(kCurrentOggPageSeek), 0x140, 0x300},
+    {TargetKind::FormatSniff, kCurrentFormatSniff, sizeof(kCurrentFormatSniff), 0x800, 0x1000},
+    {TargetKind::FlacInit, kCurrentFlacInit, sizeof(kCurrentFlacInit), 0x180, 0x400},
+    {TargetKind::FlacRead, kCurrentFlacRead, sizeof(kCurrentFlacRead), 0xa0, 0x200},
+    {TargetKind::FlacFrame, kCurrentFlacFrame, sizeof(kCurrentFlacFrame), 0x80, 0x200},
+    {TargetKind::FlacError, kCurrentFlacError, sizeof(kCurrentFlacError), 0x60, 0x200},
+};
+static_assert(std::size(kPatterns) == std::size(kCurrentPatterns));
+
 template<class T>
 bool Read(const std::uint8_t* image, std::size_t size, std::size_t offset,
           T& value) noexcept {
@@ -290,7 +335,9 @@ DiscoveryResult DiscoverHookTargets(const std::uint8_t* mapped_image,
     if (!ParseImage(mapped_image, available, image))
         return DiscoveryResult::InvalidImage;
     for (std::size_t index = 0; index < std::size(kPatterns); ++index) {
-        const auto result = FindTarget(image, kPatterns[index], targets.entries[index]);
+        auto result = FindTarget(image, kPatterns[index], targets.entries[index]);
+        if (result == DiscoveryResult::MissingTarget)
+            result = FindTarget(image, kCurrentPatterns[index], targets.entries[index]);
         if (result != DiscoveryResult::Found) {
             targets = {};
             return result;
@@ -362,40 +409,62 @@ DiscoveryResult DiscoverDecodedOutputTarget(const std::uint8_t* mapped_image,
         0x4c,0x8b,0xdc,0x49,0x89,0x5b,0x18,0x49,0x89,0x73,0x20,0x57,
         0x48,0x83,0xec,0x40,0x49,0x8b,0x40,0x08,0x49,0x8b,0xf1,0x49,
         0x89,0x43,0x08,0x49,0x8b,0xd8};
+    static constexpr std::uint8_t current_prefix[]={
+        0x4c,0x8b,0xdc,0x49,0x89,0x5b,0x18,0x49,0x89,0x73,0x20,0x57,
+        0x48,0x83,0xec,0x40,0x49,0x8b,0x40,0x08,0x49,0x8b,0xf1,0x4c,
+        0x8b,0x11,0x49,0x8b,0xd8};
     static constexpr std::uint8_t decode[]={
         0x41,0xff,0xd2,0x48,0x8b,0x4c,0x24,0x50,0x48,0x29,0x4b,0x08,
         0x48,0x8d,0x04,0x8d,0x00,0x00,0x00,0x00};
     static constexpr std::uint8_t finish[]={
         0x48,0x01,0x03,0x48,0x8b,0x44,0x24,0x58,0x48,0x01,0x06,
         0x48,0x29,0x46,0x08,0x48,0x8b,0xc7};
+    static constexpr std::uint8_t current_decode[]={
+        0x41,0xff,0x52,0x08,0x48,0x8b,0x4c,0x24,0x50,0x48,0x29,0x4b,
+        0x08,0x48,0x8d,0x04,0x8d,0x00,0x00,0x00,0x00};
     HookTarget found{};
-    const auto result=FindTarget(image,{TargetKind::DecodedOutput,prefix,sizeof(prefix),0x80,0xa0},found);
+    auto result=FindTarget(image,{TargetKind::DecodedOutput,prefix,sizeof(prefix),0x80,0xa0},found);
+    bool current=false;
+    if(result==DiscoveryResult::MissingTarget) {
+        result=FindTarget(image,{TargetKind::DecodedOutput,current_prefix,sizeof(current_prefix),0x80,0xa0},found);
+        current=result==DiscoveryResult::Found;
+    }
     if(result!=DiscoveryResult::Found)return result;
-    if(!Range(image.image_size,found.rva,sizeof(prefix))||
-       std::memcmp(image.base+found.rva,prefix,sizeof(prefix))||
-       !Range(image.image_size,found.rva+0x4e,sizeof(decode))||
-       std::memcmp(image.base+found.rva+0x4e,decode,sizeof(decode))||
-       !Range(image.image_size,found.rva+0x62,sizeof(finish))||
-       std::memcmp(image.base+found.rva+0x62,finish,sizeof(finish)))
+    const auto decode_offset=current?0x4a:0x4e;
+    const auto finish_offset=current?0x5f:0x62;
+    const auto* decode_bytes=current?current_decode:decode;
+    const auto decode_size=current?sizeof(current_decode):sizeof(decode);
+    if(!Range(image.image_size,found.rva,current?sizeof(current_prefix):sizeof(prefix))||
+       std::memcmp(image.base+found.rva,current?current_prefix:prefix,
+                   current?sizeof(current_prefix):sizeof(prefix))||
+       !Range(image.image_size,found.rva+decode_offset,decode_size)||
+       std::memcmp(image.base+found.rva+decode_offset,decode_bytes,decode_size)||
+       !Range(image.image_size,found.rva+finish_offset,sizeof(finish))||
+       std::memcmp(image.base+found.rva+finish_offset,finish,sizeof(finish)))
         return DiscoveryResult::InconsistentLayout;
     // Validate the owning playback pump's stereo-frame accounting and direct
     // dispatcher call. Float counts are divided by two before frame accounting.
     static constexpr std::uint8_t stereo[]={0x48,0x8b,0x53,0x20,0x48,0xd1,0xea,0x48,0x8b,0x01,0xff,0x90,0xc8,0x00,0x00,0x00};
+    static constexpr std::uint8_t current_stereo[]={0x48,0x8b,0x57,0x20,0x48,0xd1,0xea,0x48,0x8b,0x01,0xff,0x90,0xc8,0x00,0x00,0x00};
     HookTarget caller{};
-    const auto caller_result=FindTarget(image,{TargetKind::DecodedOutput,stereo,sizeof(stereo),0x600,0x800},caller);
+    auto caller_result=FindTarget(image,{TargetKind::DecodedOutput,stereo,sizeof(stereo),0x600,0x800},caller);
+    if(caller_result==DiscoveryResult::MissingTarget)
+        caller_result=FindTarget(image,{TargetKind::DecodedOutput,current_stereo,sizeof(current_stereo),0x600,0x800},caller);
     if(caller_result!=DiscoveryResult::Found)return caller_result;
-    const auto call=caller.rva+0x2c9;
+    const auto call=caller.rva+(current?0x29f:0x2c9);
+    const auto stereo_offset=current?0x455:0x48c;
     std::int32_t relative=0;
-    static constexpr std::uint8_t decoder_load[]={0x49,0x8b,0x4e};
     std::int8_t decoder_offset=0;
-    if(!Range(image.image_size,call-4,sizeof(decoder_load)+sizeof(decoder_offset))||
-       std::memcmp(image.base+call-4,decoder_load,sizeof(decoder_load))||
+    if(!Range(image.image_size,call-4,4)||
+       (image.base[call-4]!=0x48&&image.base[call-4]!=0x49)||
+       image.base[call-3]!=0x8b||image.base[call-2]!=0x4e||
        !Read(image.base,image.image_size,call-1,decoder_offset)||decoder_offset<=0||
        !Range(image.image_size,call,5)||image.base[call]!=0xe8||
        !Read(image.base,image.image_size,call+1,relative)||
        std::int64_t(call)+5+relative!=found.rva||
-       !Range(image.image_size,caller.rva+0x48c,sizeof(stereo))||
-       std::memcmp(image.base+caller.rva+0x48c,stereo,sizeof(stereo)))return DiscoveryResult::InconsistentLayout;
+       !Range(image.image_size,caller.rva+stereo_offset,sizeof(stereo))||
+       std::memcmp(image.base+caller.rva+stereo_offset,current?current_stereo:stereo,sizeof(stereo)))
+        return DiscoveryResult::InconsistentLayout;
     target={found.rva,caller.rva,decoder_offset};return DiscoveryResult::Found;
 }
 
