@@ -237,6 +237,28 @@ int main() {
     assert(spotify::DiscoverDecoderOwnershipLayout(image.data(),image.size(),ownership)==
            spotify::DiscoveryResult::InconsistentLayout);
 
+    // Independently transcribed 1.3.11 decoder/parser relationships. Mutation
+    // of any context forwarding instruction must revoke ownership.
+    for(int mutation : {-1,0x5063,0x5079,0x5163,0x5436,0x5452,0x5457,0x3692}) {
+        image=MappedImage();
+        const std::uint8_t prefix[]={0x4c,0x89,0x44,0x24,0x18,0x55,0x53,0x56,0x57,
+            0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x8b,0xec,
+            0x48,0x83,0xec,0x68,0x4d,0x8b,0xf9,0x48,0x8b,0xfa,0x48,0x8b,0xf1};
+        std::memcpy(image.data()+0x5000,prefix,sizeof(prefix));
+        std::memcpy(image.data()+0x5060,"\x48\x8d\x41\x18",4);
+        std::memcpy(image.data()+0x5077,"\x48\x8b\xc8\x48\x8d\x55\xb8",7);
+        std::memcpy(image.data()+0x5160,"\x48\x8d\x4e\x18",4);
+        image[0x507e]=0xe8;Put<std::int32_t>(image,0x507f,0x5400-0x5083);
+        std::memcpy(image.data()+0x5433,"\x4c\x8d\xa1\x80\x03\x00\x00",7);
+        std::memcpy(image.data()+0x544f,"\x48\x8d\x41\x70\x49\x8b\xd4\x48\x8b\xc8",10);
+        image[0x5459]=0xe8;Put<std::int32_t>(image,0x545a,0x5900-0x545e);
+        std::memcpy(image.data()+0x3692,"\x48\x89\x74\x24\x48",5);
+        if(mutation>=0)image[mutation]^=0xff;
+        assert(spotify::DiscoverDecoderOwnershipLayout(image.data(),image.size(),ownership)==
+            (mutation<0?spotify::DiscoveryResult::Found:spotify::DiscoveryResult::InconsistentLayout));
+        if(mutation<0)assert(ownership.ogg_capture_to_decoder==-136&&ownership.flac_capture_to_decoder==0);
+    }
+
     image=MappedImage();image[0x5000+0x17f]=0;
     assert(spotify::DiscoverDecoderOwnershipLayout(image.data(),image.size(),ownership)==
            spotify::DiscoveryResult::InconsistentLayout);

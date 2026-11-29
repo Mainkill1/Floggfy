@@ -503,30 +503,58 @@ DiscoveryResult DiscoverDecoderOwnershipLayout(const std::uint8_t* mapped_image,
         0x41,0x57,0x48,0x8b,0xec,0x48,0x81,0xec,0x80,0x00,0x00,0x00,
         0x4d,0x8b,0xe1,0x48,0x8b,0xfa,0x48,0x8b,0xf1};
     HookTarget ogg_decoder{};
-    result=FindTarget(image,{TargetKind::DecodedOutput,ogg_decoder_prefix,sizeof(ogg_decoder_prefix),0x200,0x400},ogg_decoder);
+    static constexpr std::uint8_t current_ogg_prefix[]={
+        0x4c,0x89,0x44,0x24,0x18,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55,
+        0x41,0x56,0x41,0x57,0x48,0x8b,0xec,0x48,0x83,0xec,0x68,
+        0x4d,0x8b,0xf9,0x48,0x8b,0xfa,0x48,0x8b,0xf1};
+    result=FindAlternativeTarget(image,
+        {TargetKind::DecodedOutput,ogg_decoder_prefix,sizeof(ogg_decoder_prefix),0x200,0x400},
+        {TargetKind::DecodedOutput,current_ogg_prefix,sizeof(current_ogg_prefix),0x200,0x400},ogg_decoder);
     if(result!=DiscoveryResult::Found)return result;
+    const bool current=!std::memcmp(image.base+ogg_decoder.rva,current_ogg_prefix,sizeof(current_ogg_prefix));
+    std::uint32_t parser_offset=0,parser=0,sync_offset=0,wrapper=0;
+    if(current) {
+        // RCX is the decoder; RAX receives its embedded parser. Both the first
+        // iteration and loop-back pass decoder+18h to the same parser call.
+        if(!Range(image.image_size,ogg_decoder.rva+0x160,9)||
+           std::memcmp(image.base+ogg_decoder.rva+0x60,"\x48\x8d\x41\x18",4)||
+           std::memcmp(image.base+ogg_decoder.rva+0x77,"\x48\x8b\xc8\x48\x8d\x55\xb8",7)||
+           std::memcmp(image.base+ogg_decoder.rva+0x160,"\x48\x8d\x4e\x18",4)||
+           !DirectBranch(image,ogg_decoder.rva+0x7e,0xe8,parser))
+            return DiscoveryResult::InconsistentLayout;
+        parser_offset=image.base[ogg_decoder.rva+0x63];
+    } else {
     static constexpr std::uint8_t outer_link[]={0x48,0x8d,0x55,0xb8,0x48,0x8d,0x4e};
     if(!Range(image.image_size,ogg_decoder.rva+0x178,13)||
        std::memcmp(image.base+ogg_decoder.rva+0x178,outer_link,sizeof(outer_link)))
         return DiscoveryResult::InconsistentLayout;
-    const auto parser_offset=image.base[ogg_decoder.rva+0x17f];
-    std::uint32_t parser=0;
+    parser_offset=image.base[ogg_decoder.rva+0x17f];
     if(!parser_offset||!DirectBranch(image,ogg_decoder.rva+0x180,0xe8,parser))
         return DiscoveryResult::InconsistentLayout;
+    }
     std::uint32_t parser_begin=0,parser_end=0;
     if(!RuntimeFunction(image,parser,1,parser_begin,parser_end)||parser_begin!=parser||
        parser_end-parser_begin<0x300||parser_end-parser_begin>0x600)
         return DiscoveryResult::InconsistentLayout;
+    if(current) {
+        // R12 retains parser+380h (page output), while RCX receives parser+70h
+        // (sync context). The page wrapper forwards that context unchanged.
+        if(!Range(image.image_size,parser+0x49,17)||
+           std::memcmp(image.base+parser+0x33,"\x4c\x8d\xa1\x80\x03\x00\x00",7)||
+           std::memcmp(image.base+parser+0x4f,"\x48\x8d\x41\x70\x49\x8b\xd4\x48\x8b\xc8",10)||
+           !DirectBranch(image,parser+0x59,0xe8,wrapper))return DiscoveryResult::InconsistentLayout;
+        sync_offset=image.base[parser+0x52];
+    } else {
     static constexpr std::uint8_t parser_link[]={
         0x48,0x8d,0x99,0x80,0x03,0x00,0x00,0x48,0x8d,0x41};
     if(!Range(image.image_size,parser+0x2c,22)||
        std::memcmp(image.base+parser+0x2c,parser_link,sizeof(parser_link))||
        std::memcmp(image.base+parser+0x37,"\x48\x8b\xd3\x48\x8b\xc8",6))
         return DiscoveryResult::InconsistentLayout;
-    const auto sync_offset=image.base[parser+0x36];
-    std::uint32_t wrapper=0;
+    sync_offset=image.base[parser+0x36];
     if(!sync_offset||!DirectBranch(image,parser+0x3d,0xe8,wrapper))
         return DiscoveryResult::InconsistentLayout;
+    }
     std::uint32_t wrapper_begin=0,wrapper_end=0;
     if(!RuntimeFunction(image,wrapper,1,wrapper_begin,wrapper_end)||wrapper_begin!=wrapper||
        wrapper_end-wrapper_begin<0x40||wrapper_end-wrapper_begin>0x80)
@@ -561,9 +589,9 @@ DiscoveryResult DiscoverDecoderOwnershipLayout(const std::uint8_t* mapped_image,
         return DiscoveryResult::InconsistentLayout;
     std::uint32_t decode_begin=0,decode_end=0;
     if(!RuntimeFunction(image,flac_decode,1,decode_begin,decode_end)||decode_begin!=flac_decode||
-       !Range(image.image_size,flac_init+0x13c,5)||
+       !Range(image.image_size,flac_init+(current?0x142:0x13c),5)||
        std::memcmp(image.base+flac_init+0x2f,"\x48\x8b\xf1",3)||
-       std::memcmp(image.base+flac_init+0x13c,"\x48\x89\x74\x24\x48",5))
+       std::memcmp(image.base+flac_init+(current?0x142:0x13c),"\x48\x89\x74\x24\x48",5))
         return DiscoveryResult::InconsistentLayout;
     static constexpr std::uint8_t r9_to_rcx[]={0x49,0x8b,0xc9};
     static constexpr std::uint8_t r8_to_rcx[]={0x49,0x8b,0xc8};

@@ -56,6 +56,7 @@ int wmain(int argc,wchar_t** argv) {
             Name(update_result),update.download,update.ready);
         FreeLibrary(module);return capture_result==spotify::DiscoveryResult::Found&&
             decoded_result==spotify::DiscoveryResult::Found&&
+            ownership_result==spotify::DiscoveryResult::Found&&
             update_result==updates::DiscoveryResult::Found?0:4;
     }
     spotify::DecodedOutputTarget target{};
