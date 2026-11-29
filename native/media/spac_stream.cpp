@@ -125,7 +125,9 @@ AacParse SpacStream::ParsePage(const uint8_t* page,const PageLayout& layout,std:
     if(complete_ || (layout.setup&&configured_) || (!layout.setup&&!configured_))return AacParse::Invalid;
     if(!layout.setup&&layout.base!=frames_)return AacParse::Invalid;
     const uint64_t expected=configured_?(uint64_t(info.total_samples)+info.priming+info.samples_per_packet-1)/info.samples_per_packet:0;
-    if(!layout.setup&&(layout.count>frame_limit-frames_||frames_+layout.count>expected))return AacParse::Invalid;
+    // Some encoders retain one flush access unit in the final page. Keep its
+    // original bytes; the M4A edit list trims to the declared audible samples.
+    if(!layout.setup&&(layout.count>frame_limit-frames_||frames_+layout.count>expected+1))return AacParse::Invalid;
     size_t cursor=layout.body;bool found_config=false;
     for(size_t i=0;i<layout.count;++i) {
         const size_t length=layout.lengths[i];
@@ -156,16 +158,29 @@ AacParse SpacStream::ParsePage(const uint8_t* page,const PageLayout& layout,std:
         if(!found_config)return AacParse::Invalid;
         configured_=true;
     } else {
-        frames_+=layout.count;complete_=frames_==expected;
+        frames_+=layout.count;complete_=frames_>=expected;
     }
+    source_bytes_+=layout.total;
     return complete_?AacParse::Complete:AacParse::NeedMore;
+}
+bool SpacStream::ConsumePadding(const uint8_t* bytes,size_t size) {
+    // Native AAC input can be zero-filled to a 4-byte boundary. Only accept
+    // that bounded suffix after all declared frames and page checksums pass.
+    const size_t limit=(4-source_bytes_%4)%4;
+    if(size>limit-padding_bytes_||
+       !std::all_of(bytes,bytes+size,[](uint8_t byte){return byte==0;}))return false;
+    padding_bytes_+=size;return true;
 }
 AacParse SpacStream::Push(const uint8_t* bytes,size_t size) {
     if(failed_)return failure_;
     auto fail=[&](AacParse result){failed_=true;failure_=result;pending_.clear();return result;};
-    if((!bytes&&size)||(complete_&&size))return fail(AacParse::Invalid);
-    if(size&&pending_.capacity()<page_limit)pending_.reserve(page_limit);
+    if(!bytes&&size)return fail(AacParse::Invalid);
+    if(size&&!complete_&&pending_.capacity()<page_limit)pending_.reserve(page_limit);
     while(size) {
+        if(complete_) {
+            if(!ConsumePadding(bytes,size))return fail(AacParse::Invalid);
+            break;
+        }
         PageLayout layout;size_t needed=0;
         auto result=MeasurePage(pending_.data(),pending_.size(),layout,needed);
         if(result==AacParse::Invalid||result==AacParse::Unsupported)return fail(result);
@@ -178,7 +193,6 @@ AacParse SpacStream::Push(const uint8_t* bytes,size_t size) {
         if(result==AacParse::Complete) {
             result=ParsePage(pending_.data(),layout,nullptr);pending_.clear();
             if(result==AacParse::Invalid||result==AacParse::Unsupported)return fail(result);
-            if(complete_&&size)return fail(AacParse::Invalid);
         }
     }
     if(complete_)std::vector<uint8_t>().swap(pending_);
@@ -222,14 +236,19 @@ bool ReadSpac(const std::vector<uint8_t>& source,AacInfo& info,std::vector<std::
         if(result==AacParse::Invalid||result==AacParse::Unsupported){error="SpAC checksum, codec or frame continuity rejected";return false;}
         if(layout.setup) {
             const auto& config=stream.info;
-            const auto expected=(uint64_t(config.total_samples)+config.priming+config.samples_per_packet-1)/config.samples_per_packet;
+            const auto expected=std::min(frame_limit,(uint64_t(config.total_samples)+config.priming+config.samples_per_packet-1)/config.samples_per_packet+1);
             if(!AacExtractionFitsBudget(size_t(source.capacity()+retained),source.size(),size_t(expected))) {
                 error="SpAC extraction memory budget exceeded";return false;
             }
             extracted.reserve(size_t(expected));
         }
         cursor+=layout.total;
-        if(stream.complete_&&cursor!=source.size()){error="SpAC has data after its final access unit";return false;}
+        if(stream.complete_&&cursor!=source.size()) {
+            if(!stream.ConsumePadding(source.data()+cursor,source.size()-cursor)) {
+                error="SpAC has invalid padding after its final access unit";return false;
+            }
+            cursor=source.size();
+        }
     }
     if(!stream.Complete()){error="SpAC recording is incomplete";return false;}
     info=std::move(stream.info);packets=std::move(extracted);error.clear();return true;

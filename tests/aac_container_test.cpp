@@ -72,6 +72,13 @@ int RunAacContainerTests(){
     AacWriteFailure failure=AacWriteFailure::ResourceLimit;
     original.reserve(1024u*1024u); // An old caller buffer must not inflate the peak.
     const auto saved_packets=packets;const auto saved_config=info.config;
+    auto flush_packets=packets;flush_packets.push_back({0x21,0x10,0x04});
+    Bytes flush_file;
+    assert(MakeAacM4a(info,flush_packets,tags,flush_file,error));
+    const auto flush_inspected=Inspect(flush_file);
+    assert(flush_inspected.info.total_samples==info.total_samples&&flush_inspected.info.priming==info.priming);
+    flush_packets.push_back({0x21,0x10,0x04});
+    assert(!MakeAacM4a(info,flush_packets,tags,flush_file,error));
     assert(!MakeAacM4a(info,packets,tags,original,error,&failure,AacConstructionMemoryLimit));
     assert(failure==AacWriteFailure::ResourceLimit&&original.empty());
     assert(packets==saved_packets&&info.config==saved_config);

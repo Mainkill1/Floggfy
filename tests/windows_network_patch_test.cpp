@@ -7,13 +7,18 @@
 static std::wstring helper_warning_path;
 static std::string helper_warning_text;
 namespace network { bool Initialize(HMODULE,bool,int) {return true;} bool Enabled() {return false;} }
-namespace updates { bool Initialize(bool){return true;} bool Blocked(){return false;} DWORD LastError(){return 0;} }
+namespace updates {
+bool Initialize(bool){return true;}
+bool Attach(HMODULE){return true;}
+bool Blocked(){return false;}
+DWORD LastError(){return 0;}
+}
 bool PrepareToDiskMenu(HMODULE){return false;}
 void FinalizeToDiskMenu(bool){}
 void StartAudioHistory(HMODULE,HMODULE){}
 extern "C" MH_STATUS WINAPI MH_ApplyQueued(){return MH_OK;}
 namespace privacy {
-bool PrepareCrash(bool,HMODULE=nullptr,int=-1) noexcept {return false;}
+bool PrepareCrash(bool,HMODULE,int) noexcept {return false;}
 void FinalizeCrash(bool) noexcept {}
 CrashStatus GetCrashStatus() noexcept {return {};}
 bool Prepare(HMODULE,bool) noexcept {return false;}

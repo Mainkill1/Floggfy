@@ -20,6 +20,14 @@ struct Child {
 static bool Same(const wchar_t* a,const std::wstring& b){return !_wcsicmp(a,b.c_str());}
 static bool File(const std::wstring& path){auto a=GetFileAttributesW(path.c_str());return a!=INVALID_FILE_ATTRIBUTES && !(a&FILE_ATTRIBUTE_DIRECTORY);}
 } // namespace
+StartupWait WaitForStartup(HANDLE ready,HANDLE process,DWORD timeout) noexcept {
+  if(!ready||!process)return StartupWait::Failed;
+  HANDLE handles[]={process,ready};
+  const auto result=WaitForMultipleObjects(2,handles,FALSE,timeout);
+  if(result==WAIT_OBJECT_0)return StartupWait::Exited;
+  if(result==WAIT_OBJECT_0+1)return StartupWait::Ready;
+  return result==WAIT_TIMEOUT?StartupWait::TimedOut:StartupWait::Failed;
+}
 bool StopExisting(const std::wstring& exe,std::wstring& error) {
   const auto deadline=GetTickCount64()+10000;
   for(;;) {
@@ -87,7 +95,12 @@ bool Launch(const std::wstring& folder,PROCESS_INFORMATION& out,std::wstring& er
   Handle ready(CreateEventW(nullptr,TRUE,FALSE,name));
   if(!ready.value){error=L"Cannot create the Floggfy startup signal.";return false;}
   if(!LoadStoppedProcess(process,dll,error))return false;
-  if(WaitForSingleObject(ready.value,10000)!=WAIT_OBJECT_0){error=L"Floggfy initialization timed out. Use Floggfy.dll from the same release as Floggfy.exe.";return false;}
+  const auto outcome=WaitForStartup(ready.value,process.hProcess,10000);
+  if(outcome!=StartupWait::Ready){
+    if(outcome==StartupWait::Exited)error.clear();
+    else error=L"Floggfy initialization timed out. Use Floggfy.dll from the same release as Floggfy.exe.";
+    return false;
+  }
   if(ResumeThread(process.hThread)==DWORD(-1)){error=L"Spotify could not resume after loading Floggfy.";return false;}
   out=process;child.process={};return true;
 }

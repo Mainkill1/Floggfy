@@ -53,6 +53,30 @@ inline bool Arguments(std::wstring_view command,std::vector<Argument>& args) {
  }
  return true;
 }
+inline bool TakesValue(std::wstring_view option) {
+ return option==L"--annotation"||option==L"--attachment"||option==L"--database"||
+        option==L"--initial-client-data"||option==L"--metrics-dir"||option==L"--pipe-name"||
+        option==L"--monitor-self-annotation"||option==L"--monitor-self-argument";
+}
+inline bool EmbeddedHandler(std::wstring_view command) {
+ std::vector<Argument> args;
+ if(!Arguments(command,args))return false;
+ bool handler=false,database=false;
+ for(size_t i=1;i<args.size()&&args[i].value!=L"--";++i) {
+  const auto& value=args[i].value;
+  if(value.compare(0,7,L"--type=")==0) {
+   if(handler||value!=L"--type=crashpad-handler")return false;
+   handler=true;
+  }else if(value.compare(0,11,L"--database=")==0) {
+   database|=value.size()>11;
+  }else if(value==L"--url"||TakesValue(value)) {
+   if(i+1==args.size())return false;
+   if(value==L"--database")database|=!args[i+1].value.empty();
+   ++i;
+  }
+ }
+ return handler&&database;
+}
 inline Rewrite StripUploadUrl(std::wstring_view command,std::wstring& output) {
  std::vector<Argument> args;
  if(!Arguments(command,args))return Rewrite::Invalid;
@@ -65,10 +89,7 @@ inline Rewrite StripUploadUrl(std::wstring_view command,std::wstring& output) {
    ++i;remove.emplace_back(args[i].begin,args[i].end);
   }else if(args[i].value.compare(0,6,L"--url=")==0){
    remove.emplace_back(args[i].begin,args[i].end);
-  }else if(args[i].value==L"--annotation"||args[i].value==L"--attachment"||
-           args[i].value==L"--database"||args[i].value==L"--initial-client-data"||
-           args[i].value==L"--metrics-dir"||args[i].value==L"--pipe-name"||
-           args[i].value==L"--monitor-self-annotation"||args[i].value==L"--monitor-self-argument"){
+  }else if(TakesValue(args[i].value)){
    // A value that looks like a URL option is still data for the preceding
    // option. These are the argument-taking options in the installed handler.
    if(i+1==args.size())return Rewrite::Invalid;

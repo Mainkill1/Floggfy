@@ -10,7 +10,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
   PROCESS_INFORMATION process{};std::wstring error;
   try {
     if(!startup::Launch(folder,process,error)) {
-      MessageBoxW(nullptr,error.c_str(),L"Floggfy",MB_OK|MB_ICONERROR);return 1;
+      if(!error.empty())MessageBoxW(nullptr,error.c_str(),L"Floggfy",MB_OK|MB_ICONERROR);
+      return 1;
     }
   }catch(...) {MessageBoxW(nullptr,L"Floggfy could not start Spotify.",L"Floggfy",MB_OK|MB_ICONERROR);return 1;}
   CloseHandle(process.hThread);CloseHandle(process.hProcess);return 0;

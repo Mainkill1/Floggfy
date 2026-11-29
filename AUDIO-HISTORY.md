@@ -6,6 +6,21 @@ Vorbis, FLAC, MP3, or optionally AAC bytes that Spotify already reads for playba
 does not request tracks, run FFmpeg, transcode audio, or require an external
 runtime helper.
 
+## Shared capture boundary
+
+Audio capture uses one validated shared decoder-dispatcher hook for Ogg, FLAC,
+SpAC/AAC and MP3. It queues only the compressed bytes consumed by that call.
+The worker identifies the format, assembles split Ogg pages, and runs the existing
+codec validators before publication. The dispatcher context supplies the owner
+for every format; codec-specific reader hooks and ownership offsets are no longer
+required at startup.
+
+Playback identity, metadata, menu and update protection retain their separate
+hooks. Unknown or ambiguous dispatcher layouts disable capture. This reduces the
+number of audio hook locations to maintain; it does not guarantee compatibility
+with future Spotify builds. Format preferences and the AAC packet-tail fixes
+continue to apply.
+
 ## Requirements and startup
 
 - Use the Windows x64 Spotify desktop app with the x64 Floggfy files.
@@ -28,7 +43,8 @@ runtime helper.
 The top-left **To Disk** menu keeps Downloads, Latest Downloads, song details
 and optional Capture Speed/Never Pause controls together. **Allowed Formats**
 contains Ogg, FLAC, AAC, Podcasts and Include Lyrics (last). **Misc** contains
-Save Location, Auto Skip Downloaded, Block Updates and the optional Network Kill Switch. **Fallbacks** contains
+Save Location, Auto Skip Downloaded and the optional Network Kill Switch.
+Update protection defaults on through the INI-only `BlockUpdates=1` setting. **Fallbacks** contains
 Windows Playback Fallback.
 Checkbox labels and capture switches change immediately when clicked. INI
 persistence runs in a background worker.
@@ -94,6 +110,9 @@ DebugNetworking=0
 DebugHookDiagnostics=0
 ; Saves raw streams and matching metadata to Save Location\DumpStreams; restart required.
 DumpStreams=0
+; With Downloads on, Floggfy stops Spotify's Crashpad helper before it can write dumps.
+; Set to 0 to allow Crashpad dumps. Restart Spotify to apply.
+DirectCrashDumpsToNull=1
 
 [Matcher]
 ; New media starts before retiring an unmatched stream (1-100).
@@ -128,8 +147,8 @@ BlockQueuedTelemetry=1
 DumpTelemetry=0
 
 [Misc]
-; Block updates by denying access to the local Spotify Update folder.
-BlockUpdates=0
+; Block update download/application functions and redirect the in-memory update URL.
+BlockUpdates=1
 ; Work around Spotify falsely reporting no internet. AKA NCIS patch.
 NetworkPatch=0
 ; Nuke all networking abilities (AKA Offline mode only with no telemetry)
@@ -163,13 +182,11 @@ ConvertNumberedFilenames=0
   INI content. Ordinary menu saves preserve existing restart-only entries
   (`NetworkPatch`, `DumpStreams`, `SaveUnmatched`, matcher settings and debug switches),
   including edits made after startup; only missing keys receive defaults.
-- **BlockUpdates:** `[Misc]`, default `0`. The Misc checkbox denies the current
-  Windows user read/write access to `%LOCALAPPDATA%\Spotify\Update`. Enabled
-  startup verifies and repairs the restriction. Disabling restores permissions
-  from the parent Spotify folder; no old ACL snapshot is kept. The restriction
-  remains on disk after Spotify exits. Disable it before removing Floggfy if
-  updates should resume. This targets the desktop update folder, not updates
-  through other paths or accounts.
+- `BlockUpdates=1` under `[Misc]` suppresses the update-download and update-ready
+  functions and redirects the mapped update URL. To allow an update, quit
+  Spotify, set `BlockUpdates=0`, then reopen Spotify. Set it back to `1` and
+  restart after updating. With blocking enabled, startup closes Spotify
+  silently if the hooks or URL redirect cannot be validated.
 - **NetworkKillSwitch:** `[Misc]`, default `0` shows the control off. `-1` hides it and
   disables its hooks; `1` shows it on. With `NetworkKillSwitchTelemetryLock=1`
   (default), menu changes restart Spotify. Enabling immediately blocks networking
@@ -275,6 +292,11 @@ ConvertNumberedFilenames=0
   offsets include known omitted input. Unknown loss makes logical offsets null.
   Dumps survive ordinary recording rejection and are retained until deleted.
   A clean stop adds `session_end`; its absence indicates an interrupted session.
+- `DirectCrashDumpsToNull=1` under `[Debug]` stops Spotify's Crashpad helper while
+  Downloads is on. Floggfy blocks launches it can intercept and closes the embedded
+  helper at startup if Spotify started it first and the helper loads Floggfy.
+  The helper exits before it can write a dump. Set `0` and restart Spotify to
+  allow Crashpad dumps. Windows Error Reporting uses separate system settings.
 - **DebugConnect:** `[Debug]`, default `0`; requires `LogLevel=4`. Enables cached
   Connect target observations and passive local action requests. `0` opts out of
   those observations even with deep networking enabled. No discovery, playback
@@ -490,13 +512,11 @@ Supplemental diagnostic records contain additional facts such as source, timelin
 movement, raw status, capture epoch and queue lag. Optional private client fields
 are reduced to change flags or rejected by the renderer allowlists.
 
-There is no routine ten-second status heartbeat and no diagnostic format-sniff
-capture detour. The FormatSniff discovery anchor and structural validation remain.
-FLAC errors emit one normal failure and, when enabled, one useful context record.
-`LogLevel=4` alone does not measure native callbacks, queue-lock times or empty FLAC
-reads. With profiling explicitly enabled, counters and maxima are drained by a
-separate periodic timing interval, including during pauses; empty intervals stay
-silent. The logger performs file work; audio callbacks never do.
+Optional hook profiling measures the shared decoder callback and queue-lock
+times. `LogLevel=4` alone leaves profiling off. With profiling enabled, the
+worker drains counters and maxima periodically, including during pauses, and
+logs intervals with a sample of at least 10 ms. Audio callbacks hand data to
+the worker for logging and file writes.
 
 Connect diagnostics read the already-created `ConnectDevicesAPI` snapshot and
 report `target=local`, `remote` or `unknown`, plus connection state and a device

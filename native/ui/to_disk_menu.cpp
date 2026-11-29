@@ -270,8 +270,6 @@ static void Populate(Menu* menu) {
         add_toggle(misc,auto_skip_item);
         AddCheckItem(misc,marked_id,L"Marked When Downloaded",state.marked_when_downloaded);
         AddCheckItem(misc,marked_rebuild_id,L"Marked DB Rebuild",history::MarkedRebuildRunning(),state.marked_when_downloaded);
-        const bool can_block_updates=updates::Available();
-        AddCheckItem(misc,block_updates_id,ProtectionLabel(block_updates_id,can_block_updates),updates::Blocked(),can_block_updates);
         if(state.network_kill_switch>=0) {
             const bool can_kill_network=network::Available();
             AddCheckItem(misc,network_kill_id,ProtectionLabel(network_kill_id,can_kill_network),network::Enabled(),can_kill_network);
@@ -421,24 +419,6 @@ static bool ChangeNetworkKillSwitch(bool enabled) {
         history::LogEvent(history::LogKind::Failure,"failed","Network Kill Switch rollback failed; live state differs from the saved preference");
     return false;
 }
-static void LogBlockUpdatesFailure(const char* stage,DWORD error) {
-    char line[192];
-    snprintf(line,sizeof(line),"Block Updates failed stage=%s error=%lu active=%d",stage,static_cast<unsigned long>(error),int(updates::Blocked()));
-    history::LogEvent(history::LogKind::Failure,"failed",line);
-}
-static bool ChangeBlockUpdates(bool blocked) {
-    if(!updates::Available()){LogBlockUpdatesFailure("unavailable",updates::LastError());return false;}
-    const bool previous=updates::Blocked();
-    if(!updates::SetBlocked(blocked)){LogBlockUpdatesFailure("apply",updates::LastError());return false;}
-    try {
-        if(history::SetBlockUpdates(blocked))return true;
-    }catch(...) {/* Restore the folder policy if settings allocation fails. */}
-    const bool restored=updates::SetBlocked(previous);
-    const auto restore_error=restored ? ERROR_SUCCESS : updates::LastError();
-    history::LogEvent(history::LogKind::Failure,"failed","Block Updates settings change rejected; previous protection restoration attempted");
-    if(!restored)LogBlockUpdatesFailure("rollback",restore_error);
-    return false;
-}
 static void Execute(Delegate* self,Menu* menu,int command,int flags) try {
     history::HookDiagnosticScope diagnostic(history::diagnostics::Phase::MenuExecute);
     MenuReference reference(menu);
@@ -502,17 +482,15 @@ static void Execute(Delegate* self,Menu* menu,int command,int flags) try {
         if(settings.never_pause<0)return;
         ok=history::SetNeverPause(settings.never_pause==0);
         enabled=history::GetSettings().never_pause==1;
-    } else if(command==block_updates_id || command==network_kill_id) {
-        const bool updates_item=command==block_updates_id;
-        if(!updates_item && settings.network_kill_switch<0)return;
-        ok=updates_item ? ChangeBlockUpdates(!updates::Blocked()) : ChangeNetworkKillSwitch(!network::Enabled());
-        enabled=updates_item ? updates::Blocked() : network::Enabled();
-        const bool available=updates_item ? updates::Available() : network::Available();
-        const auto text=Text(ProtectionLabel(command,available));
+    } else if(command==block_updates_id) {
+        return; // Retired menu command; update policy is configured in the INI.
+    } else if(command==network_kill_id) {
+        if(settings.network_kill_switch<0)return;
+        ok=ChangeNetworkKillSwitch(!network::Enabled());
+        enabled=network::Enabled();
+        const auto text=Text(ProtectionLabel(command,network::Available()));
         MenuMethods::SetLabel(menu,command,&text);
-        if(updates_item)MenuMethods::SetEnabled(menu,command,available);
-        failure=updates_item ? L"Update blocking could not be changed. Check the log for details." :
-                               L"The network kill switch could not be changed. Check the log for details.";
+        failure=L"The network kill switch could not be changed. Check the log for details.";
     } else {
         auto* original=wrapped->original;
         if(original && original->execute)original->execute(original,reference.Take(),command,flags);

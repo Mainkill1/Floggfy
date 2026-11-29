@@ -293,7 +293,7 @@ int main(int argc,char** argv) {
   assert(default_speed.child);
   assert(Index(&default_speed.child->api,28471)<0);
   auto& default_misc=*default_speed.child->extra_children.at(misc_root_id);
-  assert(default_misc.entries.size()==6);
+  assert(default_misc.entries.size()==5);
   const auto default_kill_index=Index(&default_misc.api,network_kill_id);
   assert(default_kill_index>=0&&!default_misc.entries[default_kill_index].checked);
   assert(default_speed.child->extra_children.at(fallbacks_root_id)->entries.size()==5);
@@ -356,10 +356,10 @@ int main(int argc,char** argv) {
   assert(formats.entries[0].id==ogg_id&&formats.entries[1].id==flac_id&&formats.entries[2].id==aac_id&&formats.entries[3].id==podcasts_id);
   assert(!formats.entries[2].checked&&!formats.entries[3].checked);
   assert(formats.entries[2].label==L"AAC"&&formats.entries[3].label==L"Podcasts");
-  assert(misc.entries.size()==(never_pause_hidden?5u:6u)&&misc.refs==1);
+  assert(misc.entries.size()==(never_pause_hidden?4u:5u)&&misc.refs==1);
   assert(misc.entries[0].id==location_id&&misc.entries[0].type==1);
   assert(misc.entries[1].id==auto_skip_id&&!misc.entries[1].checked);
-  assert(misc.entries[4].id==block_updates_id&&misc.entries[4].enabled&&!misc.entries[4].checked&&misc.entries[4].label==L"Block Updates");
+  assert(Index(&misc.api,block_updates_id)<0);
   assert(formats.entries.back().id==lyrics_id&&formats.entries.back().checked&&formats.entries.back().label==L"Include Lyrics");
   assert(Index(&misc.api,lyrics_id)<0);
   assert(fallbacks.entries.size()==5&&fallbacks.refs==1);
@@ -495,42 +495,12 @@ int main(int argc,char** argv) {
   for(int id:{formats_root_id,misc_root_id,fallbacks_root_id}){Retain(&child.api.base);Execute(&wrapped.api,&child.api,id,0);}
   assert(original_commands==0&&child.refs==1);
   {
-    auto click_updates=[&]{Retain(&misc.api.base);Execute(&wrapped.api,&misc.api,block_updates_id,0);assert(misc.refs==1);};
-    auto& entry=misc.entries[Index(&misc.api,block_updates_id)];
-    const auto epoch=history::CaptureEpoch();
-    click_updates();
-    assert(updates_blocked&&history::GetSettings().block_updates&&entry.checked&&entry.label==L"Block Updates");
-    assert(history::CaptureEpoch()==epoch&&history::FlushSettings(5000));
-    assert(GetPrivateProfileIntW(L"Misc",L"BlockUpdates",0,ini.c_str())==1);
-    click_updates();assert(!updates_blocked&&!history::GetSettings().block_updates&&!entry.checked);
-    updates_change_succeeds=false;
-    const auto messages_before=message_calls;
-    click_updates();
-    assert(!updates_blocked&&!history::GetSettings().block_updates&&!entry.checked&&message_calls==messages_before+1);
-    assert(updates_error==ERROR_ACCESS_DENIED);
-    assert(std::find(menu_log_lines.begin(),menu_log_lines.end(),"Block Updates failed stage=apply error=5 active=0")!=menu_log_lines.end());
-    updates_change_succeeds=true;updates_setting_succeeds=false;
     const auto calls_before=updates_set_calls;
-    click_updates();
-    assert(updates_set_calls==calls_before+2&&!updates_blocked&&!history::GetSettings().block_updates&&!entry.checked);
-    updates_fail_on_call=updates_set_calls+2;
-    click_updates();
-    assert(updates_blocked&&!history::GetSettings().block_updates&&entry.checked); // Failed rollback must show actual protection.
-    assert(std::find(menu_log_lines.begin(),menu_log_lines.end(),"Block Updates failed stage=rollback error=5 active=1")!=menu_log_lines.end());
-    updates_fail_on_call=0;updates_setting_succeeds=true;
-    click_updates();assert(!updates_blocked&&!entry.checked);
-    updates_available=false;updates_error=ERROR_PATH_NOT_FOUND;
-    Model unavailable;Init(unavailable);unavailable.entries={{1,5,L"First"},{2,5,L"Second"},{3,5,L"Third"}};
-    Populate(&unavailable.api);
-    auto& unavailable_misc=*unavailable.child->extra_children.at(misc_root_id);
-    const auto& unavailable_entry=unavailable_misc.entries[Index(&unavailable_misc.api,block_updates_id)];
-    assert(!unavailable_entry.enabled&&!unavailable_entry.checked&&unavailable_entry.label==L"Block Updates (Unavailable)");
-    const auto calls_unavailable=updates_set_calls;
-    click_updates();
-    assert(updates_set_calls==calls_unavailable&&!updates_blocked&&!history::GetSettings().block_updates);
-    assert(std::find(menu_log_lines.begin(),menu_log_lines.end(),"Block Updates failed stage=unavailable error=3 active=0")!=menu_log_lines.end());
-    updates_available=true;updates_error=ERROR_SUCCESS;
-    assert(history::CaptureEpoch()==epoch);
+    const auto preference=history::GetSettings().block_updates;
+    Retain(&misc.api.base);Execute(&wrapped.api,&misc.api,block_updates_id,0);
+    assert(misc.refs==1&&updates_set_calls==calls_before);
+    assert(history::GetSettings().block_updates==preference);
+    assert(Index(&misc.api,block_updates_id)<0);
   }
   if(never_pause_hidden){
     const auto messages_before=message_calls,calls_before=network_set_calls;

@@ -80,7 +80,7 @@ root=Path(sys.argv[1]);fixture=root/'startup-fixture';fixture.mkdir(exist_ok=Tru
 shutil.copy2(root/'Spotify-startup-host.exe',fixture/'Spotify.exe')
 shutil.copy2('build/version.dll',fixture/'Floggfy.dll')
 location=subprocess.check_output(['wslpath','-w',str(fixture/'Media')],text=True).strip()
-(fixture/'SpotifyHistory.ini').write_text('[To Disk]\nDownloads=0\nMenu=0\nMetadata=0\nLog=0\nSave Location='+location+'\n')
+(fixture/'SpotifyHistory.ini').write_text('[To Disk]\nDownloads=0\nMenu=0\nMetadata=0\nLog=0\nSave Location='+location+'\n[Misc]\nBlockUpdates=0\n')
 PYFIXTURE
 "$floggfy_test_root/windows-startup-test.exe" "$(wslpath -w "$floggfy_test_root/startup-fixture")"
 
@@ -101,6 +101,29 @@ x86_64-w64-mingw32-g++ "${common[@]}" tests/windows_settings_sections_test.cpp -
 x86_64-w64-mingw32-g++ "${common[@]}" tests/windows_network_reconnect_test.cpp -o "$floggfy_test_root/windows-network-reconnect-test.exe"
 "$floggfy_test_root/windows-network-reconnect-test.exe"
 bash tests/runners/test-update-blocker.sh
+x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" -municode tests/windows_update_preload_host.cpp \
+ -o "$floggfy_test_root/Spotify-update-preload-host.exe"
+x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" -municode tests/windows_update_preload_test.cpp \
+ -o "$floggfy_test_root/windows-update-preload-test.exe"
+floggfy_update_preload_root="$floggfy_test_root/update-preload"
+mkdir -p "$floggfy_update_preload_root"
+cp "$floggfy_test_root/Spotify-update-preload-host.exe" "$floggfy_update_preload_root/Spotify.exe"
+cp build/version.dll "$floggfy_update_preload_root/version.dll"
+x86_64-w64-mingw32-g++ -shared -Wl,--export-all-symbols tests/fixtures/update_hook_fixture.S \
+ -o "$floggfy_update_preload_root/Spotify-good.dll"
+cp "$floggfy_update_preload_root/Spotify-good.dll" "$floggfy_update_preload_root/Spotify-bad.dll"
+python3 - "$floggfy_update_preload_root/Spotify-bad.dll" <<'PYBADUPDATE'
+from pathlib import Path
+import sys
+path=Path(sys.argv[1]); data=path.read_bytes()
+needle=b'https://spclient.wg.spotify.com/desktop-update/v2/update\0'
+assert data.count(needle)==1
+path.write_bytes(data.replace(needle,b'X'+needle[1:],1))
+PYBADUPDATE
+"$floggfy_test_root/windows-update-preload-test.exe" "$(wslpath -w "$floggfy_update_preload_root")"
+x86_64-w64-mingw32-g++ "${common[@]}" -municode tests/windows_legacy_update_acl_test.cpp \
+ native/tooling/legacy_update_acl.cpp -ladvapi32 -lshell32 -lole32 -luuid -o "$floggfy_test_root/windows-legacy-update-acl-test.exe"
+"$floggfy_test_root/windows-legacy-update-acl-test.exe"
 
 bash tests/runners/test-artwork-policy.sh
 

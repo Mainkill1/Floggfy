@@ -31,5 +31,13 @@ int main() {
  assert(output==local+L" --attachment \"--url=https://filename\" ");
  assert(ExecutableArgument(L"\"C:\\Users\\A User\\Spotify\\crashpad_handler.exe\" --url=x")==path);
  assert(ExecutableArgument(L"crashpad_handler.exe --url=x")==L"crashpad_handler.exe");
+ const std::wstring spotify=L"\"C:\\Users\\A User\\Spotify\\Spotify.exe\" ";
+ assert(EmbeddedHandler(spotify+L"--type=crashpad-handler --database=\"C:\\crash data\""));
+ assert(EmbeddedHandler(spotify+L"--database \"C:\\crash data\" --type=crashpad-handler"));
+ assert(!EmbeddedHandler(spotify+L"--type=crashpad-handler"));
+ assert(!EmbeddedHandler(spotify+L"--type=crashpad-handler --database="));
+ assert(!EmbeddedHandler(spotify+L"--type=renderer --database=c:\\cache"));
+ assert(!EmbeddedHandler(spotify+L"--annotation --type=crashpad-handler --database=c:\\cache"));
+ assert(!EmbeddedHandler(spotify+L"--type=renderer -- --type=crashpad-handler --database=c:\\cache"));
  std::cout << "crash command tests passed\n";
 }

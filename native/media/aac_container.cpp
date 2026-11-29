@@ -264,7 +264,7 @@ Layout Inspect(const uint8_t* b,size_t size,AacFile& file,bool require_edit=true
         Need(elst.size-elst.header==20&&binary::ReadBig32(b+elst.Body()+4)==1&&binary::ReadBig32(b+elst.Body()+16)==0x10000);
         file.info.total_samples=binary::ReadBig32(b+elst.Body()+8);file.info.priming=binary::ReadBig32(b+elst.Body()+12);
         Need(file.info.total_samples&&file.info.priming<=uint32_t(INT32_MAX)&&uint64_t(file.info.total_samples)<=uint64_t(rate)*6*3600&&movie_duration==file.info.total_samples&&track_duration==movie_duration);
-        const uint64_t used=uint64_t(file.info.total_samples)+file.info.priming;Need(used<=decoded&&decoded-used<file.info.samples_per_packet);
+        const uint64_t used=uint64_t(file.info.total_samples)+file.info.priming;Need(used<=decoded&&decoded-used<2ull*file.info.samples_per_packet);
     }
     out.metadata=ReadTags(b,movie,file);file.complete=require_edit;return out;
 }
@@ -469,7 +469,9 @@ bool MakeAacM4a(const AacInfo& info,const std::vector<Bytes>& packets,const Tags
         Need(parsed.rate==info.rate&&parsed.channels==info.channels&&parsed.samples_per_packet==info.samples_per_packet);
         Need(info.total_samples&&uint64_t(info.total_samples)<=uint64_t(info.rate)*6*3600&&info.priming<=uint32_t(INT32_MAX));
         const uint64_t samples=packets.size()*uint64_t(info.samples_per_packet),used=uint64_t(info.total_samples)+info.priming;
-        Need(samples<=UINT32_MAX&&samples>=used&&samples-used<info.samples_per_packet);
+        // Retain at most one encoder flush packet beyond the ordinary final
+        // partial packet. The edit list still exposes exactly total_samples.
+        Need(samples<=UINT32_MAX&&samples>=used&&samples-used<2ull*info.samples_per_packet);
         Sink sink;sink.limit=size_t(plan.output_capacity);sink.bytes.reserve(sink.limit);
         Resource(sink.bytes.capacity()==sink.limit,"AAC resource limit: allocator exceeded planned output capacity");
         {

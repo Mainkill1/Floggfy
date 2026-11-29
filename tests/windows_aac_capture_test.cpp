@@ -12,13 +12,6 @@ int RunAacContainerTests();
 int RunMediaSnapshotTests();
 namespace {
 bool extra_metadata=false;
-unsigned native_push_calls=0,native_initialize_calls=0,native_destroy_calls=0;
-bool native_reject=false;
-void* NativeInitialize(void* context,bool){++native_initialize_calls;return context;}
-void* NativeDestroy(void* context,unsigned){++native_destroy_calls;return context;}
-void* NativePush(void*,void* status,const AacView*) {
-    ++native_push_calls;const uint64_t value[]={native_reject?7u:0u,0x12345678};memcpy(status,value,sizeof(value));return status;
-}
 std::vector<uint8_t> Read(const std::wstring& path) {
     history::settings_file::Handle file(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
     assert(file.value!=INVALID_HANDLE_VALUE);const auto size=GetFileSize(file.value,nullptr);assert(size!=INVALID_FILE_SIZE);
@@ -33,24 +26,210 @@ std::string Field(const Tags& tags,const char* key) {
     for(const auto& field:tags.fields)if(field.first==key)return field.second;
     return {};
 }
-std::unique_ptr<Capture> Captured(const std::vector<uint8_t>& source) {
+void* NativeUniversalDecode(void*,void* result,decoded_output::Span*,decoded_output::Span* encoded,bool) {
+    encoded->data=static_cast<unsigned char*>(encoded->data)+encoded->size;
+    encoded->size=0;SetLastError(7654);return result;
+}
+std::unique_ptr<Capture> CaptureAac(const std::vector<uint8_t>& source,unsigned worker_epoch) {
+    const auto previous=original_decoded_process;
+    const auto previous_target=decoded_sink_target;
+    original_decoded_process=NativeUniversalDecode;
+    decoded_sink_target=reinterpret_cast<void*>(1);
+    ResetDecoderInputs();
     CaptureBuffers buffers;PlaybackQualityTracker quality;
-    void* context=reinterpret_cast<void*>(0x1234);
-    assert(AacInitializeHook(context,false)==context);
-    // Deliberately fragment a page across borrowed buffers.
-    size_t at=0;
-    while(at<source.size()) {
-        const auto amount=std::min(size_t(17),source.size()-at);AacView view{source.data()+at,amount};
-        uint64_t status[2]={9,9};const auto calls=native_push_calls;
-        assert(AacPushHook(context,status,&view)==status&&native_push_calls==calls+1);
-        assert(status[0]==0&&status[1]==0x12345678);at+=amount;
-        Slot observed;
-        while(Pop(observed))ProcessCaptureEvent(observed,buffers,quality,false,true,CaptureEpoch());
+    auto* context=reinterpret_cast<void*>(0x1230);
+    for(size_t offset=0;offset<source.size();) {
+        const auto amount=std::min(size_t(17),source.size()-offset);
+        decoded_output::Span decoded{},encoded{const_cast<unsigned char*>(source.data()+offset),amount};
+        assert(DecodedSinkHook(context,context,&decoded,&encoded,false)==context&&GetLastError()==7654);
+        offset+=amount;Slot observed{};
+        while(Pop(observed))ProcessCaptureEvent(observed,buffers,quality,false,true,worker_epoch);
     }
-    assert(AacDestroyHook(context,0)==context);
-    Slot observed;while(Pop(observed))ProcessCaptureEvent(observed,buffers,quality,false,true,CaptureEpoch());
-    assert(buffers.active.empty()&&buffers.ready.size()==1&&buffers.ready[0]->spac.Complete());
+    original_decoded_process=previous;decoded_sink_target=previous_target;
+    ResetDecoderInputs();
+    assert(buffers.active.empty());
+    if(buffers.ready.empty())return {};
+    assert(buffers.ready.size()==1&&buffers.ready[0]->spac.Complete());
+    assert(buffers.ready[0]->decoder_owner==reinterpret_cast<uintptr_t>(context));
     return std::move(buffers.ready[0]);
+}
+std::unique_ptr<Capture> Captured(const std::vector<uint8_t>& source) {
+    auto capture=CaptureAac(source,CaptureEpoch());assert(capture);return capture;
+}
+std::vector<uint8_t> UniversalMp3Fixture() {
+    std::vector<uint8_t> bytes(10+4*417,0);std::memcpy(bytes.data(),"ID3",3);bytes[3]=4;
+    for(size_t at=10;at<bytes.size();at+=417){bytes[at]=0xff;bytes[at+1]=0xfb;bytes[at+2]=0x90;}
+    std::memcpy(bytes.data()+46,"Xing",4);bytes[53]=1;bytes[57]=3;return bytes;
+}
+void TestUniversalCapture() {
+    const auto saved=original_decoded_process;original_decoded_process=NativeUniversalDecode;
+    decoded_sink_target=reinterpret_cast<void*>(1);
+    const std::vector<std::vector<uint8_t>> sources={spac_fixture::stream(29,true),
+        recording_fixture::fixture(),recording_fixture::ogg(),UniversalMp3Fixture()};
+    const auto context=reinterpret_cast<void*>(0x4560);
+    const auto drain=[&](CaptureBuffers& buffers) {
+        PlaybackQualityTracker quality;Slot slot{};
+        while(Pop(slot))ProcessCaptureEvent(slot,buffers,quality,false,true,CaptureEpoch());
+    };
+    const auto feed=[&](const std::vector<uint8_t>& source,size_t chunk,CaptureBuffers* buffers) {
+        for(size_t offset=0;offset<source.size();) {
+            const auto amount=std::min(chunk,source.size()-offset);
+            decoded_output::Span decoded{},encoded{const_cast<unsigned char*>(source.data()+offset),amount};
+            assert(DecodedSinkHook(context,context,&decoded,&encoded,false)==context&&GetLastError()==7654);
+            offset+=amount;if(buffers)drain(*buffers);
+        }
+    };
+    for(const auto chunk:{size_t(1),size_t(17),size_t(65536)})for(const auto& source:sources) {
+        CaptureBuffers buffers;ResetDecoderInputs();
+        feed(source,chunk,&buffers);
+        assert(buffers.ready.size()==1&&buffers.active.empty()&&buffers.ogg_active.empty());
+        assert(buffers.ready[0]->decoder_owner==reinterpret_cast<uintptr_t>(context));
+        assert(ValidateFinalCapture(*buffers.ready[0])==FinalCaptureValidation::Valid);
+    }
+    // Native playback changes may precede the worker draining the old bytes.
+    // Both complete recordings must survive that ordinary FIFO ordering.
+    {
+        CaptureBuffers buffers;ResetDecoderInputs();std::array<unsigned char,16> id{};id[0]=1;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(sources[0],65536,nullptr);id[0]=2;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(sources[0],65536,nullptr);drain(buffers);
+        assert(buffers.ready.size()==2);
+    }
+    // A prefetched stream already owns its header when Spotify replaces the
+    // previous song's playback ID. The same compressed stream must finish.
+    const auto continue_after_boundary=[&](const std::vector<uint8_t>& source,size_t split) {
+        CaptureBuffers buffers;ResetDecoderInputs();std::array<unsigned char,16> id{};id[0]=1;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(std::vector<uint8_t>(source.begin(),source.begin()+split),17,&buffers);
+        assert(buffers.ready.empty());
+        if(split>=4)assert(!buffers.active.empty()||!buffers.ogg_active.empty());
+        id[0]=2;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(std::vector<uint8_t>(source.begin()+split,source.end()),1,&buffers);
+        assert(buffers.ready.size()==1&&buffers.active.empty()&&buffers.ogg_active.empty());
+        const auto& capture=*buffers.ready[0];
+        assert(!capture.ambiguous&&ValidateFinalCapture(capture)==FinalCaptureValidation::Valid);
+        assert(capture.data.size()==source.size());
+        for(size_t i=0;i<source.size();++i)assert(capture.data[i]==source[i]);
+    };
+    for(const auto index:{1u,0u,2u})continue_after_boundary(sources[index],sources[index].size()/2);
+    continue_after_boundary(sources[0],spac_fixture::page(true,0,{spac_fixture::config(29)}).size());
+    // The playback ID may arrive even before the first header is complete.
+    continue_after_boundary(sources[1],1);
+    // A genuine new header at the same ID boundary still replaces the old
+    // incomplete stream. Split the header so the decision waits for it.
+    for(const auto split:{size_t(1),sources[1].size()-5}) {
+        const auto& source=sources[1];
+        CaptureBuffers buffers;ResetDecoderInputs();std::array<unsigned char,16> id{};id[0]=1;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(std::vector<uint8_t>(source.begin(),source.begin()+split),17,&buffers);
+        id[0]=2;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(source,1,&buffers);
+        assert(std::count_if(buffers.ready.begin(),buffers.ready.end(),[](const auto& c){
+            return !c->ambiguous&&ValidateFinalCapture(*c)==FinalCaptureValidation::Valid;
+        })==1&&buffers.active.empty());
+    }
+    // A replacement Ogg BOS can arrive while a prior page is unfinished.
+    // Also retain support for a replacement MP3 source without an ID3 tag.
+    for(const bool ogg:{true,false}) {
+        const auto& source=sources[ogg?2:1];
+        const auto split=ogg?size_t(60):source.size()-5;
+        CaptureBuffers buffers;ResetDecoderInputs();std::array<unsigned char,16> id{};id[0]=1;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(std::vector<uint8_t>(source.begin(),source.begin()+split),17,&buffers);
+        id[0]=2;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        const auto replacement=ogg?sources[2]:std::vector<uint8_t>(sources[3].begin()+10,sources[3].end());
+        feed(replacement,1,&buffers);
+        assert(std::count_if(buffers.ready.begin(),buffers.ready.end(),[](const auto& c){
+            return !c->ambiguous&&ValidateFinalCapture(*c)==FinalCaptureValidation::Valid;
+        })==1&&buffers.active.empty()&&buffers.ogg_active.empty());
+    }
+    // A freed/reused decoder address can next host any of the supported codecs.
+    {
+        CaptureBuffers buffers;ResetDecoderInputs();
+        for(const auto index:{3u,3u,0u,0u,1u,1u,2u,2u,0u})feed(sources[index],17,&buffers);
+        assert(buffers.ready.size()==9);
+        for(const auto& capture:buffers.ready)assert(ValidateFinalCapture(*capture)==FinalCaptureValidation::Valid);
+    }
+    {
+        CaptureBuffers buffers;ResetDecoderInputs();auto joined=sources[2];
+        joined.insert(joined.end(),sources[2].begin(),sources[2].end());
+        feed(joined,sources[2].size()+17,&buffers);assert(buffers.ready.size()==2);
+    }
+    {
+        CaptureBuffers buffers;ResetDecoderInputs();ResetCaptureQueueLosses();
+        const auto prior_limit=memory_limit;memory_limit=0;feed(sources[0],17,&buffers);
+        memory_limit=prior_limit;feed(sources[0],17,&buffers);
+        assert(buffers.ready.empty()&&buffers.active.empty());
+        const auto loss=TakeCaptureQueueLosses();assert(loss.count);ApplyCaptureQueueLosses(buffers,loss,Now());
+        ResetDecoderInputs();ResetCaptureQueueLosses();
+    }
+    {
+        CaptureBuffers buffers;ResetDecoderInputs();auto joined=sources[3];
+        joined.insert(joined.end(),sources[3].begin(),sources[3].end());
+        feed(joined,sources[3].size()+900,&buffers);assert(buffers.ready.size()==2&&buffers.active.empty());
+    }
+    {
+        CaptureBuffers buffers;ResetDecoderInputs();std::array<unsigned char,16> id{};id[0]=1;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        auto partial=sources[3];partial.resize(partial.size()/2);feed(partial,17,&buffers);
+        id[0]=2;QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(sources[0],17,&buffers);
+        assert(std::count_if(buffers.ready.begin(),buffers.ready.end(),[](const auto& c){return c->aac&&c->spac.Complete();})==1);
+        feed(sources[3],17,&buffers);
+        assert(std::count_if(buffers.ready.begin(),buffers.ready.end(),[](const auto& c){return c->mp3&&c->mp3_info.DeclaredComplete();})==1);
+    }
+    {
+        CaptureBuffers buffers;ResetDecoderInputs();std::array<unsigned char,16> id{};id[0]=1;
+        QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(std::vector<uint8_t>(sources[3].begin(),sources[3].begin()+300),17,&buffers);
+        id[0]=2;QueuePlaybackBoundary(reinterpret_cast<uintptr_t>(context),CaptureEpoch(),id,Now());
+        feed(std::vector<uint8_t>(sources[3].begin()+300,sources[3].end()),17,&buffers);
+        feed(sources[3],17,&buffers);
+        assert(buffers.ready.size()==2&&buffers.active.empty());
+        for(const auto& c:buffers.ready)assert(ValidateFinalCapture(*c)==FinalCaptureValidation::Valid);
+    }
+    // Quality display must observe a fresh FLAC header even while saving is off
+    // and no playback identity is available, including a byte-at-a-time header.
+    {
+        assert(SetFlac(false));CaptureBuffers buffers;PlaybackQualityTracker quality;
+        for(unsigned n=0;n<2;++n) {
+            const auto rate=n?48000u:44100u;const double time=100+10*n;
+            const auto key=std::to_string(n);quality.Media(key,L"Quality",0,16./rate,time);
+            const auto source=recording_fixture::fixture(rate,n?24:16);
+            Slot slot{};slot.kind=AudioEventKind::EncodedBytes;slot.context=0x4560;
+            slot.epoch=CaptureEpoch();slot.time=time;slot.input_generation=1;slot.length=1;
+            for(auto byte:source){slot.bytes[0]=byte;ProcessCaptureEvent(slot,buffers,quality,true,true,CaptureEpoch());}
+            quality.Media(key,L"Quality",0,16./rate,time+2);
+            assert(quality.Snapshot().rate==rate&&buffers.ready.empty()&&buffers.active.empty());
+        }
+        assert(SetFlac(true));
+    }
+    // Midstream attachment, damaged CRC and truncated input never pass validation.
+    for(auto source:sources) {
+        CaptureBuffers buffers;ResetDecoderInputs();source.resize(source.size()/2);feed(source,17,&buffers);
+        assert(buffers.ready.empty());
+    }
+    {
+        CaptureBuffers buffers;ResetDecoderInputs();auto source=sources[0];source.back()^=1;feed(source,17,&buffers);
+        assert(buffers.ready.empty());
+    }
+    // A full queue must quarantine already queued fragments of the same stream.
+    {
+        CaptureBuffers buffers;ResetDecoderInputs();ResetCaptureQueueLosses();
+        feed(sources[0],17,nullptr);
+        while(count<capacity)PushEncodedSlotLocked(0x9990,AudioEventKind::Mp3Bytes,nullptr,0,Now(),CaptureEpoch(),1);
+        feed(sources[0],17,nullptr);
+        const auto loss=TakeCaptureQueueLosses();assert(loss.count);
+        ApplyCaptureQueueLosses(buffers,loss,Now());
+        drain(buffers);assert(buffers.ready.empty()&&buffers.active.empty());
+        head=tail=count=0;ResetCaptureQueueLosses();
+    }
+    decoded_sink_target=nullptr;original_decoded_process=saved;ResetDecoderInputs();
+    puts("PASS: one shared capture hook preserves all four formats, fragmented headers/pages, reused contexts, FIFO generations, MP3 continuations, quality-only observation and loss/budget rejection");
 }
 void TestPipeline(const std::wstring& root) {
     const auto source=spac_fixture::stream(29,true);
@@ -189,9 +368,36 @@ void TestPipeline(const std::wstring& root) {
     capture=Captured(source);assert(Publish(*capture,heard,CaptureEpoch())==Publication::AlreadyPresent&&Read(path)==unrelated);
     assert(DeleteFileW(path.c_str())&&DeleteFileW(duplicate.c_str()));
 }
+void RealUniversalSample(const std::wstring& input,const std::wstring& output) {
+    const auto source=Read(input);CaptureBuffers buffers;PlaybackQualityTracker quality;
+    original_decoded_process=NativeUniversalDecode;decoded_sink_target=reinterpret_cast<void*>(1);ResetDecoderInputs();
+    const auto context=reinterpret_cast<void*>(0x4560);
+    for(size_t at=0;at<source.size();) {
+        const auto amount=std::min(size_t(16381),source.size()-at);
+        decoded_output::Span decoded{},encoded{const_cast<unsigned char*>(source.data()+at),amount};
+        DecodedSinkHook(context,context,&decoded,&encoded,false);at+=amount;Slot slot{};
+        while(Pop(slot))ProcessCaptureEvent(slot,buffers,quality,false,true,CaptureEpoch());
+    }
+    if(buffers.ready.size()!=1)std::fprintf(stderr,"REAL shared input: ready=%zu active=%zu ogg=%zu bytes=%zu\n",
+        buffers.ready.size(),buffers.active.size(),buffers.ogg_active.size(),source.size());
+    assert(buffers.ready.size()==1);auto& capture=*buffers.ready[0];
+    assert(ValidateFinalCapture(capture)==FinalCaptureValidation::Valid);
+    assert(capture.decoder_owner==reinterpret_cast<uintptr_t>(context));
+    const auto bytes=capture.data.Flatten();std::vector<uint8_t> container;
+    if(capture.aac) {
+        AacInfo info;std::vector<std::vector<uint8_t>> packets;std::string error;
+        assert(ReadSpac(bytes,info,packets,error));assert(MakeAacM4a(info,packets,{},container,error));
+    } else container=bytes;
+    Write(output,container);
+    std::printf("PASS real shared capture: codec=%u input=%zu saved=%zu duration=%.6f\n",
+        unsigned(capture.Encoding().codec),source.size(),container.size(),capture.Duration());
+}
 void RealSample(const std::wstring& input,const std::wstring& output) {
     const auto source=Read(input);AacInfo info;std::vector<std::vector<uint8_t>> packets;std::string error;
     assert(ReadSpac(source,info,packets,error));Tags tags;
+    const auto captured=Captured(source);
+    assert(ValidateFinalCapture(*captured)==FinalCaptureValidation::Valid);
+    assert(captured->spac.info.total_samples==info.total_samples&&captured->spac.info.config==info.config);
     tags.fields={{"TITLE","Native AAC sample"},{"HISTORY_CAPTURE","native compressed SpAC AAC packets"},{"HISTORY_COMPLETE_LISTEN","1"}};
     std::vector<uint8_t> m4a;assert(MakeAacM4a(info,packets,tags,m4a,error));
     AacFile inspected;assert(InspectAacM4a(m4a.data(),m4a.size(),inspected)&&inspected.complete);
@@ -230,11 +436,37 @@ void EnrichTags(const Media&,Tags& tags) {
     tags.fields.emplace_back("FLOGGFY_ARTWORK_SOURCE","spotify-client");tags.cover=artwork_fixture::png();tags.mime="image/png";
 }
 }
+// Run the real worker exit path with an unrelated MinHook target enabled.
+void TestWorkerShutdownLeavesOtherHooksEnabled(bool discovered) {
+    auto* target=VirtualAlloc(nullptr,4096,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE);
+    assert(target);
+    const unsigned char code[]={0xb8,1,0,0,0,0xc3}; // mov eax,1; ret
+    std::memcpy(target,code,sizeof(code));
+    assert(FlushInstructionCache(GetCurrentProcess(),target,sizeof(code)));
+    unsigned char* replacement=static_cast<unsigned char*>(target)+32;
+    std::memcpy(replacement,code,sizeof(code));
+    assert(FlushInstructionCache(GetCurrentProcess(),replacement,sizeof(code)));
+    assert(MH_Initialize()==MH_OK);
+    assert(MH_CreateHook(target,replacement,nullptr)==MH_OK&&MH_EnableHook(target)==MH_OK);
+    auto* owned=replacement+32;
+    if(discovered) {
+        std::memcpy(owned,code,sizeof(code));
+        assert(FlushInstructionCache(GetCurrentProcess(),owned,sizeof(code)));
+        assert(MH_CreateHook(owned,replacement,nullptr)==MH_OK&&MH_EnableHook(owned)==MH_OK);
+        decoded_sink_target=target;
+        history::ExclusiveSrw lock(audio_hook_lock);
+        installed_audio_hooks[0]=owned;
+    }
+    assert(!workers_running.load()&&Worker(nullptr)==0);
+    decoded_sink_target=nullptr;
+    assert(MH_EnableHook(target)==MH_ERROR_ENABLED);
+    if(discovered)assert(MH_DisableHook(owned)==MH_ERROR_DISABLED);
+    assert(MH_Uninitialize()==MH_OK&&VirtualFree(target,0,MEM_RELEASE));
+}
 int wmain(int argc,wchar_t** argv) {
+    TestWorkerShutdownLeavesOtherHooksEnabled(false);
+    TestWorkerShutdownLeavesOtherHooksEnabled(true);
     assert(RunSpacStreamTests()==0&&RunAacContainerTests()==0&&RunMediaSnapshotTests()==0);
-    original_aac_initialize=NativeInitialize;original_aac_push=NativePush;original_aac_destroy=NativeDestroy;
-    assert(!Settings{}.aac&&!AACEnabled());uint64_t status[2]={9,9};
-    assert(AacPushHook(nullptr,status,nullptr)==status&&native_push_calls==1&&count==0); // Disabled: no input read or event.
     wchar_t executable[32768];assert(GetModuleFileNameW(nullptr,executable,32768));
     const std::wstring exe(executable);const auto directory=exe.substr(0,exe.find_last_of(L'\\'));
     const auto ini=directory+L"\\SpotifyHistory.ini",root=directory+L"\\Music";
@@ -243,46 +475,27 @@ int wmain(int argc,wchar_t** argv) {
     assert(WritePrivateProfileStringW(L"To Disk",L"Log",L"0",ini.c_str()));
     assert(WritePrivateProfileStringW(L"To Disk",L"Save Location",root.c_str(),ini.c_str()));
     InitSettings(nullptr);assert(!GetSettings().aac&&!AACEnabled());
-    // Prepared hooks must remain transparent while the default AAC=0 is active,
-    // even before any capture queue is allocated. The borrowed pointer must not
-    // be inspected by the disabled detour.
-    const auto initializes=native_initialize_calls,destroys=native_destroy_calls,pushes=native_push_calls;
-    auto* context=reinterpret_cast<void*>(0x1234);
-    assert(AacInitializeHook(context,false)==context);
-    assert(AacPushHook(context,status,reinterpret_cast<const AacView*>(1))==status);
-    assert(AacDestroyHook(context,0)==context);
-    assert(native_initialize_calls==initializes+1&&native_destroy_calls==destroys+1&&native_push_calls==pushes+1);
-    assert(count==0&&queue==nullptr);
     const auto initial_epoch=CaptureEpoch();
     assert(SetAAC(true)&&GetSettings().aac&&AACEnabled()&&CaptureEpoch()==initial_epoch+1);
     assert(SetDownloads(false)&&!AACEnabled());assert(SetDownloads(true)&&AACEnabled());
     assert(FlushSettings(5000)&&GetPrivateProfileIntW(L"To Disk",L"AAC",9,ini.c_str())==1);
     queue=static_cast<Slot*>(HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(Slot)*capacity));assert(queue);
     event=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(event);
+    if(argc==4&&!std::wcscmp(argv[1],L"--universal")) {
+        RealUniversalSample(argv[2],argv[3]);assert(FlushSettings(5000));return 0;
+    }
+    TestUniversalCapture();
     TestPipeline(root);
     // Disable and re-enable using the real menu setter. No hook replacement or
     // restart occurs; a fresh stream follows the same capture/parser pipeline.
     assert(SetAAC(false)&&!AACEnabled());
-    assert(count==0);const auto disabled_epoch=CaptureEpoch();
-    assert(AacInitializeHook(context,false)==context);
-    assert(AacPushHook(context,status,reinterpret_cast<const AacView*>(1))==status);
-    assert(AacDestroyHook(context,0)==context&&count==0);
+    const auto disabled_epoch=CaptureEpoch();
+    const auto source=spac_fixture::stream(29,true);
+    assert(!CaptureAac(source,disabled_epoch));
     assert(SetAAC(true)&&AACEnabled()&&CaptureEpoch()==disabled_epoch+1);
-    const auto resumed=Captured(spac_fixture::stream(29,true));
+    assert(!CaptureAac(source,disabled_epoch)); // Ignore events from a different capture epoch.
+    const auto resumed=Captured(source);
     assert(ValidateFinalCapture(*resumed)==FinalCaptureValidation::Valid&&count==0);
-    // Invalid native status, partial/oversized feeds, and epoch changes cannot
-    // generate a ready recording. Integrity checks remain in the core cases.
-    CaptureBuffers buffers;PlaybackQualityTracker quality;Slot begin{};
-    begin.context=99;begin.kind=AudioEventKind::AacBegin;begin.capture=true;begin.epoch=CaptureEpoch();begin.time=Now();
-    ProcessCaptureEvent(begin,buffers,quality,false,true,CaptureEpoch()+1);assert(buffers.active.empty());
-    ProcessCaptureEvent(begin,buffers,quality,false,true,CaptureEpoch());assert(buffers.active.size()==1);
-    native_reject=true;
-    AacView rejected{reinterpret_cast<const uint8_t*>("SpAC"),4};uint64_t failed_status[2]={0,0};
-    assert(AacPushHook(reinterpret_cast<void*>(99),failed_status,&rejected)==failed_status&&failed_status[0]==7);
-    Slot observed;while(Pop(observed))ProcessCaptureEvent(observed,buffers,quality,false,true,CaptureEpoch());
-    assert(buffers.active.empty()&&buffers.ready.empty());native_reject=false;
-    begin.kind=AudioEventKind::AacBegin;ProcessCaptureEvent(begin,buffers,quality,false,true,CaptureEpoch());
-    begin.kind=AudioEventKind::AacDestroy;ProcessCaptureEvent(begin,buffers,quality,false,true,CaptureEpoch());assert(buffers.active.empty()&&buffers.ready.empty());
     if(argc>=3)RealSample(argv[1],argv[2]);else assert(argc==1);
     if(argc==4) {
         // Map the supplied client for static capability discovery only. No
@@ -291,18 +504,13 @@ int wmain(int argc,wchar_t** argv) {
         const auto base=reinterpret_cast<const uint8_t*>(client);
         const auto dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
         const auto nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);
-        spotify::AacHookTargets targets;
-        assert(spotify::DiscoverAacHookTargets(base,nt->OptionalHeader.SizeOfImage,targets)==spotify::DiscoveryResult::Found);
-        assert(targets.initialize&&targets.push&&targets.destroy);
-        spotify::HookTargets existing;
-        assert(spotify::DiscoverHookTargets(base,nt->OptionalHeader.SizeOfImage,existing)==spotify::DiscoveryResult::Found);
+        spotify::DecodedOutputTarget target{};
+        assert(spotify::DiscoverDecodedOutputTarget(base,nt->OptionalHeader.SizeOfImage,target)==spotify::DiscoveryResult::Found);
+        assert(target.rva&&target.caller_rva&&target.decoder_offset>0);
         FreeLibrary(client);
     } else assert(argc==1||argc==3);
-    spotify::AacHookTargets invalid{1,2,3};const uint8_t bad_image[4]={};
-    assert(spotify::DiscoverAacHookTargets(bad_image,sizeof(bad_image),invalid)==spotify::DiscoveryResult::InvalidImage);
-    assert(!invalid.initialize&&!invalid.push&&!invalid.destroy);
     CloseHandle(event);event=nullptr;HeapFree(GetProcessHeap(),0,queue);queue=nullptr;
     assert(FlushSettings(5000));
-    puts("PASS: AAC defaults off and toggles live without disabled buffering; hooks preserve native ABI; complete AAC publishes atomically as M4A; duplicate/preferred-file retention, identity collisions and metadata-only opt-out work");
+    puts("PASS: AAC defaults off and toggles live without publishing disabled audio; hooks preserve native ABI; complete AAC publishes atomically as M4A; duplicate/preferred-file retention, identity collisions and metadata-only opt-out work");
     return 0;
 }

@@ -52,9 +52,8 @@ static void Exercise(const std::vector<uint8_t>& bytes,std::mt19937_64& rng) {
     ClientPlaybackRecord playback;ClientTransition transition;std::string error;
     const std::string text(bytes.begin(),bytes.end());
     ParseClientPlayback(text,playback,error);ParseClientTransition(text,transition);
-    spotify::DecodedOutputTarget target;spotify::HookTargets targets;
+    spotify::DecodedOutputTarget target;
     spotify::DiscoverDecodedOutputTarget(bytes.data(),bytes.size(),target);
-    spotify::DiscoverHookTargets(bytes.data(),bytes.size(),targets);
 }
 int main(int argc,char** argv) {
     const unsigned iterations=argc>1?unsigned(std::stoul(argv[1])):20000;

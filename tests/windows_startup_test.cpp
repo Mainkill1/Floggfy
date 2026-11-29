@@ -24,6 +24,14 @@ int wmain(int argc,wchar_t** argv) {
   assert(argc==2);std::wstring folder=argv[1],exe=folder+L"\\Spotify.exe",dll=folder+L"\\Floggfy.dll",ini=folder+L"\\SpotifyHistory.ini";
   PROCESS_INFORMATION process{};std::wstring error;
   auto command=L"\""+exe+L"\"";STARTUPINFOW info{};info.cb=sizeof(info);
+  // A protected child that intentionally terminates must not be mistaken for
+  // a ten-second readiness timeout (the GUI suppresses the empty error).
+  HANDLE probe_ready=CreateEventW(nullptr,TRUE,FALSE,nullptr);assert(probe_ready);
+  PROCESS_INFORMATION exiting{};std::wstring exit_command=L"cmd.exe /d /c exit 7";
+  assert(CreateProcessW(nullptr,exit_command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,
+      nullptr,nullptr,&info,&exiting));
+  assert(startup::WaitForStartup(probe_ready,exiting.hProcess,10000)==startup::StartupWait::Exited);
+  CloseHandle(exiting.hThread);CloseHandle(exiting.hProcess);CloseHandle(probe_ready);
   // The issue's normal startup skips the adjacent DLL.
   assert(CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,folder.c_str(),&info,&process));
   assert(WaitForSingleObject(process.hProcess,10000)==WAIT_OBJECT_0);
@@ -54,9 +62,26 @@ int wmain(int argc,wchar_t** argv) {
   command=L"\""+exe+L"\" --load-local-version";
   assert(CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,folder.c_str(),&info,&process));
   assert(WaitForSingleObject(process.hProcess,15000)==WAIT_OBJECT_0);
-  assert(GetExitCodeProcess(process.hProcess,&code) && code==0);
+  assert(GetExitCodeProcess(process.hProcess,&code));
+  if(code)std::fprintf(stderr,"automatic child coverage exit=%lu\n",code);
+  assert(code==0);
   CloseHandle(process.hThread);CloseHandle(process.hProcess);
   assert(SetEnvironmentVariableW(L"FLOGGFY_STARTUP_VERSION_CHILD_TEST",nullptr));
+  // Update protection is process-local. Automatic version.dll installs must
+  // therefore carry the proxy into Spotify helpers even when the general
+  // helper preference remains at its default launcher-only mode.
+  assert(WritePrivateProfileStringW(L"Misc",L"HookAllSubProcesses",L"1",ini.c_str()));
+  assert(WritePrivateProfileStringW(L"Misc",L"BlockUpdates",L"1",ini.c_str()));
+  assert(SetEnvironmentVariableW(L"FLOGGFY_STARTUP_VERSION_CHILD_TEST",L"1"));
+  command=L"\""+exe+L"\" --load-local-version";
+  assert(CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,folder.c_str(),&info,&process));
+  assert(WaitForSingleObject(process.hProcess,15000)==WAIT_OBJECT_0);
+  assert(GetExitCodeProcess(process.hProcess,&code));
+  if(code)std::fprintf(stderr,"automatic update-protected child coverage exit=%lu\n",code);
+  assert(code==0);
+  CloseHandle(process.hThread);CloseHandle(process.hProcess);
+  assert(SetEnvironmentVariableW(L"FLOGGFY_STARTUP_VERSION_CHILD_TEST",nullptr));
+  assert(WritePrivateProfileStringW(L"Misc",L"BlockUpdates",L"0",ini.c_str()));
   assert(WritePrivateProfileStringW(L"Misc",L"HookAllSubProcesses",L"1",ini.c_str()));
   assert(SetEnvironmentVariableW(L"FLOGGFY_STARTUP_VERSION_CHILD_DISABLED_TEST",L"1"));
   command=L"\""+exe+L"\" --load-local-version";
@@ -66,6 +91,15 @@ int wmain(int argc,wchar_t** argv) {
   CloseHandle(process.hThread);CloseHandle(process.hProcess);
   assert(SetEnvironmentVariableW(L"FLOGGFY_STARTUP_VERSION_CHILD_DISABLED_TEST",nullptr));
   assert(DeleteFileW(second_proxy.c_str()));
+  // Blocking is default-on. Readiness now means the pre-entry loader gate is
+  // configured; waiting for Spotify.dll here would deadlock because this host
+  // can only load it after its suspended entry thread resumes.
+  assert(WritePrivateProfileStringW(L"Misc",L"BlockUpdates",L"1",ini.c_str()));
+  if(!startup::Launch(folder,process,error))std::fwprintf(stderr,L"%ls\n",error.c_str());
+  assert(process.hProcess&&WaitForSingleObject(process.hProcess,10000)==WAIT_OBJECT_0);
+  assert(GetExitCodeProcess(process.hProcess,&code)&&code==0);
+  CloseHandle(process.hThread);CloseHandle(process.hProcess);
+  assert(WritePrivateProfileStringW(L"Misc",L"BlockUpdates",L"0",ini.c_str()));
   // The fallback loads it before the host entry point and detaches its debugger.
   assert(SetEnvironmentVariableW(L"FLOGGFY_STARTUP_CHILD_TEST",L"1"));
   if(!startup::Launch(folder,process,error))std::fwprintf(stderr,L"%ls\n",error.c_str());
