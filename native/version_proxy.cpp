@@ -29,6 +29,7 @@
 #include "tooling/network_kill_switch.h"
 #include "tooling/legacy_update_acl.h"
 #include "tooling/update_blocker.h"
+#include "tooling/spotify_dll_preload.h"
 #include "tooling/update_startup_gate.h"
 
 // Spotify-local proxy. All version APIs go to the original System32 DLL.
@@ -450,6 +451,7 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
         Log(startup_settings.block_updates ? "BlockUpdates=1; update hooks pending Spotify.dll" :
                                              "BlockUpdates=0; update hooks will remain pass-through");
     }
+    updates::ConfigureSpotifyDllPreload(startup_settings.block_updates);
     if(!network::Initialize(proxy_module,true,startup_settings.network_kill_switch))
         history::LogEvent(history::LogKind::Warning,"warning","Network Kill Switch hooks unavailable; network blocking is not active in this process.");
     else
@@ -541,6 +543,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);
         proxy_module = instance;
+        updates::InstallSpotifyDllPreload(instance);
         HANDLE thread = CreateThread(nullptr, 0, StartupMonitor, nullptr, 0, nullptr);
         if (thread) CloseHandle(thread);
     }

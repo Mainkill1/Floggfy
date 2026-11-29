@@ -37,6 +37,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto proxy = LoadLibraryExW((folder + L"version.dll").c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!proxy) return 12;
+    if (!LoadLibraryW(L"kernel32.dll")) return 15;
 
     const auto spotify = LoadLibraryW((folder + L"Spotify.dll").c_str());
     if (!spotify) return 13;
@@ -47,11 +48,15 @@ int wmain(int argc, wchar_t** argv) {
     if (!download || !count) return 14;
     download(reinterpret_cast<void*>(1), reinterpret_cast<void*>(2),
              reinterpret_cast<void*>(3), reinterpret_cast<void*>(4));
+    const auto repeated = LoadLibraryW((folder + L"Spotify.dll").c_str());
+    if (repeated != spotify) return 16;
+    download(reinterpret_cast<void*>(1), reinterpret_cast<void*>(2),
+             reinterpret_cast<void*>(3), reinterpret_cast<void*>(4));
 
     const bool expect_blocked = !HasArgument(argc, argv, L"--disabled");
     const auto calls = count();
     if (expect_blocked && calls != 0) return 20;
-    if (!expect_blocked && calls != 1) return 21;
+    if (!expect_blocked && calls != 2) return 21;
     return 0;
 }
 

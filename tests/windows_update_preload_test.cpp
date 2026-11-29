@@ -40,14 +40,16 @@ bool Expect(const char* scenario, DWORD actual, DWORD expected) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 2) return 2;
+    if (argc < 2 || argc > 3) return 2;
     const std::wstring folder = argv[1];
+    const bool main_only = argc == 3 && !_wcsicmp(argv[2], L"--main-only");
     const auto ini = folder + L"\\SpotifyHistory.ini";
     bool ok = true;
 
     if (!InstallFixture(folder, L"\\Spotify-good.dll")) return 3;
     if (!WritePrivateProfileStringW(L"Misc", L"BlockUpdates", L"1", ini.c_str())) return 4;
-    ok = Expect("helper immediate load", Run(folder, L"--type=renderer --helper"), 0) && ok;
+    if (!main_only)
+        ok = Expect("helper immediate load", Run(folder, L"--type=renderer --helper"), 0) && ok;
     ok = Expect("main immediate load", Run(folder, L"--main"), 0) && ok;
 
     if (!WritePrivateProfileStringW(L"Misc", L"BlockUpdates", L"0", ini.c_str())) return 5;
