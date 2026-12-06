@@ -46,14 +46,21 @@ inline bool MigrateLegacyDiagnostics(const std::wstring& library_root,const std:
     std::filesystem::create_directories(data_root,error);
     if(error)return false;
     bool complete=true;
-    for(const auto* name:{L"Floggfy.log",L"Floggfy-diagnostics.log",L"Floggfy-networking.log",
-                         L"Floggfy-hook-diagnostics.log",L"Floggfy-telemetry.log",L"DumpStreams"}) {
+    struct Diagnostic {const wchar_t* name;bool directory;};
+    constexpr Diagnostic diagnostics[]={
+        {L"Floggfy.log",false},{L"Floggfy-diagnostics.log",false},{L"Floggfy-networking.log",false},
+        {L"Floggfy-hook-diagnostics.log",false},{L"Floggfy-telemetry.log",false},{L"DumpStreams",true}
+    };
+    for(const auto& [name,directory]:diagnostics) {
         const auto source=std::filesystem::path(library_root)/name;
         const auto destination=std::filesystem::path(data_root)/name;
         if(source==destination)continue;
         const auto attributes=GetFileAttributesW(WindowsPath(source.wstring()).c_str());
         if(attributes==INVALID_FILE_ATTRIBUTES){if(!win32::PathMissing(GetLastError()))complete=false;continue;}
-        if(attributes&FILE_ATTRIBUTE_REPARSE_POINT){complete=false;continue;}
+        if((attributes&FILE_ATTRIBUTE_REPARSE_POINT)||bool(attributes&FILE_ATTRIBUTE_DIRECTORY)!=directory) {
+            complete=false;
+            continue;
+        }
         if(!MoveFileExW(WindowsPath(source.wstring()).c_str(),WindowsPath(destination.wstring()).c_str(),
                         MOVEFILE_COPY_ALLOWED|MOVEFILE_WRITE_THROUGH))complete=false;
     }

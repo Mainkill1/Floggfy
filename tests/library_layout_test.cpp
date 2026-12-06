@@ -16,6 +16,21 @@ int main() {
           "artist album layout without year or filename timestamp");
     check(OutputPath(L"C:\\Users\\TestUser\\Music",c,L".ogg",true)==L"C:\\Users\\TestUser\\Music\\Artists\\Test-Artist\\Test Album\\Test Track.ogg","default Music folder avoids duplicate Music directory");
     check(OutputPath(L"D:\\Media\\",c,L".ogg")==L"D:\\Media\\Music\\Artists\\Test-Artist\\Test Album\\Test Track.ogg","custom Media root retains hierarchy");
+    const std::wstring long_prefix(99,L'A');
+    auto legacy=c;
+    legacy.album=long_prefix+L". Album";
+    legacy.title=long_prefix+L" Track";
+    check(OutputPath(L"D:\\Media",legacy,L".ogg")==L"D:\\Media\\Music\\Artists\\Test-Artist\\"+
+          long_prefix+L".\\"+long_prefix+L" .ogg",
+          "organized layout finds 1.4.2 names with punctuation at the truncation boundary");
+    legacy.music_layout=MusicLayout::Custom;
+    legacy.path_template=L"{Album}/{Title}";
+    check(RelativePath(legacy,L".ogg")==long_prefix+L"\\"+long_prefix+L".ogg",
+          "custom templates trim punctuation exposed by truncation");
+    legacy.kind=MediaKind::Podcast;
+    legacy.show=c.album;
+    check(RelativePath(legacy,L".mp3")==L"Podcasts\\Test Album\\"+long_prefix+L" .mp3",
+          "podcasts keep 1.4.2 truncated filenames when custom music templates are enabled");
     c.spotify_uri="spotify:track:0000000000000000000001";
     check(DuplicateOutputPath(L"C:\\Users\\TestUser\\Music",c,L".ogg",true)==
           L"C:\\Users\\TestUser\\Music\\Duplicates\\Artists\\Test-Artist\\Test Album\\Test Track [t-0000000001].ogg",

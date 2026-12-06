@@ -290,6 +290,13 @@ int main() {
     assert(std::strcmp(reinterpret_cast<const char*>(sqlite3_column_text(evidence,0)),"preserved")==0);
     sqlite3_finalize(evidence);sqlite3_close(migrated_connection);
 
+    // A stale legacy path must not prevent opening an already migrated catalog.
+    Configure(other.wstring(),true);
+    assert(Query().empty());
+    fs::create_directory(migrated/L"Floggfy-marked.db");
+    Configure(migrated.wstring(),true);
+    assert(Query()==early);
+
     // A live WAL database must be backed up through SQLite, never copied as
     // a bare .db or split from its sidecars. Keep the source open during migration.
     Configure(other.wstring(),true);

@@ -130,9 +130,24 @@ int wmain(int argc,wchar_t** argv) {
     assert(locked!=INVALID_HANDLE_VALUE);
     assert(!WritePlaylistExport(good.snapshot,options,result,error));CloseHandle(locked);
     assert(Read(result.path)==content);
+    const auto saved_path=result.path;
     assert(!WritePlaylistExport(good.snapshot,options,result,error,[](void*){return false;},nullptr));
-    assert(Read(result.path)==content);
+    assert(Read(saved_path)==content);
     for(const auto& entry:fs::directory_iterator(root/L"PlayLists"))assert(entry.path().extension()==L".m3u8");
+    // A broken file at the expected name is not an existing recording.
+    Write(root/L"Song A.flac", "truncated audio");
+    options.missing_tracks=PlaylistMissingTracks::LocalOnly;
+    assert(WritePlaylistExport(good.snapshot,options,result,error));
+    assert(result.local==2&&result.missing==1);
+    fs::remove(root/L"Song A.flac");
+    options.missing_tracks=PlaylistMissingTracks::FuturePaths;
+    // A cancelled export must not create a folder in the old save location.
+    auto cancelled_options=options;
+    const auto cancelled_root=root/L"Cancelled export";
+    fs::create_directory(cancelled_root);
+    cancelled_options.root=cancelled_root.native();
+    assert(!WritePlaylistExport(good.snapshot,cancelled_options,result,error,[](void*){return false;},nullptr));
+    assert(!fs::exists(cancelled_root/L"PlayLists"));
     // All layout presets generate future local paths using the production builder.
     for(const auto layout:{MusicLayout::Organized,MusicLayout::ArtistAlbum,MusicLayout::FlatArtist}) {
         options.layout=layout;assert(WritePlaylistExport(good.snapshot,options,result,error));

@@ -144,3 +144,15 @@ test("native playlist pages may report zero offset while returning the requested
     assert.match(f.messages.join("\n"),/11\|item\|502\|/);
     assert.match(f.messages.join("\n"),/11\|end/);
 });
+test("checks for changes when the service caps page size below the requested limit", async () => {
+    const items = [track("A"), track("B"), track("C")];
+    const f = fixture(items);
+    let reads = 0;
+    f.api.getContents = async (id, {offset}) => {
+        if (++reads === 2) items.unshift(items.pop());
+        return {offset, limit: 2, totalLength: items.length, items: items.slice(offset, offset + 2)};
+    };
+    await f.window.__floggfyExportPlayingPlaylist(13);
+    assert.match(f.messages.join("\n"), /13\|error\|/);
+    assert.doesNotMatch(f.messages.join("\n"), /13\|begin\|/);
+});

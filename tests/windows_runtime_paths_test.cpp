@@ -53,5 +53,12 @@ int main() {
     Write(music/L"Floggfy.log","collision evidence");
     assert(!history::MigrateLegacyDiagnostics(music.wstring(),settings.data_root));
     assert(Read(music/L"Floggfy.log")=="collision evidence");
+    // A user folder named like a log must not be moved into runtime storage.
+    const auto unrelated=music/L"Floggfy-telemetry.log";
+    fs::create_directory(unrelated);
+    Write(unrelated/L"keep.txt","user data");
+    assert(!history::MigrateLegacyDiagnostics(music.wstring(),settings.data_root));
+    assert(Read(unrelated/L"keep.txt")=="user data");
+    assert(!fs::exists(data/L"Floggfy-telemetry.log"));
     assert(history::FlushSettings(5000));
 }

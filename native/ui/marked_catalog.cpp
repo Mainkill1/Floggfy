@@ -4,12 +4,12 @@
 #include "../tooling/async_log.h"
 #include "../tooling/history_settings.h"
 #include "../tooling/windows_handle.h"
+#include "../tooling/windows_file_write.h"
 #include "../media/recording_formats.h"
 #include "../tooling/sqlite.h"
 #include "../tooling/runtime_paths.h"
 #include <algorithm>
 #include <condition_variable>
-#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <iterator>
@@ -196,13 +196,14 @@ enum class Mutation { Unchanged, Changed, Failed };
 // Run only on the catalog worker. SQLite backup includes committed WAL state;
 // publishing the completed snapshot never replaces an existing destination.
 bool MigrateLegacyCatalog(const fs::path& root,const fs::path& destination) {
+    const auto target=GetFileAttributesW(WindowsPath(destination.native()).c_str());
+    if(target!=INVALID_FILE_ATTRIBUTES)
+        return win32::IsFile(target)&&!(target&FILE_ATTRIBUTE_REPARSE_POINT);
+    if(!win32::PathMissing(GetLastError()))return false;
     const auto source=root/L"Floggfy-marked.db";
     const auto attributes=GetFileAttributesW(WindowsPath(source.wstring()).c_str());
     if(attributes==INVALID_FILE_ATTRIBUTES)return win32::PathMissing(GetLastError());
     if(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))return false;
-    std::error_code error;
-    if(fs::exists(destination,error))return !error;
-    if(error)return false;
     auto staging=destination;
     staging+=L".migration-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
     {
@@ -240,15 +241,8 @@ bool MigrateLegacyCatalog(const fs::path& root,const fs::path& destination) {
     if(!sidecars) {
         win32::Handle exclusive{CreateFileW(WindowsPath(source.wstring()).c_str(),GENERIC_READ|DELETE,0,
                                            nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
-        if(exclusive.value!=INVALID_HANDLE_VALUE) {
-            const auto archive=WindowsPath((destination.parent_path()/L"Legacy-marked.db").wstring());
-            std::vector<unsigned char> bytes(sizeof(FILE_RENAME_INFO)+archive.size()*sizeof(wchar_t));
-            auto* rename=reinterpret_cast<FILE_RENAME_INFO*>(bytes.data());
-            rename->ReplaceIfExists=FALSE;rename->RootDirectory=nullptr;
-            rename->FileNameLength=DWORD(archive.size()*sizeof(wchar_t));
-            std::memcpy(rename->FileName,archive.data(),rename->FileNameLength);
-            archived=SetFileInformationByHandle(exclusive.value,FileRenameInfo,rename,DWORD(bytes.size()))!=FALSE;
-        }
+        if(exclusive.value!=INVALID_HANDLE_VALUE)
+            archived=RenameWithoutReplacing(exclusive.value,(destination.parent_path()/L"Legacy-marked.db").wstring());
     }
     if(!archived)Warn("legacy catalog copied; original evidence retained because it could not be safely archived");
     return true;

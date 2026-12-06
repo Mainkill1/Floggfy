@@ -439,6 +439,14 @@ void MusicLayoutFixture(const std::wstring& root,const std::wstring& option,cons
         assert(Publish(*replay,prior,CaptureEpoch())==Publication::AlreadyPresent);
         assert(FixtureBytes(old_path)==preserved&&GetFileAttributesW(WindowsPath(path).c_str())==INVALID_FILE_ATTRIBUTES);
         assert(DeleteFileW(WindowsPath(old_path).c_str()));
+        if(catalog.path_template.find(L"{TrackNumber}")!=std::wstring::npos) {
+            unknown.track=0;
+            const auto unnumbered=OutputPath(root,unknown,L".ogg",false,settings.track_number_in_filename);
+            Write(unnumbered,preserved);
+            const auto enriched_replay=NativeCapture(Codec::Vorbis);
+            assert(Publish(*enriched_replay,prior,CaptureEpoch())==Publication::AlreadyPresent);
+            assert(FixtureBytes(unnumbered)==preserved&&DeleteFileW(WindowsPath(unnumbered).c_str()));
+        }
         auto reuse_duplicate=[&](const Media& duplicate_media) {
             const auto current=CatalogFor(duplicate_media,settings.music_layout,settings.music_path_template);
             auto missing_year=current;missing_year.year=0;
@@ -498,6 +506,20 @@ void MusicLayoutFixture(const std::wstring& root,const std::wstring& option,cons
     assert(ReadRecording(path,saved)&&saved.complete&&saved.owned&&MatchesRecording(saved,catalog));
     assert(saved.quality.codec==Codec::Vorbis && saved.quality.bitrate==96000);
 
+    std::wstring external_path;
+    std::vector<uint8_t> external_bytes;
+    if(flat) {
+        external_path=path.substr(0,number_at)+L"3. "+path.substr(number_at);
+        auto id=recording_fixture::identification();
+        constexpr unsigned bitrate=160000;
+        for(unsigned i=0;i<4;++i)id[20+i]=uint8_t(bitrate>>(i*8));
+        Tags tags;tags.fields={{"DESCRIPTION","https://open.spotify.com/track/"+catalog.spotify_uri.substr(14)}};
+        std::string error;
+        assert(TagOgg(recording_fixture::ogg_headers(id,recording_fixture::setup()),tags,external_bytes,error));
+        Write(external_path,external_bytes);
+        RecordingFile legacy;
+        assert(ReadRecording(external_path,legacy)&&legacy.complete&&!legacy.owned&&legacy.quality.bitrate==bitrate);
+    }
     const auto high=NativeCapture(Codec::Vorbis,320000);
     assert(Publish(*high,heard,CaptureEpoch())==Publication::Saved);
     assert(ReadRecording(path,saved)&&saved.complete&&saved.owned&&MatchesRecording(saved,catalog));
@@ -511,6 +533,10 @@ void MusicLayoutFixture(const std::wstring& root,const std::wstring& option,cons
     const auto flac_path=path.substr(0,path.size()-4)+L".flac";
     assert(ReadRecording(flac_path,saved)&&saved.complete&&saved.owned&&MatchesRecording(saved,catalog));
     assert(saved.quality.codec==Codec::Flac && GetFileAttributesW(WindowsPath(path).c_str())==INVALID_FILE_ATTRIBUTES);
+    if(!external_path.empty()) {
+        assert(FixtureBytes(external_path)==external_bytes);
+        assert(DeleteFileW(WindowsPath(external_path).c_str()));
+    }
     assert(DeleteFileW(WindowsPath(flac_path).c_str()));
     assert(DeleteFileW(settings_path.c_str()));
 }

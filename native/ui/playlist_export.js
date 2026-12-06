@@ -80,6 +80,7 @@
                 if(!snapshot&&!compatible(api))throw Error("The complete playlist service is unavailable.");
                 const rows = [], identities = [],occurrences=new Set();
                 let total;
+                let pagesRead = 0;
                 const consume=items=>{
                     for (const row of items) {
                         const item = itemOf(row);
@@ -105,6 +106,7 @@
                 }else do {
                     const offset = rows.length;
                     const page = await api.getContents(uri, {offset, limit: 250});
+                    ++pagesRead;
                     const length = own(page, "totalLength"), items = own(page, "items");
                     if (!Number.isSafeInteger(length) || length < 0 || length > 10000 ||
                         (total !== undefined && total !== length) || !Array.isArray(items) || items.length !== expectedPageSize(page,offset,length) ||
@@ -115,7 +117,7 @@
                 } while (rows.length < total);
                 // Pagination without a stable revision can mix two versions
                 // of a playlist. Verify occurrence order before publishing.
-                if (!snapshot&&total > 250) for (let offset = 0; offset < total;) {
+                if (pagesRead > 1) for (let offset = 0; offset < total;) {
                     const page = await api.getContents(uri, {offset, limit: 250});
                     const items = own(page, "items");
                     if (own(page, "totalLength") !== total || !Array.isArray(items) || !items.length || items.length !== expectedPageSize(page,offset,total) ||

@@ -4,6 +4,8 @@ cd -- "$(dirname -- "$0")/../.."
 source tests/runners/windows-common.sh
 bash tests/runners/test-playlist-export.sh
 bash tests/runners/test-hook-alert.sh
+bash tests/runners/test-runtime-paths.sh
+bash tests/runners/test-marked-catalog.sh
 bash build-artwork-codecs.sh x86_64-w64-mingw32-gcc ar build/artwork-codecs-windows
 # Run from WSL. Use Windows TEMP unless a destination is explicitly supplied.
 if [[ $# -gt 0 ]]; then

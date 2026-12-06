@@ -82,6 +82,7 @@ bool Excluded(const fs::path& path) {
 bool Scan(const fs::path& root,const std::unordered_set<std::string>& wanted,
           std::unordered_map<std::string,fs::path>& found,std::wstring& error,
           PlaylistExportPermit permit=nullptr,void* context=nullptr) {
+    if(wanted.empty())return true;
     std::error_code ec;
     fs::recursive_directory_iterator iterator(root,ec),end;
     size_t count=0;
@@ -175,13 +176,14 @@ bool WritePlaylistExport(const PlaylistSnapshot& snapshot,const PlaylistExportOp
         const auto root=fs::path(options.root).lexically_normal();
         if(!ValidSpotifyUri(snapshot.uri,"spotify:playlist:")||snapshot.tracks.size()>10000||
            !root.is_absolute()||!PlainDirectory(root)) {error=L"The playlist or save location is unavailable.";return false;}
+        if(permit&&!permit(context)){error=L"The save location changed.";return false;}
         const auto directory=root/L"PlayLists";
         if(!EnsureDirectory(directory.native())||!PlainDirectory(directory)) {error=L"Cannot create the PlayLists folder.";return false;}
         std::unordered_set<std::string> wanted;
         for(size_t index=0;index<snapshot.tracks.size();++index)
             if(options.include_unavailable||!snapshot.unavailable.count(index))wanted.insert(snapshot.tracks[index].spotify_uri);
         std::unordered_map<std::string,fs::path> found;
-        if(!Scan(root,wanted,found,error))return false;
+        if(!Scan(root,wanted,found,error,permit,context))return false;
         Catalog filename;filename.music_layout=MusicLayout::Flat;
         filename.title=snapshot.name.substr(0,70);
         if(!filename.title.empty()&&filename.title.back()>=0xd800&&filename.title.back()<=0xdbff)filename.title.pop_back();
@@ -205,8 +207,8 @@ bool WritePlaylistExport(const PlaylistSnapshot& snapshot,const PlaylistExportOp
                     const fs::path candidate=OutputPath(root.native(),item,format.extension,options.music_folder,options.track_numbers);
                     if(!PlainFile(candidate))continue;
                     MarkedRecording recording;std::string detail;
-                    const bool read=ReadMarkedRecording(candidate.native(),recording,detail);
-                    if(read&&!recording.uri.empty()&&recording.uri!=item.spotify_uri)continue;
+                    if(!ReadMarkedRecording(candidate.native(),recording,detail))continue;
+                    if(!recording.uri.empty()&&recording.uri!=item.spotify_uri)continue;
                     path=candidate;break;
                 }
             }

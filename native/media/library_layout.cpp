@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <string_view>
 namespace history {
-static std::wstring Safe(std::wstring s,const wchar_t* fallback) {
+static std::wstring Safe(std::wstring s,const wchar_t* fallback,bool legacy_spelling=false) {
     constexpr std::wstring_view forbidden=L"<>:\"/\\|?*";
     for(wchar_t& c:s) if(c<32 || forbidden.find(c)!=std::wstring_view::npos) c=L'-';
     while(!s.empty() && (s.back()==L'.' || s.back()==L' ')) s.pop_back();
@@ -15,13 +15,19 @@ static std::wstring Safe(std::wstring s,const wchar_t* fallback) {
 #if WCHAR_MAX <= 0xffff
     if(!s.empty()&&s.back()>=0xd800&&s.back()<=0xdbff)s.pop_back();
 #endif
-    while(!s.empty()&&(s.back()==L'.'||s.back()==L' '))s.pop_back();
+    if(!legacy_spelling) {
+        while(!s.empty()&&(s.back()==L'.'||s.back()==L' '))s.pop_back();
+    }
     if(s.empty())s=fallback;
     std::wstring base=s.substr(0,s.find(L'.'));
     for(wchar_t& c:base) c=wchar_t(towupper(c));
     if(base==L"CON" || base==L"PRN" || base==L"AUX" || base==L"NUL" ||
        (base.size()==4 && (base.substr(0,3)==L"COM" || base.substr(0,3)==L"LPT") && base[3]>=L'1' && base[3]<=L'9')) s=L"_"+s;
     return s;
+}
+static bool UsesLegacyComponentSpelling(const Catalog& c) {
+    // Keep the spelling of paths published before the new music layouts.
+    return !IsMusicTrack(c.kind)||UsesOrganizedMusicLayout(c);
 }
 static std::wstring NumberToken(unsigned number) {
     auto value=std::to_wstring(number);
@@ -56,8 +62,9 @@ static std::wstring RelativeDirectory(const Catalog& c) {
         return slash==path.npos?std::wstring{}:path.substr(0,slash+1);
     }
     std::wstring path;
+    const bool legacy_spelling=UsesLegacyComponentSpelling(c);
     auto component=[&](const std::wstring& value,const wchar_t* fallback) {
-        path+=Safe(value,fallback);
+        path+=Safe(value,fallback,legacy_spelling);
         path+=L'\\';
     };
     const auto& folder_artist=c.folder_artist.empty()?c.artist:c.folder_artist;
@@ -97,7 +104,7 @@ static std::wstring TrackStem(const Catalog& item) {
     if(HasMusicPathTemplate(item)) {
         const auto path=TemplatePath(item);return path.substr(path.find_last_of(L'\\')+1);
     }
-    const auto title=Safe(item.title,L"Untitled");
+    const auto title=Safe(item.title,L"Untitled",UsesLegacyComponentSpelling(item));
     if(item.music_layout!=MusicLayout::FlatArtist || !UsesFlatMusicLayout(item))return title;
     const auto& artist=item.folder_artist.empty()?item.artist:item.folder_artist;
     auto prefix=Safe(artist,L"Unknown Artist");
