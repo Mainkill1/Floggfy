@@ -545,12 +545,15 @@ existing show-based layout.
 
 While playing a playlist, choose **To Disk → Playlist Extractor → Extract Playing Playlist**.
 The playlist is read in full and exported in its original order, including repeated
-tracks that meet the selected settings, to `Save Location\PlayLists\Name [playlist ID].m3u8`. It uses the playing
+tracks that meet the selected settings, to `Save Location\PlayLists\Name.m3u8`. It uses the playing
 context, even when a different page is open. It does not change playback or
 download audio.
 
-The UTF-8 file contains relative paths and `EXTINF` titles and durations. Tagged
-recordings are found throughout the local library, including prior layouts.
+Exports with the same sanitized name replace the same file. The header stores
+the playlist URI in `#FLOGGFY-PLAYLIST:` and the UTC save date in
+`#FLOGGFY-SAVED:`. The UTF-8 file contains relative paths and `EXTINF` titles
+and durations. Recordings are resolved through the Saved database, including
+indexed paths from prior layouts.
 By default, only existing local files are included. The **Missing Tracks** menu
 and `[Playlist] MissingTracks` setting offer `0` for local files only (default),
 `1` for expected future file paths, or `2` for Spotify URI entries when no local
@@ -566,25 +569,28 @@ enabled, then Ogg, then AAC, otherwise MP3. Those entries become usable when
 the matching files are saved. Each entry stores its track or episode URI in a
 `#FLOGGFY-URI:` comment; ordinary M3U players ignore these comments. A successful
 full Saved database rebuild refreshes generated playlists against existing
-recording headers, preferring FLAC, Ogg, AAC, then MP3. It preserves order,
+indexed recordings, preferring FLAC, Ogg, AAC, then MP3. It preserves order,
 duplicates, labels, durations, unknown comments and unresolved paths. Cancelled
 or incomplete rebuilds do not refresh playlists. Older exports without URI
 comments need to be exported again. The completion message reports local and
 missing entries.
 
 Choose **To Disk → Playlist Extractor → Rebuild Playlists** to refresh existing exports
-directly. It scans the whole save location for embedded Spotify URIs and
-updates matching paths across folders and formats. This runs in the background,
-works without playback or Saved marking enabled, and reports the number of
-updated playlists. Missing entries remain in place and audio is unchanged.
+from the existing Saved database. After moving or adding music outside
+Floggfy, run **Marked DB Rebuild** to index the library. A successful full scan
+also rebuilds playlist paths. The dedicated playlist rebuild uses those indexed
+locations across folders and formats and reports the number of updated files.
 
-Export works independently of the Saved column and database. It scans recording
-headers without changing audio or tags and excludes `DumpStreams`, `Unmatched`,
-and `PlayLists`. Fetching the full playlist can require a network connection.
+The playing playlist appears beside the song details in **To Disk**, with track
+and local-file counts. Click its name to reveal the saved M3U8 in Explorer.
+Playlist records share the per-library Saved database under `Floggfy` beside
+Spotify. Background workers refresh the menu details from that database.
+Export checks indexed paths and selected-layout filename aliases without
+changing audio or tags. Fetching the full playlist can require a network connection.
 An unavailable playlist service, unsupported item, incomplete reply or changed
 playing context fails the export instead of publishing a partial playlist.
-The current limits are 10,000 playlist entries, 8 MiB of bridge messages and
-250,000 library entries. Refresh is limited to 1,000 entries in PlayLists,
+The current limits are 10,000 playlist entries and 8 MiB of bridge messages.
+Refresh is limited to 1,000 entries in PlayLists,
 8 MiB per playlist and 32 MiB total generated playlist input; reparse points
 are ignored. A failed write preserves the previous M3U8 file. Refresh reads
 local recording headers without fetching Spotify metadata or changing audio.

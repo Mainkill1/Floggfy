@@ -3,6 +3,7 @@
 #include "../native/tooling/windows_path.h"
 #include "../native/tooling/history_settings.h"
 #include "../native/tooling/async_log.h"
+#include "../native/tooling/runtime_paths.h"
 #include "../native/media/metadata_update_windows.h"
 #include "recording_fixture.h"
 #include <windows.h>
@@ -46,9 +47,14 @@ static BOOL WINAPI InterceptFileInfo(HANDLE file,FILE_INFO_BY_HANDLE_CLASS kind,
     }
     return ok;
 }
+static void WINAPI FixedPlaylistTime(LPSYSTEMTIME now) {
+    *now=SYSTEMTIME{2026,12,0,6,12,34,56,0};
+}
+#define GetSystemTime FixedPlaylistTime
 #define MoveFileExW InterceptMove
 #define SetFileInformationByHandle InterceptFileInfo
 #include "../native/ui/playlist_export.cpp"
+#undef GetSystemTime
 #undef MoveFileExW
 #undef SetFileInformationByHandle
 using namespace history;
@@ -86,6 +92,16 @@ FileMetadataUpdate UpdateRecordingMetadata(const std::wstring&,const Tags&,const
 static std::string Read(const fs::path& path) {
     std::ifstream file(path,std::ios::binary);return {std::istreambuf_iterator<char>(file),{}};
 }
+// Fixtures enter the same relative-path index used by the Saved worker.
+static fs::path indexed_root;
+static void IndexRecording(const fs::path& path,const std::string& uri) {
+    const auto db_path=MarkedCatalogPath(current_settings.data_root,indexed_root.native());
+    fs::create_directories(db_path.parent_path());
+    auto db=sqlite::Open(db_path.u8string(),SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE,"win32-longpath");assert(db);
+    assert(sqlite3_exec(db.get(),"CREATE TABLE IF NOT EXISTS marked_files(path TEXT PRIMARY KEY COLLATE NOCASE,uri TEXT NOT NULL,saved_utc TEXT NOT NULL,bytes INTEGER NOT NULL,write_time INTEGER NOT NULL)",nullptr,nullptr,nullptr)==SQLITE_OK);
+    auto statement=sqlite::Prepare(db,"INSERT OR REPLACE INTO marked_files VALUES(?,?,'2026-01-02T03:04:05Z',0,0)");assert(statement);
+    sqlite::Execution row(statement);assert(row.BindText(1,path.lexically_relative(indexed_root).u8string())&&row.BindText(2,uri)&&row.Step()==SQLITE_DONE);
+}
 static void Flac(const fs::path& path,const std::string& uri) {
     auto audio=recording_fixture::fixture();
     std::vector<unsigned char> comments;
@@ -99,7 +115,7 @@ static void Flac(const fs::path& path,const std::string& uri) {
         static_cast<unsigned char>(comments.size()>>8),static_cast<unsigned char>(comments.size())};
     block.insert(block.end(),comments.begin(),comments.end());audio.insert(audio.begin()+42,block.begin(),block.end());
     fs::create_directories(path.parent_path());std::ofstream file(path,std::ios::binary);
-    file.write(reinterpret_cast<const char*>(audio.data()),audio.size());assert(file.good());
+    file.write(reinterpret_cast<const char*>(audio.data()),audio.size());assert(file.good());file.close();IndexRecording(path,uri);
 }
 static void Ogg(const fs::path& path,const std::string& uri,bool soggfy=false) {
     std::vector<unsigned char> comment{3,'v','o','r','b','i','s'};
@@ -114,7 +130,7 @@ static void Ogg(const fs::path& path,const std::string& uri,bool soggfy=false) {
     comment.push_back(1);
     const auto bytes=recording_fixture::ogg_headers(recording_fixture::identification(),recording_fixture::setup(),false,comment);
     fs::create_directories(path.parent_path());std::ofstream out(path,std::ios::binary);
-    out.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());assert(out.good());
+    out.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());assert(out.good());out.close();IndexRecording(path,uri);
 }
 static void Write(const fs::path& path,const std::string& text) {
     std::ofstream out(path,std::ios::binary);out.write(text.data(),text.size());assert(out.good());
@@ -124,9 +140,17 @@ static size_t Occurrences(const std::string& text,const std::string& needle) {
     while((position=text.find(needle,position))!=std::string::npos){++count;position+=needle.size();}
     return count;
 }
+#include "playlist_details_controller_fixture.h"
 int wmain(int argc,wchar_t** argv) {
     assert(argc==2);const fs::path root=argv[1];fs::create_directories(root);
+    indexed_root=root;current_settings.data_root=(root.parent_path()/L"Floggfy").native();
     std::wstring error;
+    const auto legacy_root=root/L"Legacy library";fs::create_directories(legacy_root);
+    const auto legacy_path=legacy_root/L"Floggfy-marked.db";Write(legacy_path,"legacy evidence");
+    PlaylistDetails legacy_detail;
+    assert(!ReadPlaylistDetails(legacy_root.native(),"spotify:playlist:"+std::string(22,'P'),legacy_detail,error));
+    assert(!fs::exists(MarkedCatalogPath(current_settings.data_root,legacy_root.native()))&&Read(legacy_path)=="legacy evidence");
+    fs::remove_all(legacy_root);
     PlaylistExportAssembly assembly(7);
     const auto a=std::string("spotify:track:")+std::string(22,'A');
     const std::wstring prefix=L"7|begin|spotify:playlist:"+std::wstring(22,L'P')+L"|Night%20%2F%20caf%C3%A9|3";
@@ -160,14 +184,77 @@ int wmain(int argc,wchar_t** argv) {
     PlaylistExportResult result;
     assert(WritePlaylistExport(good.snapshot,options,result,error));
     assert(result.local==2&&result.missing==1);
-    const auto content=Read(result.path);
+    auto content=Read(result.path);
+    assert(content.find("#FLOGGFY-PLAYLIST:"+good.snapshot.uri+"\r\n")!=std::string::npos);
+    assert(content.find("#FLOGGFY-SAVED:2026-12-06T12:34:56Z\r\n")!=std::string::npos);
+    PlaylistDetails persisted;
+    assert(ReadPlaylistDetails(options.root,good.snapshot.uri,persisted,error));
+    assert(persisted.saved&&persisted.total==3&&persisted.local==2&&persisted.path==result.path);
+    assert(persisted.name==good.snapshot.name&&ValidMarkedDate(Utf8Text(persisted.saved_utc)));
+    const auto initial_date=persisted.saved_utc;
+    const auto db_path=MarkedCatalogPath(current_settings.data_root,options.root);
+    assert(fs::exists(db_path)&&!fs::exists(root/L"Floggfy-marked.db"));
+    // Snapshot updates reopen SQLite and never create a playlist for an unsaved URI.
+    auto playing=good.snapshot;playing.uri="spotify:playlist:"+std::string(22,'U');playing.name=L"Playing only";
+    assert(UpdatePlaylistDetails(playing,options,persisted,error));
+    assert(!persisted.saved&&persisted.total==3&&persisted.local==2&&persisted.path.empty());
+    assert(!fs::exists(root/L"PlayLists"/L"Playing only.m3u8"));
+    assert(ReadPlaylistDetails(options.root,playing.uri,persisted,error)&&persisted.name==L"Playing only");
+    // Cancel after SQLite writes its transaction journal: neither the name nor
+    // counts may leak into the reopened database.
+    playing.name=L"Cancelled snapshot";playing.tracks.clear();
+    auto journal=fs::path(db_path.native()+L"-journal");
+    assert(!UpdatePlaylistDetails(playing,options,persisted,error,[](void* value){
+        return !fs::exists(*static_cast<fs::path*>(value));
+    },&journal));
+    assert(ReadPlaylistDetails(options.root,playing.uri,persisted,error));
+    assert(persisted.name==L"Playing only"&&persisted.total==3&&persisted.local==2);
+    assert(ReadPlaylistDetails(options.root,good.snapshot.uri,persisted,error)&&persisted.saved_utc==initial_date);
+
+    auto same_name=good.snapshot;
+    same_name.uri="spotify:playlist:"+std::string(22,'Q');
+    const auto named_path=result.path;
+    assert(WritePlaylistExport(same_name,options,result,error)&&result.path==named_path);
+    assert(Read(result.path).find(same_name.uri)!=std::string::npos);
+    assert(ReadPlaylistDetails(options.root,good.snapshot.uri,persisted,error)&&!persisted.saved&&persisted.path.empty());
+    assert(ReadPlaylistDetails(options.root,same_name.uri,persisted,error)&&persisted.saved&&persisted.path==named_path);
+    assert(WritePlaylistExport(good.snapshot,options,result,error));
+
     assert(content.rfind("#EXTM3U\r\n",0)==0);
     const auto first=content.find("..\\Old layout\\Already saved.flac");
     const auto missing=content.find("..\\Song A.flac",first+1);
     const auto again=content.find("..\\Old layout\\Already saved.flac",first+1);
     assert(first!=std::string::npos&&missing>first&&again>missing&&again!=std::string::npos);
-    assert(result.path.find(L"PlayLists\\Night - caf\u00e9 [PPPPPPPPPPPPPPPPPPPPPP].m3u8")!=std::wstring::npos);
+    assert(result.path.find(L"PlayLists\\Night - caf\u00e9.m3u8")!=std::wstring::npos);
     assert(Read(root/L"Old layout"/L"Already saved.flac")==original);
+    // Windows component limits retain the full name up to the safe bound and
+    // never split a UTF-16 surrogate pair or append the playlist URI.
+    auto long_name=good.snapshot;long_name.uri="spotify:playlist:"+std::string(22,'L');
+    long_name.name=std::wstring(239,L'x')+std::wstring{wchar_t(0xd83c),wchar_t(0xdfb5)}+L"tail";
+    assert(WritePlaylistExport(long_name,options,result,error));
+    assert(fs::path(result.path).stem().native()==std::wstring(239,L'x'));
+    assert(DeleteFileW(WindowsPath(result.path).c_str()));
+    assert(WritePlaylistExport(good.snapshot,options,result,error));
+
+    // Indexed paths cannot escape the library, and incomplete recordings are
+    // not accepted merely because a row claims their URI.
+    const auto escaped_uri="spotify:track:"+std::string(22,'X');
+    const auto escaped_audio=root.parent_path()/L"Outside"/L"Escape.flac";
+    Flac(escaped_audio,escaped_uri);
+    auto unsafe=good.snapshot;unsafe.uri="spotify:playlist:"+std::string(22,'V');unsafe.name=L"Unsafe index";
+    unsafe.tracks.resize(1);unsafe.tracks[0].spotify_uri=escaped_uri;unsafe.tracks[0].title=L"Never matches";
+    assert(UpdatePlaylistDetails(unsafe,options,persisted,error)&&persisted.local==0);
+    fs::remove_all(escaped_audio.parent_path());
+    auto incomplete=Read(root/L"Old layout"/L"Already saved.flac");
+    const auto complete_tag=incomplete.find("HISTORY_COMPLETE_STREAM=1");assert(complete_tag!=std::string::npos);
+    incomplete[complete_tag+24]='0';
+    const auto incomplete_uri="spotify:track:"+std::string(22,'I');
+    incomplete.replace(incomplete.find(a),a.size(),incomplete_uri);
+    const auto incomplete_path=root/L"Incomplete"/L"Incomplete.flac";
+    fs::create_directories(incomplete_path.parent_path());Write(incomplete_path,incomplete);IndexRecording(incomplete_path,incomplete_uri);
+    unsafe.tracks[0].spotify_uri=incomplete_uri;
+    assert(UpdatePlaylistDetails(unsafe,options,persisted,error)&&persisted.local==0);
+    content=Read(result.path);
     // A failed replacement preserves the previous export and removes its temporary file.
     HANDLE locked=CreateFileW(result.path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
     assert(locked!=INVALID_HANDLE_VALUE);
@@ -297,6 +384,9 @@ int wmain(int argc,wchar_t** argv) {
     Write(result.path,before_refresh);
     assert(RefreshPlaylistExports(options.root,refreshed,error));
     assert(refreshed.updated==1&&refreshed.failed==0);
+    assert(ReadPlaylistDetails(options.root,good.snapshot.uri,persisted,error));
+    assert(persisted.total==5&&persisted.local==4&&persisted.saved&&persisted.saved_utc==initial_date);
+
     assert(Read(result.path)==replace_paths(before_refresh));
     assert(Read(root/L"PlayLists"/L"external.m3u8")==external);
     assert(Read(root/L"Mixed"/L"Song B.ogg")==ogg_original);
@@ -325,7 +415,7 @@ int wmain(int argc,wchar_t** argv) {
     assert(BeginPlaylistRebuild(current_settings));
     assert(Read(result.path)==before_refresh&&pending_workers.size()==1);
     assert(!BeginPlaylistRebuild(current_settings)&&!BeginPlaylistExport(current_settings));
-    assert(PlaylistExportPollScript().empty());
+    assert(PlaylistExportPollScript().find(L"__floggfyExportPlayingPlaylist")==std::wstring::npos);
     RunWorker();assert(Read(result.path)==after_episode);
     RunWorker();assert(!notification.empty()&&pending_workers.empty());
     // A changed save location cancels publication; failure to start a worker
@@ -397,6 +487,21 @@ int wmain(int argc,wchar_t** argv) {
     RunWorker();RunWorker();
     assert(pending_workers.empty()&&notification.find(L"Playlist saved")!=std::wstring::npos);
     assert(fs::exists(fs::path(current_settings.root)/L"PlayLists"));
+    // Legacy LF exports seed durable URI/order/name/date details, while
+    // preserving their original save date during path rebuilds.
+    const auto legacy_uri="spotify:playlist:"+std::string(22,'J');
+    const auto legacy_export=root/L"PlayLists"/L"Legacy exported.m3u8";
+    Write(legacy_export,"#EXTM3U\n#FLOGGFY-PLAYLIST:"+legacy_uri+
+        "\n#FLOGGFY-SAVED:2020-02-03T04:05:06Z\n#PLAYLIST:Legacy name\n#FLOGGFY-URI:"+a+"\nold.flac\n");
+    assert(RefreshPlaylistExports(options.root,refreshed,error));
+    assert(ReadPlaylistDetails(options.root,legacy_uri,persisted,error));
+    assert(persisted.saved&&persisted.total==1&&persisted.local==1&&persisted.name==L"Legacy name"&&
+           persisted.saved_utc==L"2020-02-03T04:05:06Z");
+    const auto legacy_bytes=Read(legacy_export);
+    Write(legacy_export,"#EXTM3U\n#FLOGGFY-PLAYLIST:"+good.snapshot.uri+"\n");
+    assert(ReadPlaylistDetails(options.root,legacy_uri,persisted,error)&&!persisted.saved);
+    Write(legacy_export,legacy_bytes);fs::remove(legacy_export);
+    RunPlaylistDetailsControllerTests();
     std::puts("PASS: complete playlist assembly, first-run export, Soggfy lookup, and concurrent rebuild protection");
     return 0;
 }

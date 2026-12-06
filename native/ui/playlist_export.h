@@ -26,6 +26,18 @@ using PlaylistExportPermit=bool(*)(void*);
 bool WritePlaylistExport(const PlaylistSnapshot&,const PlaylistExportOptions&,
                         PlaylistExportResult&,std::wstring& error,
                         PlaylistExportPermit permit=nullptr,void* context=nullptr);
+struct PlaylistDetails {
+    std::string uri;
+    std::wstring name,path,saved_utc;
+    size_t total=0,local=0;
+    bool saved=false;
+};
+// Worker-only SQLite reads and library refreshes; Update never writes an M3U8.
+bool ReadPlaylistDetails(const std::wstring& root,const std::string& uri,
+                         PlaylistDetails&,std::wstring& error);
+bool UpdatePlaylistDetails(const PlaylistSnapshot&,const PlaylistExportOptions&,
+                           PlaylistDetails&,std::wstring& error,
+                           PlaylistExportPermit permit=nullptr,void* context=nullptr);
 struct PlaylistRefreshResult {size_t inspected=0,updated=0,failed=0;};
 // Refresh URI-marked generated playlists after a complete catalog rebuild.
 // Preserves labels/comments and unresolved paths; audio is only read.

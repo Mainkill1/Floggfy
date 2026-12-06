@@ -72,6 +72,8 @@ constexpr int formats_root_id=28466,aac_id=28465,block_updates_id=28464;
 constexpr int project_id=28463;
 constexpr int marked_id=28458,marked_rebuild_id=28457;
 constexpr int playlist_export_id=28456,playlist_rebuild_id=28455;
+constexpr int playlist_name_id=28448,playlist_total_id=28447,playlist_local_id=28446;
+constexpr std::wstring_view playlist_prefixes[]={L"Playlist: ",L"Tracks: ",L"On Disk: "};
 constexpr int playlist_root_id=28454,playlist_missing_root_id=28453;
 constexpr int first_playlist_missing_id=28450,last_playlist_missing_id=28452,playlist_unavailable_id=28449;
 constexpr wchar_t root_label[]=L"To Disk";
@@ -198,6 +200,21 @@ static void UpdateQuality(Menu* menu,const history::PlaybackQualitySnapshot* son
         MenuMethods::SetVisible(menu,id,visible[i]);
     }
 }
+static std::wstring PlaylistLabel(const history::PlaylistDetails& details,size_t row) {
+    return std::wstring(playlist_prefixes[row])+(row==0?history::MenuTitle(details.name,0x9f):
+        std::to_wstring(row==1?details.total:details.local));
+}
+static void UpdatePlaylist(Menu* menu,const history::PlaylistDetails* details=nullptr) {
+    constexpr int ids[]{playlist_name_id,playlist_total_id,playlist_local_id};
+    for(size_t i=0;i<std::size(ids);++i) {
+        const auto label=details?PlaylistLabel(*details,i):std::wstring(playlist_prefixes[i])+L"-";
+        const auto text=Text(label);
+        if(MenuMethods::IndexOf(menu,ids[i])<0)MenuMethods::AddItem(menu,ids[i],&text);
+        else MenuMethods::SetLabel(menu,ids[i],&text);
+        MenuMethods::SetEnabled(menu,ids[i],i==0&&details&&details->saved&&!details->path.empty());
+        MenuMethods::SetVisible(menu,ids[i],details!=nullptr);
+    }
+}
 static void RefreshSpeedMenu(Menu* parent) {
     auto* speed_menu=MenuMethods::GetSubmenu(parent,speed_root_id);
     if(!speed_menu)return;
@@ -297,6 +314,7 @@ static void Populate(Menu* menu) {
     add_toggle_submenu(fallbacks_root_id,L"Fallbacks",fallback_items);
     RefreshSpeedMenu(child);
     UpdateQuality(child);
+    UpdatePlaylist(child);
 }
 static Menu* AddSubmenuHook(Menu* menu,int id,const String* text) {
     history::HookDiagnosticScope diagnostic(history::diagnostics::Phase::MenuSubmenu);
@@ -318,9 +336,20 @@ struct MenuOpening {
         history::PlaybackQualitySnapshot song{};
         std::wstring song_file;
         std::vector<history::RecentDownload> recent;
-        bool song_bound=false;
+        bool song_bound=false,playlist_bound=false,playlist_ready=false;
+        history::PlaylistDetails playlist;
         unsigned song_settings_generation=0;
 
+        void RefreshPlaylist(bool bind) {
+            if(bind) {
+                playlist_ready=history::ReadPlayingPlaylistDetails(playlist);
+                playlist_bound=true;
+            } else if(!playlist_ready&&playlist_bound) {
+                history::PlaylistDetails candidate;
+                const bool ready=history::ReadPlayingPlaylistDetails(candidate);
+                if(ready&&candidate.uri==playlist.uri){playlist=std::move(candidate);playlist_ready=true;}
+            }
+        }
         void RefreshSong(bool bind) {
             if(bind) {
                 song=history::ReadPlaybackQuality();
@@ -335,7 +364,7 @@ struct MenuOpening {
     Phase phase=Phase::Preparing;
     bool Visible()const{return phase==Phase::Visible;}
     void Show(){phase=Phase::Visible;}
-    void Close(){phase=Phase::Preparing;snapshot.song_bound=false;}
+    void Close(){phase=Phase::Preparing;snapshot.song_bound=false;snapshot.playlist_bound=false;}
 };
 struct Wrapped {
     Delegate api;
@@ -467,6 +496,13 @@ static void Execute(Delegate* self,Menu* menu,int command,int flags) try {
             MessageBoxW(GetActiveWindow(),L"Playlist export is busy or playback metadata is unavailable. Start a playlist and try again.",L"To Disk",MB_OK|MB_ICONINFORMATION);
         return;
     }
+    if(command==playlist_name_id) {
+        const auto& playlist=wrapped->opening.snapshot.playlist;
+        if(wrapped->opening.snapshot.playlist_ready&&playlist.saved&&!playlist.path.empty())
+            RevealSavedFile(playlist.path,false);
+        return;
+    }
+    if(command==playlist_total_id||command==playlist_local_id)return;
     if(command==song_id) {
         const auto& file=wrapped->opening.snapshot.song_file;
         if(!file.empty())RevealSavedFile(file,true);
@@ -569,6 +605,8 @@ static void WillShow(Delegate* self,Menu* menu) try {
         auto& snapshot=wrapped->opening.snapshot;
         snapshot.RefreshSong(!snapshot.song_bound);
         UpdateQuality(menu,&snapshot.song,!snapshot.song_file.empty());
+        snapshot.RefreshPlaylist(!snapshot.playlist_bound);
+        UpdatePlaylist(menu,snapshot.playlist_ready?&snapshot.playlist:nullptr);
     } else Populate(menu);
 }catch(...) {/* Keep prior labels if allocation fails. */}
 static void Closed(Delegate* self,Menu* menu) {
@@ -603,12 +641,26 @@ static int Format(Delegate* self,Menu* menu,String* label) {
             if(wrapped->HasQualityRows(child)) {
                 snapshot.RefreshSong(!wrapped->opening.Visible());
                 UpdateQuality(child,&snapshot.song,!snapshot.song_file.empty());
+                snapshot.RefreshPlaylist(!wrapped->opening.Visible());
+                UpdatePlaylist(child,snapshot.playlist_ready?&snapshot.playlist:nullptr);
                 if(!wrapped->opening.Visible()) RefreshRecent(wrapped,child);
             }
             return changed;
         }
         // Skip ordinary labels before probing menu capabilities or scanning rows.
         if(!set_string)return changed;
+        for(size_t i=0;i<std::size(playlist_prefixes);++i) {
+            const auto prefix=playlist_prefixes[i];
+            if(text.substr(0,prefix.size())!=prefix)continue;
+            if(!wrapped->HasQualityRows(menu))break;
+            snapshot.RefreshPlaylist(!snapshot.playlist_bound);
+            UpdatePlaylist(menu,snapshot.playlist_ready?&snapshot.playlist:nullptr);
+            if(snapshot.playlist_ready) {
+                const auto row=PlaylistLabel(snapshot.playlist,i);
+                if(set_string(row.data(),row.size(),label,1))changed=1;
+            }
+            return changed;
+        }
         for(size_t i=0;i<history::kPlaybackLabelPrefixes.size();++i) {
             const auto prefix=history::kPlaybackLabelPrefixes[i];
             if(text.substr(0,prefix.size())!=prefix)continue;

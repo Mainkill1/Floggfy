@@ -1,0 +1,213 @@
+#define WIN32_LEAN_AND_MEAN
+#include "playlist_store.h"
+#include "../media/marked_recording.h"
+#include "../media/recording_formats.h"
+#include "../tooling/history_settings.h"
+#include "../tooling/runtime_paths.h"
+#include "../tooling/windows_handle.h"
+#include <string_view>
+
+namespace history {
+namespace {
+namespace fs=std::filesystem;
+std::string Utf8Text(const std::wstring& text) {
+    if(text.empty())return {};
+    const int size=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,text.data(),int(text.size()),nullptr,0,nullptr,nullptr);
+    if(!size)throw std::runtime_error("invalid Unicode in playlist");
+    std::string result(size,'\0');
+    if(!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,text.data(),int(text.size()),result.data(),size,nullptr,nullptr))
+        throw std::runtime_error("cannot encode playlist");
+    return result;
+}
+std::wstring WideText(const std::string& text) {
+    if(text.empty())return {};
+    const int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),int(text.size()),nullptr,0);
+    if(!count)throw std::runtime_error("invalid UTF-8 in playlist database");
+    std::wstring result(count,L'\0');
+    MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),int(text.size()),result.data(),count);
+    return result;
+}
+bool PlainDirectory(const fs::path& path) {
+    const auto attributes=GetFileAttributesW(WindowsPath(path.native()).c_str());
+    return attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&FILE_ATTRIBUTE_DIRECTORY)&&!(attributes&FILE_ATTRIBUTE_REPARSE_POINT);
+}
+bool PlainFile(const fs::path& path) {
+    const auto attributes=GetFileAttributesW(WindowsPath(path.native()).c_str());
+    return win32::IsFile(attributes)&&!(attributes&FILE_ATTRIBUTE_REPARSE_POINT);
+}
+int FormatRank(const fs::path& path) {
+    for(size_t i=0;i<kRecordingFormats.size();++i)
+        if(!_wcsicmp(path.extension().c_str(),kRecordingFormats[i].extension))return int(i);
+    return -1;
+}
+bool MatchesPlaylistFile(const fs::path& path,const Catalog& track,bool require_identity) {
+    if(!PlainFile(path))return false;
+    MarkedRecording recording;
+    std::string detail;
+    if(!ReadMarkedRecording(path.native(),recording,detail))return false;
+    if(!recording.uri.empty())return recording.uri==track.spotify_uri;
+    if(recording.soggfy_identity_conflict)return false;
+    if(!recording.soggfy_track_id.empty())
+        return ValidSpotifyTrackUri(track.spotify_uri)&&track.spotify_uri.compare(14,22,recording.soggfy_track_id)==0;
+    return !require_identity;
+}
+bool SavedPlaylistIdentity(const fs::path& path,const std::string& uri) {
+    if(!PlainFile(path))return false;
+    const win32::Handle file{CreateFileW(WindowsPath(path.native()).c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                                      nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
+    if(file.value==INVALID_HANDLE_VALUE)return false;
+    char bytes[4096];DWORD count=0;
+    if(!ReadFile(file.value,bytes,sizeof(bytes),&count,nullptr))return false;
+    const std::string_view header(bytes,count);
+    if(header.rfind("#EXTM3U",0)!=0)return false;
+    const auto marker="\n#FLOGGFY-PLAYLIST:"+uri;
+    const auto at=header.find(marker);
+    if(at==std::string_view::npos)return false;
+    const auto end=at+marker.size();
+    return end<header.size()&&(header[end]=='\n'||(header[end]=='\r'&&end+1<header.size()&&header[end+1]=='\n'));
+}
+}
+namespace fs=std::filesystem;
+PlaylistDatabase::~PlaylistDatabase() {if(transaction_)sqlite3_exec(db_.get(),"ROLLBACK",nullptr,nullptr,nullptr);}
+
+bool PlaylistDatabase::Open(const fs::path& root) {
+    const auto path=MarkedCatalogPath(GetSettings().data_root,root.native());
+    if(path.empty())return false;
+    std::error_code error;fs::create_directories(path.parent_path(),error);
+    if(error||!PlainDirectory(path.parent_path()))return false;
+    const auto attributes=GetFileAttributesW(WindowsPath(path.native()).c_str());
+    if(attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))return false;
+    if(attributes==INVALID_FILE_ATTRIBUTES) {
+        if(!win32::PathMissing(GetLastError()))return false;
+        // Only the Saved worker migrates legacy databases. Creating an empty
+        // destination here would hide its source from that migration.
+        const auto legacy=GetFileAttributesW(WindowsPath((root/L"Floggfy-marked.db").native()).c_str());
+        if(legacy!=INVALID_FILE_ATTRIBUTES||!win32::PathMissing(GetLastError()))return false;
+    }
+    db_=sqlite::Open(path.u8string(),SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_NOMUTEX,"win32-longpath");
+    if(!db_||sqlite3_busy_timeout(db_.get(),1000)!=SQLITE_OK)return false;
+    return Exec("CREATE TABLE IF NOT EXISTS marked_files("
+                "path TEXT PRIMARY KEY COLLATE NOCASE,uri TEXT NOT NULL,saved_utc TEXT NOT NULL,"
+                "bytes INTEGER NOT NULL,write_time INTEGER NOT NULL);"
+                "CREATE INDEX IF NOT EXISTS marked_files_uri_path ON marked_files(uri,path);"
+                "CREATE TABLE IF NOT EXISTS playlist_details("
+                "uri TEXT PRIMARY KEY,name TEXT NOT NULL,path TEXT NOT NULL DEFAULT '',"
+                "saved_utc TEXT NOT NULL DEFAULT '',total INTEGER NOT NULL,local INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS playlist_entries("
+                "playlist_uri TEXT NOT NULL,position INTEGER NOT NULL,media_uri TEXT NOT NULL,"
+                "local_path TEXT NOT NULL,PRIMARY KEY(playlist_uri,position));");
+}
+
+bool PlaylistDatabase::Exec(const char* sql) {return sqlite3_exec(db_.get(),sql,nullptr,nullptr,nullptr)==SQLITE_OK;}
+
+bool PlaylistDatabase::Begin() {if(!Exec("BEGIN IMMEDIATE"))return false;transaction_=true;return true;}
+
+bool PlaylistDatabase::Commit() {if(!Exec("COMMIT"))return false;transaction_=false;return true;}
+
+bool PlaylistDatabase::Lookup(const fs::path& root,const std::unordered_set<std::string>& wanted,
+            std::unordered_map<std::string,fs::path>& found,PlaylistExportPermit permit,void* context) {
+    auto query=sqlite::Prepare(db_,"SELECT path FROM marked_files WHERE uri=? ORDER BY path");
+    if(!query)return false;
+    for(const auto& uri:wanted) {
+        if(permit&&!permit(context))return false;
+        sqlite::Execution rows(query);if(!rows.BindText(1,uri))return false;
+        int status;while((status=rows.Step())==SQLITE_ROW) {
+            const auto relative=fs::u8path(rows.Text(0));
+            if(relative.empty()||relative.has_root_path())continue;
+            bool safe=true;
+            for(const auto& part:relative)if(part==L".."||part==L"."||part.native().find(L':')!=std::wstring::npos){safe=false;break;}
+            auto path=root;
+            for(const auto& part:relative) {
+                path/=part;
+                if(path!=root/relative&&!PlainDirectory(path)){safe=false;break;}
+            }
+            const auto rank=FormatRank(path);
+            MarkedRecording recording;std::string detail;
+            if(!safe||rank<0||!PlainFile(path)||!ReadMarkedRecording(path.native(),recording,detail)||!recording.complete||recording.uri!=uri)continue;
+            auto current=found.find(uri);
+            if(current==found.end())found.emplace(uri,path);
+            else if(rank<FormatRank(current->second)||(rank==FormatRank(current->second)&&
+                    _wcsicmp(path.c_str(),current->second.c_str())<0))current->second=path;
+        }
+        if(status!=SQLITE_DONE)return false;
+    }
+    return true;
+}
+
+bool PlaylistDatabase::Read(const std::string& uri,PlaylistDetails& detail) {
+    auto query=sqlite::Prepare(db_,"SELECT name,path,saved_utc,total,local FROM playlist_details WHERE uri=?");
+    if(!query)return false;
+    sqlite::Execution row(query);
+    if(!row.BindText(1,uri)||row.Step()!=SQLITE_ROW)return false;
+    detail.uri=uri;detail.name=WideText(row.Text(0));detail.path=WideText(row.Text(1));
+    detail.saved_utc=WideText(row.Text(2));detail.total=size_t(row.Integer(3));detail.local=size_t(row.Integer(4));
+    detail.saved=!detail.path.empty()&&SavedPlaylistIdentity(detail.path,uri);
+    if(!detail.saved){detail.path.clear();detail.saved_utc.clear();}
+    return true;
+}
+
+bool PlaylistDatabase::Store(const PlaylistSnapshot& snapshot,const std::vector<fs::path>& paths,
+           const std::wstring& saved_path,const std::string& date) {
+    size_t local=0;for(const auto& path:paths)if(!path.empty())++local;
+    if(!saved_path.empty()) {
+        auto invalidate=sqlite::Prepare(db_,"UPDATE playlist_details SET path='',saved_utc='' WHERE path=? COLLATE NOCASE AND uri<>?");
+        if(!invalidate)return false;
+        sqlite::Execution row(invalidate);
+        if(!row.BindText(1,Utf8Text(saved_path))||!row.BindText(2,snapshot.uri)||row.Step()!=SQLITE_DONE)return false;
+    }
+    auto upsert=sqlite::Prepare(db_,"INSERT INTO playlist_details(uri,name,path,saved_utc,total,local) VALUES(?,?,?,?,?,?) "
+        "ON CONFLICT(uri) DO UPDATE SET name=excluded.name,total=excluded.total,local=excluded.local,"
+        "path=CASE WHEN excluded.path<>'' THEN excluded.path ELSE playlist_details.path END,"
+        "saved_utc=CASE WHEN excluded.path<>'' THEN excluded.saved_utc ELSE playlist_details.saved_utc END");
+    if(!upsert)return false;
+    {
+        sqlite::Execution row(upsert);
+        if(!row.BindText(1,snapshot.uri)||!row.BindText(2,Utf8Text(snapshot.name))||!row.BindText(3,Utf8Text(saved_path))||
+           !row.BindText(4,date)||!row.BindInteger(5,snapshot.tracks.size())||!row.BindInteger(6,local)||row.Step()!=SQLITE_DONE)return false;
+    }
+    auto erase=sqlite::Prepare(db_,"DELETE FROM playlist_entries WHERE playlist_uri=?");
+    if(!erase)return false;
+    {sqlite::Execution row(erase);if(!row.BindText(1,snapshot.uri)||row.Step()!=SQLITE_DONE)return false;}
+    auto insert=sqlite::Prepare(db_,"INSERT INTO playlist_entries(playlist_uri,position,media_uri,local_path) VALUES(?,?,?,?)");
+    if(!insert)return false;
+    for(size_t i=0;i<snapshot.tracks.size();++i) {
+        sqlite::Execution row(insert);
+        if(!row.BindText(1,snapshot.uri)||!row.BindInteger(2,i)||!row.BindText(3,snapshot.tracks[i].spotify_uri)||
+           !row.BindText(4,Utf8Text(paths[i].native()))||row.Step()!=SQLITE_DONE)return false;
+    }
+    return true;
+}
+
+bool PlaylistDatabase::RefreshCounts(const fs::path& root,PlaylistExportPermit permit,void* context) {
+    auto playlists=sqlite::Prepare(db_,"SELECT uri FROM playlist_details ORDER BY uri");
+    auto select=sqlite::Prepare(db_,"SELECT media_uri,local_path FROM playlist_entries WHERE playlist_uri=? ORDER BY position");
+    auto update=sqlite::Prepare(db_,"UPDATE playlist_details SET local=? WHERE uri=?");
+    if(!playlists||!select||!update||!Begin())return false;
+    sqlite::Execution names(playlists);int status;size_t playlist_count=0;
+    while((status=names.Step())==SQLITE_ROW) {
+        if(++playlist_count>1000||(permit&&!permit(context)))return false;
+        const auto uri=names.Text(0);
+        struct Entry{std::string uri;fs::path path;};std::vector<Entry> entries;
+        std::unordered_set<std::string> wanted;
+        {sqlite::Execution rows(select);if(!rows.BindText(1,uri))return false;int entry_status;
+            while((entry_status=rows.Step())==SQLITE_ROW) {
+                if(entries.size()>=10000)return false;
+                entries.push_back({rows.Text(0),fs::u8path(rows.Text(1))});wanted.insert(entries.back().uri);
+            }
+            if(entry_status!=SQLITE_DONE)return false;
+        }
+        std::unordered_map<std::string,fs::path> found;
+        if(!Lookup(root,wanted,found,permit,context))return false;
+        size_t local=0;
+        for(const auto& entry:entries) {
+            if(permit&&!permit(context))return false;
+            Catalog track;track.spotify_uri=entry.uri;
+            if(found.count(entry.uri)||(!entry.path.empty()&&MatchesPlaylistFile(entry.path,track,false)))++local;
+        }
+        sqlite::Execution row(update);
+        if(!row.BindInteger(1,local)||!row.BindText(2,uri)||row.Step()!=SQLITE_DONE)return false;
+    }
+    if(status!=SQLITE_DONE||(permit&&!permit(context)))return false;
+    return Commit();
+}
+}

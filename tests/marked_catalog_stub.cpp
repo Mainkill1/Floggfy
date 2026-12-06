@@ -14,6 +14,8 @@ bool TakeMarkedReply(MarkedQueryReply&){return false;}
 void StopMarkedCatalog(){marked_rebuilding=false;}
 bool BeginPlaylistExport(const Settings&){return false;}
 bool BeginPlaylistRebuild(const Settings&){return false;}
+bool ReadPlayingPlaylistDetails(PlaylistDetails& details){details={};return false;}
+void InvalidatePlaylistDetails(){}
 std::wstring PlaylistExportPollScript(){return {};}
 void ConsumePlaylistExportMessage(std::wstring_view) noexcept {}
 }

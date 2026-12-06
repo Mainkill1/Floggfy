@@ -57,6 +57,16 @@
         const limit=own(page,"limit");
         return Math.min(Number.isSafeInteger(limit)&&limit>0&&limit<=250?limit:250,total-offset);
     };
+    // Context reports are cheap and continue while a user export owns the native
+    // worker. Only native-assigned positive requests fetch the complete list.
+    window.__floggfyPlaylistDetailsPoll = request => {
+        let uri;
+        try {uri=own(own(window.__floggfyMarkedCurrentPlayer?.()?.getState?.(), "context"), "uri");} catch (_) {}
+        const playing=playlistUri.test(uri)?uri:"";
+        console.log("FLOGGFY_PLAYLIST_V1:0|context|"+playing);
+        if(playing&&Number.isSafeInteger(request)&&request>0)
+            return window.__floggfyExportPlayingPlaylist(request);
+    };
     window.__floggfyExportPlayingPlaylist = async request => {
         if (!Number.isSafeInteger(request) || request <= 0 || request === lastRequest) return;
         lastRequest = request;

@@ -173,3 +173,41 @@ test("checks for changes when the service caps page size below the requested lim
     assert.match(f.messages.join("\n"), /13\|error\|/);
     assert.doesNotMatch(f.messages.join("\n"), /13\|begin\|/);
 });
+test("details polling reports playing context and reuses complete export validation", async () => {
+    const f=fixture();
+    f.window.__floggfyPlaylistDetailsPoll(0);
+    assert.equal(f.calls.length,0);
+    assert.match(f.messages.join("\n"),new RegExp("0\\|context\\|"+uri));
+    await f.window.__floggfyPlaylistDetailsPoll(21);
+    assert.match(f.messages.join("\n"),/21\|item\|2\|spotify:track:A{22}/);
+    assert.match(f.messages.join("\n"),/21\|end/);
+    const calls=f.calls.length;
+    await f.window.__floggfyPlaylistDetailsPoll(21);
+    assert.equal(f.calls.length,calls);
+});
+test("details polling immediately clears non-playlist and absent contexts", async () => {
+    const f=fixture();
+    f.state.context.uri="spotify:album:"+"X".repeat(22);
+    await f.window.__floggfyPlaylistDetailsPoll(22);
+    assert.deepEqual(f.messages,["FLOGGFY_PLAYLIST_V1:0|context|"]);
+    assert.equal(f.calls.length,0);
+    delete f.state.context;
+    await f.window.__floggfyPlaylistDetailsPoll(23);
+    assert.equal(f.messages[1],"FLOGGFY_PLAYLIST_V1:0|context|");
+});
+test("details snapshots reject same-count page edits and context switches", async () => {
+    for(const changeContext of [false,true]) {
+        const items=Array.from({length:251},(_,i)=>({...track("A"),uid:"row-"+i})),f=fixture(items);
+        const read=f.api.getContents.bind(f.api);let reads=0;
+        f.api.getContents=async(...args)=>{
+            if(++reads===2) {
+                if(changeContext)f.state.context.uri="spotify:album:"+"X".repeat(22);
+                else items.unshift(items.pop());
+            }
+            return read(...args);
+        };
+        await f.window.__floggfyPlaylistDetailsPoll(24);
+        assert.match(f.messages.join("\n"),/24\|error\|/);
+        assert.doesNotMatch(f.messages.join("\n"),/24\|(?:begin|end)\|?/);
+    }
+});
