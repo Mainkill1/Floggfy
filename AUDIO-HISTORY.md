@@ -111,7 +111,7 @@ WindowsPlaybackFallback=0
 
 [Debug]
 ; Logging: 0=off, 1=finished/warnings/failures, 2=activity, 4=diagnostics.
-; Logs use Save Location; each is capped at 5 MiB.
+; Logs use Floggfy beside Spotify.exe and are capped at 5 MiB each.
 LogLevel=1
 ; These diagnostic switches require LogLevel=4.
 DebugConnect=0
@@ -119,7 +119,7 @@ DebugConnect=0
 DebugNetworking=0
 ; Callback and worker timing; adds diagnostic overhead.
 DebugHookDiagnostics=0
-; Saves raw streams and matching metadata to Save Location\DumpStreams; restart required.
+; Saves raw streams and matching metadata to Floggfy\DumpStreams beside Spotify.exe; restart required.
 DumpStreams=0
 ; With Downloads on, Floggfy stops Spotify's Crashpad helper before it can write dumps.
 ; Set to 0 to allow Crashpad dumps. Restart Spotify to apply.
@@ -293,8 +293,8 @@ ConvertNumberedFilenames=0
   records and publication; they never authorize a match or save.
 - **DumpStreams:** `[Debug]`, default `0`; set `1` and restart for forensic capture,
   independently of LogLevel, download switches and format filters. It writes
-  continuous consumed decoder input to `Save Location\DumpStreams\<UTC start
-  timestamp>\`, with timestamped `.bin` files and matching `.jsonl` metadata
+  continuous consumed decoder input to `Floggfy\DumpStreams\<UTC start
+  timestamp>\` beside Spotify, with timestamped `.bin` files and matching `.jsonl` metadata
   logs. Decoder reuse and media changes keep appending to the same decoder/epoch
   file. `session.jsonl` links input groups, byte offsets, callback start/end times,
   native playback IDs and app metadata/state observations. Metadata without a
@@ -302,7 +302,10 @@ ConvertNumberedFilenames=0
   explicit gap records; physical offsets describe the saved file, while logical
   offsets include known omitted input. Unknown loss makes logical offsets null.
   Dumps survive ordinary recording rejection and are retained until deleted.
-  A clean stop adds `session_end`; its absence indicates an interrupted session.
+  A clean stop adds `session_end`. Its absence indicates an interrupted session.
+  After startup, Floggfy relocates identifiable legacy dump sessions when the
+  runtime folder and save location share a volume. Music saved under a custom
+  `DumpStreams` layout stays in place.
 - `DirectCrashDumpsToNull=1` under `[Debug]` stops Spotify's Crashpad helper while
   Downloads is on. Floggfy blocks launches it can intercept and closes the embedded
   helper at startup if Spotify started it first and the helper loads Floggfy.

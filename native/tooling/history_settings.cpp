@@ -460,7 +460,7 @@ void InitSettings(HMODULE proxy) {
     settings.max_buffered_mib=std::max(8u,std::min(kMaximumBufferedMiB,GetPrivateProfileIntW(L"History",L"MaxBufferedMiB",kDefaultBufferedMiB,ini.c_str())));
     wchar_t raw[2048],expanded[4096];
     GetPrivateProfileStringW(L"To Disk",L"Save Location",L"",raw,2048,ini.c_str());
-    ReadKnownFolder(FOLDERID_Music,music_path);
+    ReadKnownFolder(FOLDERID_Music,music_path,KF_FLAG_DONT_VERIFY);
     if(!raw[0] && !music_path.empty()) settings.root=music_path+L"\\Spotify";
     DWORD length=ExpandEnvironmentStringsW(raw,expanded,4096);
     if(raw[0] && length && length<=4096) {settings.root=expanded;settings.save_location=raw;}
@@ -468,9 +468,7 @@ void InitSettings(HMODULE proxy) {
     downloads_enabled=settings.downloads; ogg_enabled=settings.ogg; flac_enabled=settings.flac; aac_enabled=settings.aac;
     capture_speed_value=LONG(settings.capture_speed);
     log_level_value=LONG(settings.log_level);networking_enabled=settings.debug_networking;connect_logging_enabled=settings.debug_connect;hook_diagnostics_enabled=settings.debug_hook_diagnostics;
-    const bool diagnostics_migrated=MigrateLegacyDiagnostics(settings.root,settings.data_root);
     StartLogger();
-    if(!diagnostics_migrated)LogEvent(LogKind::Warning,"warning","some legacy diagnostics could not be relocated; original files retained in Save Location");
     settings_signal=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     persist_done=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     HANDLE thread=settings_signal&&persist_done ? CreateThread(nullptr,0,PersistSettings,nullptr,0,nullptr) : nullptr;

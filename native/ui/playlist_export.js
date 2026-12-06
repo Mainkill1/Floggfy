@@ -51,6 +51,7 @@
     const itemOf = row => own(row, "track") || own(row, "item") || row;
     const identity = row => text(own(row, "uid") || own(itemOf(row), "uid")) + "|" +
         (own(itemOf(row), "uri") || own(row, "uri"));
+    const validCount = count => Number.isSafeInteger(count) && count >= 0;
     const pageOffsetMatches=(page,offset)=>own(page,"offset")===undefined||own(page,"offset")===0||own(page,"offset")===offset;
     const expectedPageSize=(page,offset,total)=>{
         const limit=own(page,"limit");
@@ -73,10 +74,11 @@
                 if(snapshot?.uri!==uri||!Array.isArray(snapshot?.items))snapshot=null;
                 if (!snapshot&&!compatible(api)) throw Error("The playing playlist service is unavailable in this Spotify version.");
                 const metadata = compatible(api)?await api.getMetadata(uri):snapshot;
-                const fullLength=own(metadata,"unfilteredTotalLength")||own(metadata,"totalLength");
+                const unfilteredLength = own(metadata, "unfilteredTotalLength");
+                const fullLength = validCount(unfilteredLength) ? unfilteredLength : own(metadata, "totalLength");
                 // cacheAll may describe a filtered view; Saved's completeness
                 // proof must also agree with the playlist's unfiltered size.
-                if(snapshot&&Number.isSafeInteger(fullLength)&&snapshot.items.length!==fullLength)snapshot=null;
+                if (snapshot && validCount(fullLength) && snapshot.items.length !== fullLength) snapshot = null;
                 if(!snapshot&&!compatible(api))throw Error("The complete playlist service is unavailable.");
                 const rows = [], identities = [],occurrences=new Set();
                 let total;
@@ -108,7 +110,7 @@
                     const page = await api.getContents(uri, {offset, limit: 250});
                     ++pagesRead;
                     const length = own(page, "totalLength"), items = own(page, "items");
-                    if (!Number.isSafeInteger(length) || length < 0 || length > 10000 ||
+                    if (!validCount(length) || length > 10000 || (validCount(fullLength) && length !== fullLength) ||
                         (total !== undefined && total !== length) || !Array.isArray(items) || items.length !== expectedPageSize(page,offset,length) ||
                         !pageOffsetMatches(page,offset) ||
                         offset + items.length > length || (!items.length && offset < length))

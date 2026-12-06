@@ -5,7 +5,7 @@ source tests/runners/windows-common.sh
 floggfy_playlist_root=$(windows_test_dir "Floggfy-playlist-export-$(date +%s)-$$")
 node --test tests/playlist_export_test.js
 x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" -municode -ffunction-sections -fdata-sections \
- tests/windows_playlist_export_test.cpp native/ui/playlist_export.cpp native/media/library_layout.cpp \
+ tests/windows_playlist_export_test.cpp native/media/library_layout.cpp \
  native/media/marked_recording.cpp native/media/marked_recording_windows.cpp \
  -Wl,--gc-sections -o "$floggfy_playlist_root/export-test.exe"
 "$floggfy_playlist_root/export-test.exe" "$(wslpath -w "$floggfy_playlist_root/Media")"

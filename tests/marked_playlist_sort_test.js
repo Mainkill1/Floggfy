@@ -902,3 +902,23 @@ test("playlist export rejects an incomplete cache and preserves original order d
     const snapshot=await f.controller.exportSnapshot("spotify:playlist:fixture");
     assert.deepEqual(snapshot.items.map(item=>item.uid),f.entries.map(entry=>entry.value.uid));
 });
+test("playlist export rejects Saved's cached baseline when Date Added cannot clear its sort", async () => {
+    const {controller, props, dates, source, entries} = fixture();
+    // This page never exposes original playlist order through its native cache.
+    entries.reverse();
+    source.validItems = entries.slice();
+    props.sortState = {column: "ADDED_AT", order: 2};
+    props.onSort = column => {
+        props.sortState = {column, order: props.sortState.order === 1 ? 2 : 1};
+    };
+    controller.cycle();
+    for (let i = 0; i < 100 && controller.state.loading; ++i)
+        await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(controller.apply(dates), true);
+    assert.equal(await controller.exportSnapshot("spotify:playlist:fixture"), null);
+    controller.reset();
+    controller.cycle(); // Reuses the completed Date Added baseline.
+    await tick();
+    assert.equal(controller.apply(dates), true);
+    assert.equal(await controller.exportSnapshot("spotify:playlist:fixture"), null);
+});

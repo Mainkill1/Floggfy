@@ -15,6 +15,7 @@
 #include "tooling/hook_startup_minhook.h"
 #include "tooling/history_settings.h"
 #include "tooling/runtime_paths.h"
+#include "tooling/legacy_diagnostics.h"
 #include "ui/marked_catalog.h"
 #include "tooling/async_log.h"
 #include "tooling/hook_diagnostics.h"
@@ -500,6 +501,7 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     // Launcher mode may resume application entry now: the update loader gate
     // is configured and future Spotify helper launches will receive Floggfy.
     startup::SignalReady();
+    history::StartLegacyDiagnosticsMigration(startup_settings.root,startup_settings.data_root);
     const bool network_patch_enabled=startup_settings.network_patch;
     const bool decoded_messages_enabled=startup_settings.debug_networking;
     bool privacy_started=false;

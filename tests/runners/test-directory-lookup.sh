@@ -16,6 +16,6 @@ if (( $# )); then
     exec "$floggfy_names_root/directory-lookup-test.exe" "$@"
 fi
 "$floggfy_names_root/directory-lookup-test.exe"
-for layout in organized artist-album flat flat-artist missing invalid duplicate flat-legacy template template-flat template-invalid template-duplicate template-disabled template-empty template-broken-quotes template-missing template-unquoted; do
+for layout in organized artist-album flat flat-artist missing invalid duplicate flat-legacy template template-flat template-disc template-invalid template-duplicate template-disabled template-empty template-broken-quotes template-missing template-unquoted; do
     "$floggfy_names_root/directory-lookup-test.exe" "--layout-$layout"
 done

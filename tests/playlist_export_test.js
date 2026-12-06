@@ -136,6 +136,23 @@ test("a complete filtered Saved view cannot truncate the exported playlist",asyn
     assert.match(f.messages.join("\n"),/10\|begin\|.*\|Unfiltered%20playlist\|3/);
     assert.match(f.messages.join("\n"),/10\|item\|2\|/);
 });
+test("a self-consistent contents page must agree with the metadata track count", async () => {
+    for (const metadata of [{totalLength: 2}, {unfilteredTotalLength: 2, totalLength: 1},
+        {unfilteredTotalLength: 0, totalLength: 1}]) {
+        const f = fixture([track("A")]);
+        f.api.getMetadata = async () => metadata;
+        await f.window.__floggfyExportPlayingPlaylist(14);
+        const messages = f.messages.join("\n");
+        assert.match(messages, /14\|error\|/);
+        assert.doesNotMatch(messages, /14\|(begin|item|end)\b/);
+    }
+});
+test("an authoritative zero can export an empty playlist", async () => {
+    const f = fixture([]);
+    f.api.getMetadata = async () => ({unfilteredTotalLength: 0, totalLength: 1});
+    await f.window.__floggfyExportPlayingPlaylist(15);
+    assert.match(f.messages.join("\n"), /15\|begin\|.*\|0\nFLOGGFY_PLAYLIST_V1:15\|end/);
+});
 test("native playlist pages may report zero offset while returning the requested rows",async()=>{
     const items=Array.from({length:503},(_,i)=>({...track("A"),uid:"occurrence-"+i})),f=fixture(items);
     const read=f.api.getContents.bind(f.api);

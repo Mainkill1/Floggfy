@@ -1295,6 +1295,9 @@ struct PublicationDestinations {
     bool duplicate_namespace=false;
     bool FormatUpgrade() const {return superseded_vorbis.state==RecordingDestinationState::Existing;}
     bool HasExisting() const {return FormatUpgrade()||resolved.state==RecordingDestinationState::Existing;}
+    bool HasOwned() const {
+        return FormatUpgrade()||(resolved.state==RecordingDestinationState::Existing&&resolved.recording.owned);
+    }
 };
 static DestinationFailure ResolvePublicationDestinations(const Capture& capture,const Settings& settings,
     const Catalog& catalog,const Quality& quality,bool duplicates,PublicationDestinations& out) {
@@ -1532,13 +1535,17 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
     // Preserve established canonical/legacy homes first. Reuse an existing
     // duplicate even after its original conflict is deleted, including no-ID
     // recordings; only new collisions choose a vacant duplicate destination.
-    if(!destinations.HasExisting()) {
+    const bool external_vorbis=UsesFlatMusicLayout(catalog)&&
+        destinations.resolved.state==RecordingDestinationState::Existing&&
+        destinations.resolved.recording.quality.codec==Codec::Vorbis&&!destinations.resolved.recording.owned;
+    if(!destinations.HasExisting()||external_vorbis) {
         PublicationDestinations duplicate;
         failure=ResolvePublicationDestinations(c,settings,catalog,quality,true,duplicate);
         if(failure!=DestinationFailure::None)
             return finish(Publication::RetryIO,"failed","duplicate recording destination could not be verified; publication deferred");
-        if(duplicate.HasExisting()||destinations.explicit_uid_conflict||destinations.filename_conflict)
-            destinations=std::move(duplicate);
+        const bool use_duplicate=external_vorbis?duplicate.HasOwned():
+            duplicate.HasExisting()||destinations.explicit_uid_conflict||destinations.filename_conflict;
+        if(use_duplicate)destinations=std::move(duplicate);
     }
     auto& resolved=destinations.resolved;
     auto& superseded_vorbis=destinations.superseded_vorbis;

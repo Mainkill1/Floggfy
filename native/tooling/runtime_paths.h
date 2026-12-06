@@ -38,32 +38,4 @@ inline std::filesystem::path MarkedCatalogPath(const std::wstring& data_root,con
     if(identity.empty())return {};
     return std::filesystem::path(data_root)/L"Catalogs"/identity/L"Floggfy-marked.db";
 }
-// Only known diagnostics are moved. A collision or locked/cross-volume directory
-// remains in place for manual recovery; no media or wildcard matches are touched.
-inline bool MigrateLegacyDiagnostics(const std::wstring& library_root,const std::wstring& data_root) {
-    if(library_root.empty()||data_root.empty())return false;
-    std::error_code error;
-    std::filesystem::create_directories(data_root,error);
-    if(error)return false;
-    bool complete=true;
-    struct Diagnostic {const wchar_t* name;bool directory;};
-    constexpr Diagnostic diagnostics[]={
-        {L"Floggfy.log",false},{L"Floggfy-diagnostics.log",false},{L"Floggfy-networking.log",false},
-        {L"Floggfy-hook-diagnostics.log",false},{L"Floggfy-telemetry.log",false},{L"DumpStreams",true}
-    };
-    for(const auto& [name,directory]:diagnostics) {
-        const auto source=std::filesystem::path(library_root)/name;
-        const auto destination=std::filesystem::path(data_root)/name;
-        if(source==destination)continue;
-        const auto attributes=GetFileAttributesW(WindowsPath(source.wstring()).c_str());
-        if(attributes==INVALID_FILE_ATTRIBUTES){if(!win32::PathMissing(GetLastError()))complete=false;continue;}
-        if((attributes&FILE_ATTRIBUTE_REPARSE_POINT)||bool(attributes&FILE_ATTRIBUTE_DIRECTORY)!=directory) {
-            complete=false;
-            continue;
-        }
-        if(!MoveFileExW(WindowsPath(source.wstring()).c_str(),WindowsPath(destination.wstring()).c_str(),
-                        MOVEFILE_COPY_ALLOWED|MOVEFILE_WRITE_THROUGH))complete=false;
-    }
-    return complete;
-}
 }

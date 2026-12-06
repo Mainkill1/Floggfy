@@ -116,8 +116,23 @@ void Lookups(const std::wstring& root) {
     deny_listing=true;assert(ResolveRecordingDestination(base,c).state==RecordingDestinationState::Blocked);deny_listing=false;
     Write(base,Audio(c));interrupt_listing=true;
     assert(ResolveRecordingDestination(base,c).state==RecordingDestinationState::Blocked);interrupt_listing=false;
-    endless_listing=true;assert(ResolveRecordingDestination(base,c).state==RecordingDestinationState::Blocked);endless_listing=false;
     assert(DeleteFileW(WindowsPath(base).c_str()));
+
+    auto custom=c;custom.music_layout=MusicLayout::Custom;custom.path_template=L"Library/{Title}";
+    const auto fixed=OutputPath(root,custom,L".flac");
+    Write(fixed,Audio(custom));
+    endless_listing=true;ResetCounts();
+    RecordingDirectory bounded;
+    assert(ListRecordingDirectory(fixed,bounded,&custom));
+    resolved=ResolveRecordingDestination(fixed,custom,false,&bounded);
+    assert(resolved.state==RecordingDestinationState::Existing&&resolved.path==fixed);
+    assert(listings==1&&attribute_checks>0&&recording_opens==1);
+    const auto first_probes=attribute_checks;
+    assert(ResolveRecordingDestination(fixed,custom,false,&bounded).path==fixed);
+    assert(attribute_checks==first_probes&&recording_opens==2);
+    assert(DeleteFileW(WindowsPath(fixed).c_str()));
+    assert(ResolveRecordingDestination(fixed,custom).state==RecordingDestinationState::Vacant);
+    endless_listing=false;
 }
 void Conversion(const std::wstring& root) {
     const auto c=Song(L"Convert");const auto title=OutputPath(root,c,L".ogg");
@@ -439,8 +454,10 @@ void MusicLayoutFixture(const std::wstring& root,const std::wstring& option,cons
         assert(Publish(*replay,prior,CaptureEpoch())==Publication::AlreadyPresent);
         assert(FixtureBytes(old_path)==preserved&&GetFileAttributesW(WindowsPath(path).c_str())==INVALID_FILE_ATTRIBUTES);
         assert(DeleteFileW(WindowsPath(old_path).c_str()));
+        const bool has_disc=catalog.path_template.find(L"{DiscNumber}")!=std::wstring::npos;
         if(catalog.path_template.find(L"{TrackNumber}")!=std::wstring::npos) {
             unknown.track=0;
+            if(has_disc)unknown.disc=0;
             const auto unnumbered=OutputPath(root,unknown,L".ogg",false,settings.track_number_in_filename);
             Write(unnumbered,preserved);
             const auto enriched_replay=NativeCapture(Codec::Vorbis);
@@ -450,6 +467,7 @@ void MusicLayoutFixture(const std::wstring& root,const std::wstring& option,cons
         auto reuse_duplicate=[&](const Media& duplicate_media) {
             const auto current=CatalogFor(duplicate_media,settings.music_layout,settings.music_path_template);
             auto missing_year=current;missing_year.year=0;
+            if(has_disc)missing_year.disc=0;
             auto other=current;other.spotify_uri.back()=other.spotify_uri.back()=='0'?'1':'0';
             const auto unrelated=Audio(other,16,true);
             const auto occupied=OutputPath(root,current,L".ogg",false,settings.track_number_in_filename);
@@ -467,11 +485,18 @@ void MusicLayoutFixture(const std::wstring& root,const std::wstring& option,cons
         reuse_duplicate(media);
         auto long_title=media;long_title.title=std::wstring(140,L'W');reuse_duplicate(long_title);
     }
+    if(flat) {
+        ResetCounts();
+        PublicationDestinations destinations;
+        const auto miss=NativeCapture(Codec::Vorbis);
+        assert(ResolvePublicationDestinations(*miss,settings,catalog,miss->Encoding(),false,destinations)==DestinationFailure::None);
+        assert(ResolvePublicationDestinations(*miss,settings,catalog,miss->Encoding(),true,destinations)==DestinationFailure::None);
+        assert(listings==2&&attribute_checks==0&&recording_opens==0);
+    }
     Write(path,bytes);
 
     const auto incoming=NativeCapture(Codec::Vorbis);
     Heard heard;heard.media=media;heard.start=1;heard.finish=2;
-    if(flat)endless_listing=true; // Flat lookup must work without enumerating the directory.
     ResetCounts();
     assert(Publish(*incoming,heard,CaptureEpoch())==Publication::AlreadyPresent);
     destination_event=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(destination_event);
@@ -482,8 +507,7 @@ void MusicLayoutFixture(const std::wstring& root,const std::wstring& option,cons
     assert(ProbeSavedSong(*latest_request,cache)==path);
     destination_enabled=false;
     CloseHandle(destination_event);destination_event=nullptr;
-    if(flat)assert(listings==0);
-    endless_listing=false;
+    if(flat)assert(listings==2&&attribute_checks==0);
 
     assert(DeleteFileW(WindowsPath(path).c_str()));
     if(flat) {
@@ -507,8 +531,9 @@ void MusicLayoutFixture(const std::wstring& root,const std::wstring& option,cons
     assert(saved.quality.codec==Codec::Vorbis && saved.quality.bitrate==96000);
 
     std::wstring external_path;
-    std::vector<uint8_t> external_bytes;
+    std::vector<uint8_t> external_bytes,owned_low;
     if(flat) {
+        owned_low=FixtureBytes(path);
         external_path=path.substr(0,number_at)+L"3. "+path.substr(number_at);
         auto id=recording_fixture::identification();
         constexpr unsigned bitrate=160000;
@@ -535,9 +560,24 @@ void MusicLayoutFixture(const std::wstring& root,const std::wstring& option,cons
     assert(saved.quality.codec==Codec::Flac && GetFileAttributesW(WindowsPath(path).c_str())==INVALID_FILE_ATTRIBUTES);
     if(!external_path.empty()) {
         assert(FixtureBytes(external_path)==external_bytes);
-        assert(DeleteFileW(WindowsPath(external_path).c_str()));
     }
     assert(DeleteFileW(WindowsPath(flac_path).c_str()));
+    if(flat) {
+        const auto duplicate=DuplicateOutputPath(root,catalog,L".ogg",false,settings.track_number_in_filename);
+        Write(duplicate,owned_low);
+        const auto upgrade=NativeCapture(Codec::Vorbis,320000);
+        assert(Publish(*upgrade,heard,CaptureEpoch())==Publication::Saved);
+        assert(ReadRecording(duplicate,saved)&&saved.owned&&saved.quality.bitrate==320000);
+        const auto replace=NativeCapture(Codec::Flac);
+        assert(Publish(*replace,heard,CaptureEpoch())==Publication::Saved);
+        const auto duplicate_flac=DuplicateOutputPath(root,catalog,L".flac",false,settings.track_number_in_filename);
+        assert(ReadRecording(duplicate_flac,saved)&&saved.owned&&saved.quality.codec==Codec::Flac);
+        assert(GetFileAttributesW(WindowsPath(duplicate).c_str())==INVALID_FILE_ATTRIBUTES);
+        assert(GetFileAttributesW(WindowsPath(path).c_str())==INVALID_FILE_ATTRIBUTES);
+        assert(GetFileAttributesW(WindowsPath(flac_path).c_str())==INVALID_FILE_ATTRIBUTES);
+        assert(FixtureBytes(external_path)==external_bytes);
+        assert(DeleteFileW(WindowsPath(external_path).c_str())&&DeleteFileW(WindowsPath(duplicate_flac).c_str()));
+    }
     assert(DeleteFileW(settings_path.c_str()));
 }
 void StableArtistFolder(const std::wstring& root) {
@@ -604,7 +644,10 @@ int wmain(int argc,wchar_t** argv) {
             const bool flat_template=mode==L"template-flat";
             const bool invalid=mode==L"template-invalid",duplicate=mode==L"template-duplicate";
             const bool disabled=mode==L"template-disabled",empty=mode==L"template-empty",broken=mode==L"template-broken-quotes";
-            const auto pattern=flat_template?L"{Year} - {Artist} - {Title}":L"{AlbumArtist}/{Year} - {Album}/{TrackNumber} - {Title}";
+            const bool disc_template=mode==L"template-disc";
+            const auto pattern=flat_template?L"{Year} - {Artist} - {Title}":
+                disc_template?L"{AlbumArtist}/{Year} - {Album}/Disc {DiscNumber}/{TrackNumber} - {Title}":
+                L"{AlbumArtist}/{Year} - {Album}/{TrackNumber} - {Title}";
             const std::wstring selected=invalid?L"../{Title}":empty?L"":pattern;
             std::wstring option=disabled?L"MusicLayout=0\r\n":L"MusicLayout=4\r\n";
             if(mode!=L"template-missing")option+=L"MusicPathTemplate="+
@@ -612,7 +655,8 @@ int wmain(int argc,wchar_t** argv) {
             if(duplicate)option+=L"MusicPathTemplate=\"{Title}\"\r\n";
             const bool active=!invalid&&!duplicate&&!disabled&&!empty&&!broken;
             if(active)option+=L"TrackNumberInFilename=1\r\nConvertNumberedFilenames=1\r\n";
-            MusicLayoutFixture(root,option,!active?organized:flat_template?L"2024 - Artist - ":L"Artist\\2024 - Album\\03 - ",
+            MusicLayoutFixture(root,option,!active?organized:flat_template?L"2024 - Artist - ":
+                disc_template?L"Artist\\2024 - Album\\Disc 02\\03 - ":L"Artist\\2024 - Album\\03 - ",
                 disabled?L"0":L"4",active?std::wstring(pattern):std::wstring{});
             puts("PASS: INI path template, numbering override, existing reuse, Ogg bitrate and FLAC upgrades");
             return 0;
