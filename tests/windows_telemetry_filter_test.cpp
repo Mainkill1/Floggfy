@@ -121,7 +121,7 @@ int main(int argc,char** argv){
   wchar_t temp[MAX_PATH];assert(GetTempPathW(MAX_PATH,temp));
   const auto folder=std::filesystem::path(temp)/(L"Floggfy-renderer-dump-"+std::to_wstring(GetCurrentProcessId()));
   std::filesystem::create_directories(folder);
-  history::dump_settings.dump_telemetry=true;history::dump_settings.root=folder.wstring();
+  history::dump_settings.dump_telemetry=true;history::dump_settings.data_root=folder.wstring();
   assert(privacy::Prepare(GetModuleHandleW(nullptr),true)&&MH_ApplyQueued()==MH_OK);privacy::Finalize(true);
   const auto b64=[](std::string_view value){
    std::string encoded;
@@ -161,7 +161,7 @@ int main(int argc,char** argv){
   wchar_t temp[MAX_PATH];assert(GetTempPathW(MAX_PATH,temp));
   const auto folder=std::filesystem::path(temp)/(L"Floggfy-dump-test-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
   assert(std::filesystem::create_directories(folder));
-  history::dump_settings.dump_telemetry=true;history::dump_settings.root=folder.wstring();SetupBody();
+  history::dump_settings.dump_telemetry=true;history::dump_settings.data_root=folder.wstring();SetupBody();
   assert(privacy::Prepare(GetModuleHandleW(nullptr),true)&&MH_ApplyQueued()==MH_OK);privacy::Finalize(true);
   if(dump_failure){
    const auto log=folder/L"Floggfy-telemetry.log";assert(std::filesystem::create_directory(log));
@@ -333,6 +333,17 @@ int main(int argc,char** argv){
  privacy::ConfigureCategories(history::Settings{});
  const auto original_client=client.api;const auto original_handler=handler.api; // Identity remains public and private.
  SetLastError(42);privacy::ObserveClient(&client.api);assert(GetLastError()==42);
+ {
+  using namespace hooks::compatibility;
+  assert(Read()[size_t(Hook::TelemetryHandler)]==Status::Active);
+  const auto method=client.api.methods[17];client.api.methods[17]=nullptr;
+  privacy::ObserveClient(&client.api);
+  assert(Read()[size_t(Hook::TelemetryHandler)]==Status::Active);
+  client.api.methods[17]=method;
+  Publish(Hook::TelemetryHandler,Status::Unsupported);
+  privacy::ObserveClient(&client.api);
+  assert(Read()[size_t(Hook::TelemetryHandler)]==Status::Active);
+ }
  auto get_handler=reinterpret_cast<GetHandler>(client.api.methods[17]);
  auto h=get_handler(&client.api);assert(h==&handler.api&&GetLastError()==43);
  auto get_resource=reinterpret_cast<GetResource>(h->methods[2]);

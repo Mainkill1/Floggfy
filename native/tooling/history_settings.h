@@ -3,6 +3,8 @@
 #include <string>
 #include <cstdint>
 #include "../media/recording_limits.h"
+#include "../media/library_layout.h"
+#include "../ui/playlist_options.h"
 namespace history {
 struct Settings {
     bool downloads=true,ogg=true,flac=true,aac=false,podcasts=true,menu=true,music_folder=false;
@@ -15,6 +17,8 @@ struct Settings {
     unsigned metadata_cache_read_mib=256; // Disk read budget per cached metadata lookup.
     int never_pause=-1; // -1 hides/disables the menu item; 0=off, 1=on.
     bool track_number_in_filename=false,convert_numbered_filenames=false;
+    MusicLayout music_layout=MusicLayout::Organized;
+    std::wstring music_path_template;
     bool dump_streams=false; // Continuous raw input and metadata files; restart-only.
     bool save_unmatched=true; // Save complete unidentified recordings after matcher_max_queue new starts.
     unsigned matcher_max_queue=5,matcher_time_offset_ms=10000,matcher_duration_ms=25;
@@ -29,6 +33,8 @@ struct Settings {
     bool direct_crash_dumps_to_null=true; // Local Spotify Crashpad dumps, restart-only.
     bool block_updates=true; // Update function hooks and mapped URL redirect; independent of capture.
     bool marked_when_downloaded=true; // Local saved-date index and playlist column.
+    PlaylistMissingTracks playlist_missing_tracks=PlaylistMissingTracks::LocalOnly;
+    bool playlist_include_unavailable=false;
     bool network_patch=false; // INI-only startup opt-in; requires a full restart.
     int capture_speed=-1; // -1 hides the menu; 0 and 1 both capture at normal speed.
     int network_kill_switch=0; // -1 hides/disables; 0=off, 1=on.
@@ -38,6 +44,7 @@ struct Settings {
     // Scoped publication revisions exclude pacing and other playback preferences.
     uint64_t artifact_revision=0,destination_revision=0;
     std::wstring root,save_location;
+    std::wstring data_root; // Fixed Floggfy runtime folder beside Spotify.exe.
 };
 void InitSettings(HMODULE proxy);
 // Read only the strict default-on startup preference beside the supplied
@@ -65,6 +72,8 @@ bool SetNetworkKillSwitch(bool enabled);
 // Caller applies the update hooks and URL redirect before persisting this preference.
 bool SetBlockUpdates(bool enabled);
 bool SetMarkedWhenDownloaded(bool enabled);
+bool SetPlaylistMissingTracks(PlaylistMissingTracks);
+bool SetPlaylistIncludeUnavailable(bool enabled);
 // INI-only user preference; changing optional enrichment never resets capture.
 bool SetUpdateExistingMetadata(bool enabled);
 bool SetSaveLocation(const std::wstring& root);

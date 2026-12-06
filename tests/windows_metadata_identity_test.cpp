@@ -298,9 +298,18 @@ int main(int argc,char** argv){
     assert(received_client==&storage.api);
     assert(history::ViewHook(&storage.api,nullptr,nullptr,nullptr,nullptr,nullptr)==&browser.api);
     assert(received_client==&storage.api);
+    // Observed incompatible handlers are failures, rather than callbacks that
+    // have merely not arrived yet; a later compatible handler recovers.
+    display.api.base.size-=sizeof(void*);load.api.base.size-=sizeof(void*);
+    assert(history::GetDisplay(&storage.api)==&display.api&&history::GetLoad(&storage.api)==&load.api);
+    using namespace hooks::compatibility;
+    assert(Read()[size_t(Hook::ConsoleBridge)]==Status::Unsupported);
+    assert(Read()[size_t(Hook::Loading)]==Status::Unsupported&&Read()[size_t(Hook::LoadEnd)]==Status::Unsupported);
+    display.api.base.size=sizeof(history::Display);load.api.base.size=sizeof(history::Load);
     auto d=reinterpret_cast<history::Display*(*)(history::Client*)>(storage.api.methods[4])(&storage.api);
     auto l=reinterpret_cast<history::Load*(*)(history::Client*)>(storage.api.methods[14])(&storage.api);
     assert(d==&display.api&&l==&load.api);
+    assert(Read()[size_t(Hook::ConsoleBridge)]==Status::Active&&Read()[size_t(Hook::Loading)]==Status::Active&&Read()[size_t(Hook::LoadEnd)]==Status::Active);
     wchar_t ordinary[]=L"ordinary console message";history::String text{ordinary,wcslen(ordinary),nullptr};
     const auto console=reinterpret_cast<int(*)(history::Display*,history::Browser*,int,const history::String*,const history::String*,int)>(d->methods[6]);
     assert(console(d,&browser.api,2,&text,nullptr,17)==9);

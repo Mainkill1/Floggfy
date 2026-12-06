@@ -171,7 +171,7 @@ the song has a valid saved file. Menu callbacks use that result for the Song
 shortcut and recheck the path when opening Explorer. The menu also writes the
 same preferences used by the workers.
 
-The Saved column queries a SQLite index under Save Location. The catalog verifies
+The Saved column queries a per-library SQLite index under `Floggfy\Catalogs` beside `Spotify.exe`. The catalog verifies
 file evidence and reads recording tags when the on-disk stamp has changed. The
 renderer caches returned dates, displays them on mounted rows, and uses the full
 playlist order when playing from a Saved sort. Repeated tracks keep their

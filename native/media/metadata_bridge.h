@@ -14,6 +14,8 @@ void RetainMetadata(Media&);
 // Fresh descriptive footer item, independent of capture timeline readiness.
 // RAM-only; never use this snapshot as evidence of audio playback or completion.
 bool ReadCurrentItemMedia(Media&);
+// Queue a user-requested playlist snapshot on the renderer thread.
+bool QueuePlayingPlaylistExport();
 void EnrichCatalog(const Media&,Catalog&);
 void EnrichTags(const Media&,Tags&);
 // Includes immediately visible artwork content and cache availability changes.

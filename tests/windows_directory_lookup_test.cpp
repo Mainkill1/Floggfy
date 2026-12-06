@@ -116,8 +116,23 @@ void Lookups(const std::wstring& root) {
     deny_listing=true;assert(ResolveRecordingDestination(base,c).state==RecordingDestinationState::Blocked);deny_listing=false;
     Write(base,Audio(c));interrupt_listing=true;
     assert(ResolveRecordingDestination(base,c).state==RecordingDestinationState::Blocked);interrupt_listing=false;
-    endless_listing=true;assert(ResolveRecordingDestination(base,c).state==RecordingDestinationState::Blocked);endless_listing=false;
     assert(DeleteFileW(WindowsPath(base).c_str()));
+
+    auto custom=c;custom.music_layout=MusicLayout::Custom;custom.path_template=L"Library/{Title}";
+    const auto fixed=OutputPath(root,custom,L".flac");
+    Write(fixed,Audio(custom));
+    endless_listing=true;ResetCounts();
+    RecordingDirectory bounded;
+    assert(ListRecordingDirectory(fixed,bounded,&custom));
+    resolved=ResolveRecordingDestination(fixed,custom,false,&bounded);
+    assert(resolved.state==RecordingDestinationState::Existing&&resolved.path==fixed);
+    assert(listings==1&&attribute_checks>0&&recording_opens==1);
+    const auto first_probes=attribute_checks;
+    assert(ResolveRecordingDestination(fixed,custom,false,&bounded).path==fixed);
+    assert(attribute_checks==first_probes&&recording_opens==2);
+    assert(DeleteFileW(WindowsPath(fixed).c_str()));
+    assert(ResolveRecordingDestination(fixed,custom).state==RecordingDestinationState::Vacant);
+    endless_listing=false;
 }
 void Conversion(const std::wstring& root) {
     const auto c=Song(L"Convert");const auto title=OutputPath(root,c,L".ogg");
@@ -231,7 +246,7 @@ void PreferredPublication(const std::wstring& root) {
         assert(DeleteFileW(WindowsPath(path).c_str()));
     }
 }
-std::unique_ptr<Capture> NativeCapture(Codec codec) {
+std::unique_ptr<Capture> NativeCapture(Codec codec,unsigned vorbis_bitrate=0) {
     auto capture=std::make_unique<Capture>();capture->born=1;capture->finished=2;
     std::vector<uint8_t> source;
     if(codec==Codec::Flac) {
@@ -240,7 +255,9 @@ std::unique_ptr<Capture> NativeCapture(Codec codec) {
         capture->flac_audio_offset=audio;capture->coverage.samples=capture->flac.total_samples;
         capture->coverage.frames=1;
     } else if(codec==Codec::Vorbis) {
-        source=recording_fixture::ogg();
+        auto identification=recording_fixture::identification();
+        for(unsigned byte=0;byte<4;++byte)identification[20+byte]=uint8_t(vorbis_bitrate>>(8*byte));
+        source=recording_fixture::ogg_headers(identification,recording_fixture::setup());
         for(size_t at=0;at<source.size();) {
             const size_t header=27+source[at+26];size_t length=header;
             for(size_t index=at+27;index<at+header;++index)length+=source[index];
@@ -403,6 +420,166 @@ void UnresolvedDuplicates(const std::wstring& root) {
     }
     enrich_identity=true;
 }
+void MusicLayoutFixture(const std::wstring& root,const std::wstring& option,const std::wstring& relative,
+    const std::wstring& expected_number,const std::wstring& expected_template={}) {
+    const auto settings_path=root.substr(0,root.find_last_of(L'\\'))+L"\\SpotifyHistory.ini";
+    assert(settings_file::Write(settings_path,L"[To Disk]\r\nSave Location="+root+L"\r\n"+option,true));
+    InitSettings(nullptr);
+    assert(FlushSettings(5000));
+    const auto settings=GetSettings();
+    assert(settings.music_path_template==expected_template);
+    const settings_file::Snapshot persisted(settings_path);
+    const auto layout=settings_file::Find(persisted.text,L"MusicLayout");
+    assert(persisted.readable && !layout.duplicate && layout.raw_value==expected_number);
+
+    Media media;media.title=L"Layout song";media.artist=media.album_artist=L"Artist";
+    media.album=L"Album";media.track=3;media.duration=1;media.playing=true;
+    const auto catalog=CatalogFor(media,settings.music_layout,settings.music_path_template);
+    const auto path=root+L"\\"+relative+L"Layout song.ogg";
+    const auto bytes=Audio(catalog,16,true);
+    const bool flat=UsesFlatMusicLayout(catalog);
+    const auto number_at=path.find_last_of(L'\\')+1;
+    assert(OutputPath(root,catalog,L".ogg",false,true)==(HasMusicPathTemplate(catalog)?path:path.substr(0,number_at)+L"03 - "+path.substr(number_at)));
+    auto podcast=catalog;podcast.kind=MediaKind::Podcast;podcast.show=L"Show";
+    assert(OutputPath(root,podcast,L".ogg")==root+L"\\Podcasts\\Show\\Layout song.ogg");
+    if(HasMusicPathTemplate(catalog)&&catalog.path_template.find(L"{Year}")!=std::wstring::npos) {
+        auto unknown=catalog;unknown.year=0;
+        const auto old_path=OutputPath(root,unknown,L".ogg",false,settings.track_number_in_filename);
+        Tags dated;dated.fields={{"HISTORY_SAVED_UTC","2024-03-10T12:00:00Z"}};
+        std::vector<uint8_t> preserved;std::string error;
+        assert(TagOgg(bytes,dated,preserved,error));
+        Write(old_path,preserved);
+        Heard prior;prior.media=media;prior.start=1;prior.finish=2;
+        const auto replay=NativeCapture(Codec::Vorbis);
+        assert(Publish(*replay,prior,CaptureEpoch())==Publication::AlreadyPresent);
+        assert(FixtureBytes(old_path)==preserved&&GetFileAttributesW(WindowsPath(path).c_str())==INVALID_FILE_ATTRIBUTES);
+        assert(DeleteFileW(WindowsPath(old_path).c_str()));
+        const bool has_disc=catalog.path_template.find(L"{DiscNumber}")!=std::wstring::npos;
+        if(catalog.path_template.find(L"{TrackNumber}")!=std::wstring::npos) {
+            unknown.track=0;
+            if(has_disc)unknown.disc=0;
+            const auto unnumbered=OutputPath(root,unknown,L".ogg",false,settings.track_number_in_filename);
+            Write(unnumbered,preserved);
+            const auto enriched_replay=NativeCapture(Codec::Vorbis);
+            assert(Publish(*enriched_replay,prior,CaptureEpoch())==Publication::AlreadyPresent);
+            assert(FixtureBytes(unnumbered)==preserved&&DeleteFileW(WindowsPath(unnumbered).c_str()));
+        }
+        auto reuse_duplicate=[&](const Media& duplicate_media) {
+            const auto current=CatalogFor(duplicate_media,settings.music_layout,settings.music_path_template);
+            auto missing_year=current;missing_year.year=0;
+            if(has_disc)missing_year.disc=0;
+            auto other=current;other.spotify_uri.back()=other.spotify_uri.back()=='0'?'1':'0';
+            const auto unrelated=Audio(other,16,true);
+            const auto occupied=OutputPath(root,current,L".ogg",false,settings.track_number_in_filename);
+            Write(occupied,unrelated);
+            const auto old_duplicate=DuplicateOutputPath(root,missing_year,L".ogg",false,settings.track_number_in_filename);
+            std::vector<uint8_t> original;assert(TagOgg(Audio(current,16,true),dated,original,error));
+            Write(old_duplicate,original);
+            const auto duplicate_replay=NativeCapture(Codec::Vorbis);
+            Heard repeated;repeated.media=duplicate_media;repeated.start=1;repeated.finish=2;
+            assert(Publish(*duplicate_replay,repeated,CaptureEpoch())==Publication::AlreadyPresent);
+            assert(FixtureBytes(old_duplicate)==original&&FixtureBytes(occupied)==unrelated);
+            assert(GetFileAttributesW(WindowsPath(DuplicateOutputPath(root,current,L".ogg",false,settings.track_number_in_filename)).c_str())==INVALID_FILE_ATTRIBUTES);
+            assert(DeleteFileW(WindowsPath(old_duplicate).c_str())&&DeleteFileW(WindowsPath(occupied).c_str()));
+        };
+        reuse_duplicate(media);
+        auto long_title=media;long_title.title=std::wstring(140,L'W');reuse_duplicate(long_title);
+    }
+    if(flat) {
+        ResetCounts();
+        PublicationDestinations destinations;
+        const auto miss=NativeCapture(Codec::Vorbis);
+        assert(ResolvePublicationDestinations(*miss,settings,catalog,miss->Encoding(),false,destinations)==DestinationFailure::None);
+        assert(ResolvePublicationDestinations(*miss,settings,catalog,miss->Encoding(),true,destinations)==DestinationFailure::None);
+        assert(listings==2&&attribute_checks==0&&recording_opens==0);
+    }
+    Write(path,bytes);
+
+    const auto incoming=NativeCapture(Codec::Vorbis);
+    Heard heard;heard.media=media;heard.start=1;heard.finish=2;
+    ResetCounts();
+    assert(Publish(*incoming,heard,CaptureEpoch())==Publication::AlreadyPresent);
+    destination_event=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(destination_event);
+    destination_enabled=true;
+    PublishCurrentDestination(media,settings);
+    assert(latest_request);
+    VerificationCache cache;
+    assert(ProbeSavedSong(*latest_request,cache)==path);
+    destination_enabled=false;
+    CloseHandle(destination_event);destination_event=nullptr;
+    if(flat)assert(listings==2&&attribute_checks==0);
+
+    assert(DeleteFileW(WindowsPath(path).c_str()));
+    if(flat) {
+        const auto old_name=path.substr(0,number_at)+L"3. "+path.substr(number_at);
+        Tags tags;tags.fields={{"DESCRIPTION","https://open.spotify.com/track/"+catalog.spotify_uri.substr(14)}};
+        std::vector<uint8_t> external;std::string error;
+        assert(TagOgg(recording_fixture::ogg(),tags,external,error));
+        Write(old_name,external);
+        const auto existing=NativeCapture(Codec::Vorbis);
+        assert(Publish(*existing,heard,CaptureEpoch())==Publication::AlreadyPresent);
+        assert(FixtureBytes(old_name)==external);
+        assert(GetFileAttributesW(WindowsPath(path).c_str())==INVALID_FILE_ATTRIBUTES);
+        auto other=catalog;other.spotify_uri.back()=catalog.spotify_uri.back()=='0'?'1':'0';
+        assert(ResolveRecordingDestination(path,other).state==RecordingDestinationState::Vacant);
+        assert(DeleteFileW(WindowsPath(old_name).c_str()));
+    }
+    const auto low=NativeCapture(Codec::Vorbis,96000);
+    assert(Publish(*low,heard,CaptureEpoch())==Publication::Saved);
+    RecordingFile saved;
+    assert(ReadRecording(path,saved)&&saved.complete&&saved.owned&&MatchesRecording(saved,catalog));
+    assert(saved.quality.codec==Codec::Vorbis && saved.quality.bitrate==96000);
+
+    std::wstring external_path;
+    std::vector<uint8_t> external_bytes,owned_low;
+    if(flat) {
+        owned_low=FixtureBytes(path);
+        external_path=path.substr(0,number_at)+L"3. "+path.substr(number_at);
+        auto id=recording_fixture::identification();
+        constexpr unsigned bitrate=160000;
+        for(unsigned i=0;i<4;++i)id[20+i]=uint8_t(bitrate>>(i*8));
+        Tags tags;tags.fields={{"DESCRIPTION","https://open.spotify.com/track/"+catalog.spotify_uri.substr(14)}};
+        std::string error;
+        assert(TagOgg(recording_fixture::ogg_headers(id,recording_fixture::setup()),tags,external_bytes,error));
+        Write(external_path,external_bytes);
+        RecordingFile legacy;
+        assert(ReadRecording(external_path,legacy)&&legacy.complete&&!legacy.owned&&legacy.quality.bitrate==bitrate);
+    }
+    const auto high=NativeCapture(Codec::Vorbis,320000);
+    assert(Publish(*high,heard,CaptureEpoch())==Publication::Saved);
+    assert(ReadRecording(path,saved)&&saved.complete&&saved.owned&&MatchesRecording(saved,catalog));
+    assert(saved.quality.codec==Codec::Vorbis && saved.quality.bitrate==320000);
+    const auto lower_replay=NativeCapture(Codec::Vorbis,96000);
+    assert(Publish(*lower_replay,heard,CaptureEpoch())==Publication::AlreadyPresent);
+    assert(ReadRecording(path,saved)&&saved.quality.bitrate==320000);
+
+    const auto lossless=NativeCapture(Codec::Flac);
+    assert(Publish(*lossless,heard,CaptureEpoch())==Publication::Saved);
+    const auto flac_path=path.substr(0,path.size()-4)+L".flac";
+    assert(ReadRecording(flac_path,saved)&&saved.complete&&saved.owned&&MatchesRecording(saved,catalog));
+    assert(saved.quality.codec==Codec::Flac && GetFileAttributesW(WindowsPath(path).c_str())==INVALID_FILE_ATTRIBUTES);
+    if(!external_path.empty()) {
+        assert(FixtureBytes(external_path)==external_bytes);
+    }
+    assert(DeleteFileW(WindowsPath(flac_path).c_str()));
+    if(flat) {
+        const auto duplicate=DuplicateOutputPath(root,catalog,L".ogg",false,settings.track_number_in_filename);
+        Write(duplicate,owned_low);
+        const auto upgrade=NativeCapture(Codec::Vorbis,320000);
+        assert(Publish(*upgrade,heard,CaptureEpoch())==Publication::Saved);
+        assert(ReadRecording(duplicate,saved)&&saved.owned&&saved.quality.bitrate==320000);
+        const auto replace=NativeCapture(Codec::Flac);
+        assert(Publish(*replace,heard,CaptureEpoch())==Publication::Saved);
+        const auto duplicate_flac=DuplicateOutputPath(root,catalog,L".flac",false,settings.track_number_in_filename);
+        assert(ReadRecording(duplicate_flac,saved)&&saved.owned&&saved.quality.codec==Codec::Flac);
+        assert(GetFileAttributesW(WindowsPath(duplicate).c_str())==INVALID_FILE_ATTRIBUTES);
+        assert(GetFileAttributesW(WindowsPath(path).c_str())==INVALID_FILE_ATTRIBUTES);
+        assert(GetFileAttributesW(WindowsPath(flac_path).c_str())==INVALID_FILE_ATTRIBUTES);
+        assert(FixtureBytes(external_path)==external_bytes);
+        assert(DeleteFileW(WindowsPath(external_path).c_str())&&DeleteFileW(WindowsPath(duplicate_flac).c_str()));
+    }
+    assert(DeleteFileW(settings_path.c_str()));
+}
 void StableArtistFolder(const std::wstring& root) {
     Media media;media.title=L"Collaborative track";media.artist=media.album_artist=L"Artist";
     media.album=L"Album";media.track=3;media.duration=1;media.playing=true;
@@ -449,6 +626,7 @@ void RetainMetadata(Media&) {}
 bool ReadCurrentItemMedia(Media&){return false;}
 std::string ReadClientPlaybackQuality(const Media&){return {};}
 void EnrichCatalog(const Media& media,Catalog& c){
+    c.year=2024;
     c.disc=2;std::string id(22,'0');if(!media.title.empty())id.back()=char('0'+(media.title.front()%10));
     if(enrich_identity)c.spotify_uri="spotify:track:"+id;
     if(media.title==L"Collaborative track")c.artist=L"Artist; Guest";
@@ -459,6 +637,39 @@ int wmain(int argc,wchar_t** argv) {
     wchar_t executable[32768];assert(GetModuleFileNameW(nullptr,executable,32768));
     const std::wstring exe=executable,root=exe.substr(0,exe.find_last_of(L'\\'))+L"\\Music-\u97f3\u697d";
     history::log_level_value=0;
+    if(argc==2&&std::wstring(argv[1]).rfind(L"--layout-",0)==0) {
+        const auto mode=std::wstring(argv[1]).substr(9);
+        const std::wstring organized=L"Music\\Artists\\Artist\\Album\\";
+        if(mode.rfind(L"template",0)==0) {
+            const bool flat_template=mode==L"template-flat";
+            const bool invalid=mode==L"template-invalid",duplicate=mode==L"template-duplicate";
+            const bool disabled=mode==L"template-disabled",empty=mode==L"template-empty",broken=mode==L"template-broken-quotes";
+            const bool disc_template=mode==L"template-disc";
+            const auto pattern=flat_template?L"{Year} - {Artist} - {Title}":
+                disc_template?L"{AlbumArtist}/{Year} - {Album}/Disc {DiscNumber}/{TrackNumber} - {Title}":
+                L"{AlbumArtist}/{Year} - {Album}/{TrackNumber} - {Title}";
+            const std::wstring selected=invalid?L"../{Title}":empty?L"":pattern;
+            std::wstring option=disabled?L"MusicLayout=0\r\n":L"MusicLayout=4\r\n";
+            if(mode!=L"template-missing")option+=L"MusicPathTemplate="+
+                (mode==L"template-unquoted"?selected:L"\""+selected+(broken?L"":L"\""))+L"\r\n";
+            if(duplicate)option+=L"MusicPathTemplate=\"{Title}\"\r\n";
+            const bool active=!invalid&&!duplicate&&!disabled&&!empty&&!broken;
+            if(active)option+=L"TrackNumberInFilename=1\r\nConvertNumberedFilenames=1\r\n";
+            MusicLayoutFixture(root,option,!active?organized:flat_template?L"2024 - Artist - ":
+                disc_template?L"Artist\\2024 - Album\\Disc 02\\03 - ":L"Artist\\2024 - Album\\03 - ",
+                disabled?L"0":L"4",active?std::wstring(pattern):std::wstring{});
+            puts("PASS: INI path template, numbering override, existing reuse, Ogg bitrate and FLAC upgrades");
+            return 0;
+        }
+        const bool flat=mode==L"flat"||mode==L"flat-legacy";
+        const std::wstring number=flat?L"2":mode==L"flat-artist"?L"3":mode==L"artist-album"?L"1":L"0";
+        const auto option=mode==L"duplicate"?L"MusicLayout=2\r\nMusicLayout=3\r\n":
+            mode==L"missing"?L"":L"MusicLayout="+(mode==L"flat-legacy"?L"flat":mode==L"invalid"?L"9":number)+L"\r\n";
+        MusicLayoutFixture(root,option,flat?L"":mode==L"flat-artist"?L"Artist - ":
+            mode==L"artist-album"?L"Artist\\Album\\":organized,number);
+        puts("PASS: INI music layout, existing recording lookup, Ogg bitrate and FLAC upgrades");
+        return 0;
+    }
     if(argc==2&&std::wstring(argv[1])==L"--duplicate-routing") {
         UnresolvedDuplicates(root);
         puts("PASS: unresolved collisions stay in Duplicates; missing IDs are named; replay, upgrades, Song and conversion reuse the same file");

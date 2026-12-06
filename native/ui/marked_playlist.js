@@ -546,6 +546,7 @@
     const resizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver(schedule) : null;
 
     sorter = window.__floggfyCreateMarkedSort?.({ own, currentFiber, changed: schedule });
+    window.__floggfyReadMarkedPlaylistSnapshot=uri=>sorter?.exportSnapshot?.(uri);
     // Restore before Spotify handles another column's native sort event.
     document.addEventListener("click", event => {
         const header = event.target?.closest?.('[role="columnheader"]');

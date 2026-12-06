@@ -16,6 +16,8 @@ gcc -std=c11 -O2 -Wall -Wextra -c native/vendor/minimp4/minimp4.c -o build/minim
 gcc -std=c11 -O2 -Wall -Wextra -c native/media/vorbis_headers_stb.c -o build/vorbis-headers-stb-test.o
 g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/hook_init_state_test.cpp -o build/hook-init-state-test
 build/hook-init-state-test
+g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/hook_compatibility_test.cpp -o build/hook-compatibility-test
+build/hook-compatibility-test
 g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/hook_rollback_test.cpp -o build/hook-rollback-test
 g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/hook_startup_batch_test.cpp -o build/hook-startup-batch-test
 build/hook-startup-batch-test
@@ -46,6 +48,8 @@ g++ -std=c++17 -O2 -Wall -Wextra -Werror -I native/vendor/libogg/include \
 build/ogg-tags-test
 g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/library_layout_test.cpp native/media/library_layout.cpp -o build/library-layout-test
 build/library-layout-test
+g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/music_path_template_test.cpp native/media/library_layout.cpp -o build/music-path-template-test
+build/music-path-template-test
 g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/download_policy_test.cpp -o build/download-policy-test
 build/download-policy-test
 g++ -std=c++17 -O2 -Wall -Wextra -Werror -I native/vendor/libogg/include \
@@ -113,7 +117,7 @@ node tests/collector_native_boundary_test.js --transition | build/client-playbac
 node tests/collector_native_boundary_test.js --reused-transition | build/client-playback-test --reused-transition-stdin
 node tests/collector_native_boundary_test.js --terminal | build/client-playback-test --terminal-stdin
 node tests/collector_playback_test.js
-node --test tests/marked_playlist_sort_test.js tests/marked_playback_test.js
+node --test tests/marked_playlist_sort_test.js tests/marked_playback_test.js tests/playlist_export_test.js
 
 # Exact telemetry routes preserve functional requests on shared domains.
 g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/telemetry_policy_test.cpp -o build/telemetry-policy-test

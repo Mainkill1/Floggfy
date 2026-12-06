@@ -2,6 +2,7 @@
 #include "library_layout.h"
 #include "recording_file.h"
 #include "recording_memory.h"
+#include <map>
 #include <string>
 #include <vector>
 namespace history {
@@ -28,27 +29,33 @@ bool ReadRecording(const std::wstring& file,RecordingFile& out);
 bool ReadLockedRecording(void* file,RecordingFile& out) noexcept;
 bool ReadLockedRecording(void* file,std::vector<uint8_t>& bytes,RecordingFile& out);
 bool ExistingRecording(const std::wstring& file,const Catalog& catalog,Quality& out);
+// Includes read-only identity matching for external Ogg files in flat layouts.
+bool MatchesExistingRecording(const RecordingFile& file,const Catalog& catalog);
 // Empty means no safe destination could be established. No directories created.
 // Recover only a verified same-recording backup left by an interrupted upgrade.
 bool RecoverRecording(const std::wstring& path,const Catalog& catalog);
 enum class RecordingDestinationState { Vacant, Existing, Blocked };
-// Short-lived, bounded listings of the containing directory and, when needed,
-// its single known Spotify-artist alias. All codec/name
-// checks in a worker operation share it; it is never a cross-request cache or
-// authorization to rename/replace a file. Partial/failed listings are unusable.
+// Short-lived lookup of the containing directory and known legacy aliases.
+// All codec/name checks in a worker operation share it. Cached observations
+// are never authorization to rename or replace a file.
 class RecordingDirectory {
 public:
     bool Covers(const std::wstring& file) const;
     bool Contains(const std::wstring& file) const;
 private:
     friend bool ListRecordingDirectory(const std::wstring&,RecordingDirectory&,const Catalog*);
-    struct Listing {std::wstring directory;std::vector<std::wstring> names;};
+    struct Listing {
+        std::wstring directory;
+        std::vector<std::wstring> names;
+        bool exact_probes=false;
+        mutable std::map<std::wstring,bool,std::less<>> exact_results;
+    };
     const Listing* FindListing(const std::wstring& file) const;
     std::vector<Listing> listings_;
 };
-// A missing directory is an empty listing; access/enumeration errors and more
-// than 16,384 entries per directory fail closed. The optional catalog adds only
-// its exact artist-folder alias, never a library scan. No directories created.
+// Missing directories count as empty. Access/enumeration errors fail closed.
+// If enumeration exceeds 16,384 entries, use cached exact probes for that
+// directory. The optional catalog adds only its known legacy directories.
 bool ListRecordingDirectory(const std::wstring& file,RecordingDirectory& out,const Catalog* catalog=nullptr);
 struct RecordingDestination {
     RecordingDestinationState state=RecordingDestinationState::Blocked;

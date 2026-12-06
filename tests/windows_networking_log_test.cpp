@@ -165,7 +165,7 @@ static void QueueAndSettings() {
     const auto diagnostic_path=root+L"\\Floggfy-diagnostics.log",normal_path=root+L"\\Floggfy.log";
     const auto networking_path=root+L"\\Floggfy-networking.log",hook_path=root+L"\\Floggfy-hook-diagnostics.log";
     DeleteFileW(normal_path.c_str());DeleteFileW(diagnostic_path.c_str());DeleteFileW(networking_path.c_str());DeleteFileW(hook_path.c_str());
-    settings.root=root;settings.log_level=4;
+    settings.root=root;settings.data_root=root;settings.log_level=4;
     signal=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(signal);writes=0;
     LevelMatrix();LocalTimestamp();IndependentLanes(root);
     InterlockedExchange(&log_level_value,4);InterlockedExchange(&networking_enabled,0);InterlockedExchange(&hook_diagnostics_enabled,0);
@@ -255,7 +255,7 @@ static void QueueAndSettings() {
     assert(GetPrivateProfileIntW(L"Debug",L"DebugNetworking",9,path.c_str())==0);
     wchar_t kept[16];assert(GetPrivateProfileStringW(L"Other",L"Keep",L"",kept,16,path.c_str())==2);
     assert(std::wstring(kept)==L"\u97f3\u697d");
-    assert(GetFileAttributesW((GetSettings().root+L"\\Floggfy-networking.log").c_str())==INVALID_FILE_ATTRIBUTES);
+    assert(GetFileAttributesW((GetSettings().data_root+L"\\Floggfy-networking.log").c_str())==INVALID_FILE_ATTRIBUTES);
 }
 static void SustainedAppends() {
     using namespace history;

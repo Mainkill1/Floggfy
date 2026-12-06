@@ -29,7 +29,7 @@ def embed_script(symbol, *sources):
     write_header(symbol, f'static constexpr char {symbol}[]=u8R"FLOGGFY({script})FLOGGFY";\n')
 
 
-embed_script("metadata_script", "ui/marked_playlist_sort.js", "ui/marked_playlist.js", "media/artwork_collector.js", "media/metadata_collector.js")
+embed_script("metadata_script", "ui/marked_playlist_sort.js", "ui/marked_playlist.js", "ui/playlist_export.js", "media/artwork_collector.js", "media/metadata_collector.js")
 embed_script("telemetry_script", "telemetry/telemetry_producers.js")
 ini = (root / "SpotifyHistory.ini").read_text(encoding="ascii").replace("\n", "\r\n")
 write_header("default_ini", f"static constexpr char default_ini[]={json.dumps(ini)};\n")

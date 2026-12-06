@@ -67,6 +67,17 @@ Menu=1
 ; Blank uses Windows %USERPROFILE%\Music\Spotify
 ; Custom paths must be absolute. Example: C:\Spotify
 Save Location=
+; 0 = Organized by category, album artist and album (default).
+; 1 = Album Artist\Album\Title.
+; 2 = Title directly in Save Location.
+; 3 = Album Artist - Title directly in Save Location.
+; 4 = Custom path and filename using MusicPathTemplate below.
+; Floggfy can upgrade its existing recordings in this layout, including Ogg to FLAC.
+MusicLayout=0
+; Used only when MusicLayout=4. Keep the template inside double quotes.
+; Tokens: {AlbumArtist}, {Artist}, {Album}, {Year}, {TrackNumber}, {DiscNumber}, {Title}.
+; The original format extension is appended automatically.
+MusicPathTemplate="{AlbumArtist}/{Year} - {Album}/{TrackNumber} - {Title}"
 ; Allowed Download Formats (original streams, no conversion)
 ; AAC is usually low quality; disabled by default.
 Ogg=1
@@ -100,7 +111,7 @@ WindowsPlaybackFallback=0
 
 [Debug]
 ; Logging: 0=off, 1=finished/warnings/failures, 2=activity, 4=diagnostics.
-; Logs use Save Location; each is capped at 5 MiB.
+; Logs use Floggfy beside Spotify.exe and are capped at 5 MiB each.
 LogLevel=1
 ; These diagnostic switches require LogLevel=4.
 DebugConnect=0
@@ -108,7 +119,7 @@ DebugConnect=0
 DebugNetworking=0
 ; Callback and worker timing; adds diagnostic overhead.
 DebugHookDiagnostics=0
-; Saves raw streams and matching metadata to Save Location\DumpStreams; restart required.
+; Saves raw streams and matching metadata to Floggfy\DumpStreams beside Spotify.exe; restart required.
 DumpStreams=0
 ; With Downloads on, Floggfy stops Spotify's Crashpad helper before it can write dumps.
 ; Set to 0 to allow Crashpad dumps. Restart Spotify to apply.
@@ -282,8 +293,8 @@ ConvertNumberedFilenames=0
   records and publication; they never authorize a match or save.
 - **DumpStreams:** `[Debug]`, default `0`; set `1` and restart for forensic capture,
   independently of LogLevel, download switches and format filters. It writes
-  continuous consumed decoder input to `Save Location\DumpStreams\<UTC start
-  timestamp>\`, with timestamped `.bin` files and matching `.jsonl` metadata
+  continuous consumed decoder input to `Floggfy\DumpStreams\<UTC start
+  timestamp>\` beside Spotify, with timestamped `.bin` files and matching `.jsonl` metadata
   logs. Decoder reuse and media changes keep appending to the same decoder/epoch
   file. `session.jsonl` links input groups, byte offsets, callback start/end times,
   native playback IDs and app metadata/state observations. Metadata without a
@@ -291,7 +302,10 @@ ConvertNumberedFilenames=0
   explicit gap records; physical offsets describe the saved file, while logical
   offsets include known omitted input. Unknown loss makes logical offsets null.
   Dumps survive ordinary recording rejection and are retained until deleted.
-  A clean stop adds `session_end`; its absence indicates an interrupted session.
+  A clean stop adds `session_end`. Its absence indicates an interrupted session.
+  After startup, Floggfy relocates identifiable legacy dump sessions when the
+  runtime folder and save location share a volume. Music saved under a custom
+  `DumpStreams` layout stays in place.
 - `DirectCrashDumpsToNull=1` under `[Debug]` stops Spotify's Crashpad helper while
   Downloads is on. Floggfy blocks launches it can intercept and closes the embedded
   helper at startup if Spotify started it first and the helper loads Floggfy.
@@ -457,13 +471,123 @@ better validated covers follow the same policy as metadata-only updates;
 `HISTORY_*` fields describe the new audio. Opaque artwork is retained rather than
 replaced speculatively. The new compressed audio is not re-encoded.
 
-Choosing a custom `Media` root retains the requested `Music\Artists` branch.
+With the organized layout, a custom `Media` root uses the `Music\Artists` branch.
 The default Music/Spotify root uses `Artists` directly to avoid another Music
 folder. The path builder also supports Compilations, Soundtracks, Various Artists,
 Audiobooks/Author/Series/Book, Podcasts/Show, Music Videos and Concerts. These
 folders are never precreated. Live Windows media metadata currently identifies
 music, Various Artists and Spotify episodes; reliable category and book-series
 metadata enrichment remains additional work. Video extraction is not implemented.
+
+Set `MusicLayout` under `[To Disk]` in `SpotifyHistory.ini` and restart Spotify.
+Paths below are relative to `Save Location`.
+
+| Value | Example |
+| --- | --- |
+| `0` (organized, default) | `Music/Artists/Album Artist/Album/Title.ogg` |
+| `1` (artist and album) | `Album Artist/Album/Title.ogg` |
+| `2` (flat) | `Title.ogg` |
+| `3` (flat with album artist) | `Album Artist - Title.ogg` |
+| `4` (custom) | Uses the quoted `MusicPathTemplate` |
+
+The selected layout applies to music. Presets `0–3` follow
+`TrackNumberInFilename`; custom templates control their own numbering.
+Unresolved conflicts can use `Duplicates`.
+Existing files stay where they are. To reuse a flat Soggfy library, set
+`Save Location` to that folder and choose the preset that matches its filenames.
+Existing-file lookup checks expected filenames and their known aliases within
+the selected layout and verifies the recording's identity. In flat layouts,
+complete Soggfy Ogg files can be reused by their Spotify track URL tag, including
+names with Soggfy's dotted track-number prefix. Floggfy leaves those files
+untouched and uses its own tags for new saves. Missing, unrecognized, or repeated
+values use `0`. Floggfy converts earlier named values to the equivalent numbers.
+
+A higher-bitrate Ogg can replace a matching Floggfy Ogg in place. For an
+Ogg-to-FLAC upgrade, Floggfy verifies the new FLAC before removing the old Ogg.
+
+### Custom path and filename templates
+
+Set `MusicLayout=4` under `[To Disk]` to enable the custom template for music.
+Keep its value inside double quotes. Presets `0–3` ignore the template, so it
+can stay in the INI while a preset is selected. For example:
+
+```ini
+MusicLayout=4
+MusicPathTemplate="{AlbumArtist}/{Year} - {Album}/{TrackNumber} - {Title}"
+```
+
+This produces `Album Artist\2024 - Album\03 - Title.flac`, relative to the save
+location. `/` and `\` both separate folders. The native format extension is
+appended automatically; the template contains the filename stem. It controls
+its own numbering, so `TrackNumberInFilename` and `ConvertNumberedFilenames`
+do not add or remove prefixes from template names.
+
+Supported tokens are `{AlbumArtist}`, `{Artist}`, `{Album}`, `{Year}`,
+`{TrackNumber}`, `{DiscNumber}`, and `{Title}`. Artist is the track's performing
+credits; AlbumArtist uses the album artist. Numbers have at least two digits.
+Unknown numbers use `00`, an unknown year uses `Unknown Year`, and missing
+artist, album, or title values use the existing fallback names. Year comes
+from recording metadata. Playlist entries do not always expose a release year;
+missing-file exports use the same fallback until it becomes available.
+
+Token values are sanitized as individual Windows filename components, so
+slashes inside a title cannot create folders. Absolute paths, traversal and
+unknown tokens are rejected. When custom mode is selected, empty, invalid or
+repeated templates fall back to the organized layout and produce a log warning;
+the INI is retained for correction. Earlier unquoted values remain readable.
+Templates are limited to 1,024 characters and 16 path components. Existing files
+stay in place. If the same template was used with an unknown year, later year
+enrichment can still reuse that recording. Quality and format upgrades use the
+same template and existing-file verification rules. Podcasts retain their
+existing show-based layout.
+
+## Playlist export
+
+While playing a playlist, choose **To Disk → Playlist Extractor → Extract Playing Playlist**.
+The playlist is read in full and exported in its original order, including repeated
+tracks that meet the selected settings, to `Save Location\PlayLists\Name [playlist ID].m3u8`. It uses the playing
+context, even when a different page is open. It does not change playback or
+download audio.
+
+The UTF-8 file contains relative paths and `EXTINF` titles and durations. Tagged
+recordings are found throughout the local library, including prior layouts.
+By default, only existing local files are included. The **Missing Tracks** menu
+and `[Playlist] MissingTracks` setting offer `0` for local files only (default),
+`1` for expected future file paths, or `2` for Spotify URI entries when no local
+file exists. `[Playlist] IncludeUnavailable=0` excludes identifiable tracks that
+Spotify reports as unplayable; set it to `1` to include them under the selected
+disk policy. Spotify can mark removed or region-restricted tracks as unplayable.
+These settings apply when extracting; rebuild an existing export to refresh its
+retained entries, or extract again to change which entries it includes.
+
+Future paths use the custom template when `MusicLayout=4`, or the selected
+preset and `TrackNumberInFilename` otherwise, with FLAC when
+enabled, then Ogg, then AAC, otherwise MP3. Those entries become usable when
+the matching files are saved. Each entry stores its track or episode URI in a
+`#FLOGGFY-URI:` comment; ordinary M3U players ignore these comments. A successful
+full Saved database rebuild refreshes generated playlists against existing
+recording headers, preferring FLAC, Ogg, AAC, then MP3. It preserves order,
+duplicates, labels, durations, unknown comments and unresolved paths. Cancelled
+or incomplete rebuilds do not refresh playlists. Older exports without URI
+comments need to be exported again. The completion message reports local and
+missing entries.
+
+Choose **To Disk → Playlist Extractor → Rebuild Playlists** to refresh existing exports
+directly. It scans the whole save location for embedded Spotify URIs and
+updates matching paths across folders and formats. This runs in the background,
+works without playback or Saved marking enabled, and reports the number of
+updated playlists. Missing entries remain in place and audio is unchanged.
+
+Export works independently of the Saved column and database. It scans recording
+headers without changing audio or tags and excludes `DumpStreams`, `Unmatched`,
+and `PlayLists`. Fetching the full playlist can require a network connection.
+An unavailable playlist service, unsupported item, incomplete reply or changed
+playing context fails the export instead of publishing a partial playlist.
+The current limits are 10,000 playlist entries, 8 MiB of bridge messages and
+250,000 library entries. Refresh is limited to 1,000 entries in PlayLists,
+8 MiB per playlist and 32 MiB total generated playlist input; reparse points
+are ignored. A failed write preserves the previous M3U8 file. Refresh reads
+local recording headers without fetching Spotify metadata or changing audio.
 
 ## Verification and limits
 

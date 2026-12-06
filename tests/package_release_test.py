@@ -19,13 +19,12 @@ class PackageReleaseTests(unittest.TestCase):
         source = Path(__file__).resolve().parents[1]
         self.script = self.root / 'package-release.py'
         shutil.copyfile(source / self.script.name, self.script)
-        for name in ('README.md', 'AUDIO-HISTORY.md', 'LICENSE', 'SpotifyHistory.ini', 'VERSION'):
+        for name in ('LICENSE', 'SpotifyHistory.ini', 'VERSION'):
             shutil.copyfile(source / name, self.root / name)
-        for name in ('docs', 'native/vendor'):
-            shutil.copytree(source / name, self.root / name)
-        (self.root / 'tools').mkdir()
-        shutil.copyfile(source / 'tools/spotify_update_patch.py',
-                        self.root / 'tools/spotify_update_patch.py')
+        template = Path('docs/releases/launcher-readme.md')
+        (self.root / template.parent).mkdir(parents=True)
+        shutil.copyfile(source / template, self.root / template)
+        shutil.copytree(source / 'native/vendor', self.root / 'native/vendor')
 
         self.build = self.root / 'build'
         self.build.mkdir()
@@ -71,11 +70,31 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn(b'Floggfy.exe', result.stderr)
         self.assert_previous_files_preserved()
 
-    def test_launcher_archive_contains_update_patch(self):
+    def test_launcher_archive_contains_only_binaries_readme_and_ini(self):
         subprocess.run([sys.executable, str(self.script)], check=True, capture_output=True)
-        name = 'tools/spotify_update_patch.py'
         with zipfile.ZipFile(self.archive) as archive:
-            self.assertEqual(archive.read(name), (self.root / name).read_bytes())
+            self.assertCountEqual(archive.namelist(), (
+                'Floggfy.exe', 'Floggfy.dll', 'README.md', 'SpotifyHistory.ini',
+            ))
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(archive.read('Floggfy.exe'), b'new launcher')
+            self.assertEqual(archive.read('Floggfy.dll'), b'new build')
+            self.assertEqual(archive.read('SpotifyHistory.ini'), (self.root / 'SpotifyHistory.ini').read_bytes())
+            readme = archive.read('README.md').decode('utf-8')
+            for text in ('Floggfy 1.4', 'Spotify 1.3.9.2055', 'Spotify.exe', '%APPDATA%\\Spotify',
+                         'Rafiuth/Soggfy', '## Licenses and notices'):
+                self.assertIn(text, readme)
+            self.assertIn((self.root / 'LICENSE').read_text(encoding='utf-8').strip(), readme)
+            vendor = self.root / 'native' / 'vendor'
+            for name in (
+                'soggfy/LICENSE.txt', 'minhook/LICENSE.txt', 'libogg/LICENSE.txt',
+                'cef/LICENSE.txt', 'stb/LICENSE.txt', 'minimp4/LICENSE',
+                'libwebp/COPYING', 'libwebp/PATENTS', 'libwebp/AUTHORS', 'mingw-w64/COPYING.runtime',
+            ):
+                self.assertIn((vendor / name).read_text(encoding='utf-8-sig').strip(), readme, name)
+            puff_notice = (vendor / 'puff/puff.h').read_text(encoding='utf-8').split('*/', 1)[0]
+            self.assertIn(puff_notice, readme)
+        self.assertEqual(self.dll.read_bytes(), b'new build')
 
     def test_failed_dll_replacement_preserves_previous_release(self):
         with self.assertRaisesRegex(PermissionError, 'injected sharing violation'):

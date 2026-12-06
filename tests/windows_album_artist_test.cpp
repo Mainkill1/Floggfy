@@ -29,10 +29,14 @@ int wmain() {
     // in either folder identity or emitted ALBUMARTIST tags.
     live.fields["ARTIST"]="Lead; Guest";live.fields["ALBUMARTIST"]="Album Lead; Guest";
     live.fields["TRACKNUMBER"]="1";live.fields["DISCNUMBER"]="1";
+    live.fields["DATE"]="2024-03-10";
     {ExclusiveSrw guard(cache_lock);cache.Put(live);}
     Media media;media.title=L"Song";media.artist=L"Lead";media.album_artist=L"Album Lead";media.album=L"Album";media.duration=200;media.track=1;
     Catalog catalog;catalog.title=media.title;catalog.artist=media.album_artist;catalog.folder_artist=media.album_artist;catalog.album=media.album;catalog.duration=media.duration;catalog.track=1;
     EnrichCatalog(media,catalog);
+    assert(catalog.year==2024&&catalog.track_artist==L"Lead; Guest");
+    auto templated=catalog;templated.music_layout=MusicLayout::Custom;templated.path_template=L"{AlbumArtist}/{Year} - {Album}/{Artist} - {Title}";
+    assert(RelativePath(templated,L".flac")==L"Album Lead\\2024 - Album\\Lead; Guest - Song.flac");
     assert(catalog.artist==L"Album Lead"&&catalog.legacy_artist==L"Album Lead; Guest"&&catalog.spotify_uri==live.uri);
     Tags tags;EnrichTags(media,tags);
     assert(Value(tags,"ALBUMARTIST")=="Album Lead"&&Value(tags,"ARTIST")=="Lead; Guest");

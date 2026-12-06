@@ -2,10 +2,12 @@
 #include "../tooling/windows_handle.h"
 #include <windows.h>
 #include "existing_quality.h"
+#include "soggfy_lookup.h"
 #include "../tooling/windows_file_read.h"
 #include "../tooling/windows_path.h"
 #include "../tooling/windows_file_write.h"
 #include <algorithm>
+#include <array>
 #include <string_view>
 #include <vector>
 #include <utility>
@@ -26,8 +28,50 @@ std::wstring ContainingDirectory(const std::wstring& file) {
 bool FilenameLess(std::wstring_view a,std::wstring_view b) {
     return CompareStringOrdinal(a.data(),int(a.size()),b.data(),int(b.size()),TRUE)==CSTR_LESS_THAN;
 }
+std::vector<std::wstring> MissingTemplateAliases(const std::wstring& base,const Catalog& catalog) {
+    if(!HasMusicPathTemplate(catalog))return {};
+    std::array<unsigned Catalog::*,3> fields{};
+    unsigned field_count=0;
+    if(catalog.year&&catalog.path_template.find(L"{Year}")!=std::wstring::npos)fields[field_count++]=&Catalog::year;
+    if(catalog.track&&catalog.path_template.find(L"{TrackNumber}")!=std::wstring::npos)fields[field_count++]=&Catalog::track;
+    if(catalog.disc&&catalog.path_template.find(L"{DiscNumber}")!=std::wstring::npos)fields[field_count++]=&Catalog::disc;
+    if(!field_count)return {};
+    const auto dot=base.find_last_of(L'.');
+    if(dot==base.npos)return {};
+    const auto extension=base.substr(dot);
+    const auto has_suffix=[&](const std::wstring& suffix) {
+        return base.size()>=suffix.size()&&!_wcsicmp(base.c_str()+base.size()-suffix.size(),suffix.c_str());
+    };
+    auto suffix=RelativePath(catalog,extension);
+    size_t duplicate_index=std::wstring::npos;
+    if(!has_suffix(suffix)) {
+        const auto duplicates=DuplicateLookupPaths(L"",catalog,extension);
+        const auto match=std::find_if(duplicates.begin(),duplicates.end(),has_suffix);
+        if(match==duplicates.end())return {};
+        duplicate_index=size_t(match-duplicates.begin());
+        suffix=*match;
+    }
+    const auto prefix=base.substr(0,base.size()-suffix.size());
+    std::vector<std::wstring> aliases;
+    for(unsigned mask=1;mask<(1u<<field_count);++mask) {
+        auto older=catalog;
+        for(unsigned i=0;i<field_count;++i) {
+            if(mask&(1u<<i))older.*fields[i]=0;
+        }
+        auto path=RelativePath(older,extension);
+        if(duplicate_index!=std::wstring::npos) {
+            // The duplicate builder shortens the stem to reserve suffix space.
+            auto duplicates=DuplicateLookupPaths(L"",older,extension);
+            if(duplicate_index>=duplicates.size())continue;
+            path=std::move(duplicates[duplicate_index]);
+        }
+        if(path!=suffix)aliases.push_back(prefix+path);
+    }
+    return aliases;
+}
 std::wstring ArtistFolderAlias(const std::wstring& base,const Catalog& catalog) {
-    if((catalog.kind!=MediaKind::Music && catalog.kind!=MediaKind::VariousArtists) ||
+    if(UsesFlatMusicLayout(catalog) ||
+       (catalog.kind!=MediaKind::Music && catalog.kind!=MediaKind::VariousArtists) ||
        (catalog.folder_artist.empty() && catalog.legacy_artist.empty()))return {};
     const auto slash=base.find_last_of(L"\\/"),dot=base.find_last_of(L'.');
     if(dot==std::wstring::npos || (slash!=std::wstring::npos && dot<slash))return {};
@@ -39,7 +83,7 @@ std::wstring ArtistFolderAlias(const std::wstring& base,const Catalog& catalog) 
     if(!catalog.legacy_artist.empty())enriched.artist=catalog.legacy_artist;
     enriched.kind=_wcsicmp(enriched.artist.c_str(),L"Various Artists")==0?MediaKind::VariousArtists:MediaKind::Music;
     auto alias=RelativePath(enriched,extension);
-    const auto prefix=std::wstring(L"Music\\").size();
+    const size_t prefix=UsesOrganizedMusicLayout(catalog)?6:0;
     current=current.substr(prefix,current.find_last_of(L'\\')+1-prefix);
     alias=alias.substr(prefix,alias.find_last_of(L'\\')+1-prefix);
     auto path=base;std::replace(path.begin(),path.end(),L'/',L'\\');
@@ -83,6 +127,14 @@ bool RecordingDirectory::Contains(const std::wstring& file) const {
     if(!listing)return false;
     const auto slash=file.find_last_of(L"\\/");
     const auto name=std::wstring_view(file).substr(slash==std::wstring::npos?0:slash+1);
+    if(listing->exact_probes) {
+        const auto cached=listing->exact_results.find(name);
+        if(cached!=listing->exact_results.end())return cached->second;
+        // Treat unexpected attribute errors as potentially occupied.
+        const bool occupied=!Missing(file);
+        listing->exact_results.emplace(name,occupied);
+        return occupied;
+    }
     return std::binary_search(listing->names.begin(),listing->names.end(),name,FilenameLess);
 }
 bool ListRecordingDirectory(const std::wstring& file,RecordingDirectory& out,const Catalog* catalog) {
@@ -91,8 +143,13 @@ bool ListRecordingDirectory(const std::wstring& file,RecordingDirectory& out,con
     try {
         RecordingDirectory listing;
         std::vector<std::wstring> files{file};
-        if(catalog) {auto alias=ArtistFolderAlias(file,*catalog);if(!alias.empty())files.push_back(std::move(alias));}
+        if(catalog) {
+            for(auto& alias:MissingTemplateAliases(file,*catalog))files.push_back(std::move(alias));
+            auto alias=ArtistFolderAlias(file,*catalog);
+            if(!alias.empty())files.push_back(std::move(alias));
+        }
         for(const auto& lookup:files) {
+            if(listing.Covers(lookup))continue;
             RecordingDirectory::Listing directory;
             directory.directory=ContainingDirectory(lookup);
             WIN32_FIND_DATAW entry{};
@@ -105,7 +162,11 @@ bool ListRecordingDirectory(const std::wstring& file,RecordingDirectory& out,con
                 constexpr size_t max_entries=16384;
                 size_t entries=0;
                 for(;;) {
-                    if(++entries>max_entries)return false;
+                    if(++entries>max_entries) {
+                        directory.names=std::vector<std::wstring>{};
+                        directory.exact_probes=true;
+                        break;
+                    }
                     const std::wstring name=entry.cFileName;
                     // Keep directories too: one occupying a candidate must not be
                     // mistaken for a vacant filename. Never recurse into them.
@@ -182,9 +243,28 @@ RecordingRead InspectRecordingFile(const std::wstring& path,RecordingFile& out) 
 bool ReadRecording(const std::wstring& path,RecordingFile& out) {
     return ParsedRecording(InspectRecordingFile(path,out));
 }
+bool MatchesExistingRecording(const RecordingFile& file,const Catalog& catalog) {
+    const bool native_match=MatchesRecording(file,catalog);
+    if(file.owned || !file.complete || file.quality.codec!=Codec::Vorbis ||
+       !UsesFlatMusicLayout(catalog) || !ValidSpotifyTrackUri(catalog.spotify_uri))return native_match;
+    for(const auto& [name,value]:file.tags.fields)
+        if(name=="SPOTIFY_URI" && !value.empty())return native_match;
+
+    // Soggfy puts the track URL in the FFmpeg comment. Vorbis exports can
+    // carry it as DESCRIPTION. Keep this identity check on the read path.
+    const auto track_id=std::string_view(catalog.spotify_uri).substr(14);
+    bool found=false;
+    for(const auto& [name,value]:file.tags.fields) {
+        const auto id=SoggfyTrackId(name,value);
+        if(id.empty())continue;
+        if(id!=track_id)return false;
+        found=true;
+    }
+    return found || native_match;
+}
 bool ExistingRecording(const std::wstring& path,const Catalog& catalog,Quality& out) {
     RecordingFile file;
-    if(!ReadRecording(path,file) || !file.complete || !MatchesRecording(file,catalog)) return false;
+    if(!ReadRecording(path,file) || !file.complete || !MatchesExistingRecording(file,catalog)) return false;
     out=file.quality; return true;
 }
 bool RecoverRecording(const std::wstring& path,const Catalog& catalog) {
@@ -192,6 +272,7 @@ bool RecoverRecording(const std::wstring& path,const Catalog& catalog) {
     return RestoreBackup(path+L".previous",path,catalog);
 }
 std::vector<RecordingPathCandidate> RecordingPathCandidates(const std::wstring& base,const Catalog& catalog,bool track_numbers) {
+    if(HasMusicPathTemplate(catalog))track_numbers=false;
     if(base.empty()) return {};
     auto slash=base.find_last_of(L"\\/"),dot=base.find_last_of(L'.');
     if(dot==std::wstring::npos || (slash!=std::wstring::npos && dot<slash)) dot=base.size();
@@ -199,7 +280,7 @@ std::vector<RecordingPathCandidate> RecordingPathCandidates(const std::wstring& 
     const auto filename=slash==std::wstring::npos?0:slash+1;
     const auto directory=base.substr(0,filename);
     auto title=base.substr(filename);
-    const auto track=TrackNumberPrefix(catalog.track);
+    const auto track=HasMusicPathTemplate(catalog)?std::wstring{}:TrackNumberPrefix(catalog.track);
     if(track_numbers && !track.empty()) {
         if(title.rfind(track,0)!=0)return {}; // A configured base must agree with its naming mode.
         title.erase(0,track.size());
@@ -217,6 +298,7 @@ std::vector<RecordingPathCandidate> RecordingPathCandidates(const std::wstring& 
         if(catalog.disc>1)add_alias(folder+L"Disc "+std::to_wstring(catalog.disc)+L" - "+numbered);
     };
     add_folder(directory);
+    for(auto& alias:MissingTemplateAliases(base,catalog))add_alias(std::move(alias));
     const auto artist_alias=ArtistFolderAlias(base,catalog);
     if(!artist_alias.empty())add_folder(artist_alias.substr(0,artist_alias.find_last_of(L"\\/")+1));
 
@@ -249,6 +331,7 @@ std::vector<RecordingPathCandidate> RecordingPathCandidates(const std::wstring& 
             }
         }
     }
+    for(auto& alias:SoggfyRecordingAliases(base,catalog,track_numbers))add_alias(std::move(alias));
 
     return candidates;
 }
@@ -291,11 +374,15 @@ RecordingDestination ResolveRecordingDestination(const std::wstring& base,const 
             if(uid!=existing.tags.fields.end() && ValidSpotifyTrackUri(uid->second) && uid->second!=catalog.spotify_uri)
                 explicit_uid_conflict=true;
         }
-        if(result==RecordingRead::InvalidContainer || !MatchesRecording(existing,catalog)) continue;
+        if(result==RecordingRead::InvalidContainer || !MatchesExistingRecording(existing,catalog)) continue;
         if(existing.complete) {
-            // If legacy duplicates already exist, retain the best verified
-            // audio. Equal/incomparable qualities use stable candidate order.
-            if(matching.empty() || HigherQuality(existing.quality,best_recording.quality)) {
+            // Flat Ogg imports are a fallback. Prefer the owned copy when one
+            // exists so an external recording cannot prevent its upgrade.
+            const bool differs_in_ownership=UsesFlatMusicLayout(catalog)&&
+                existing.quality.codec==Codec::Vorbis&&best_recording.quality.codec==Codec::Vorbis&&
+                existing.owned!=best_recording.owned;
+            const bool preferred=differs_in_ownership?existing.owned:HigherQuality(existing.quality,best_recording.quality);
+            if(matching.empty() || preferred) {
                 matching=path;
                 best_recording=std::move(existing);
             }

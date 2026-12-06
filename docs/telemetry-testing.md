@@ -113,7 +113,7 @@ Keep this branch local until those checks establish the actual supported paths.
 ## Inspecting blocked requests
 
 Set `DumpTelemetry=1` together with `BlockTelemetry=1`, then restart. The optional
-`Floggfy-telemetry.log` is written in Save Location. Each entry places its UTC time,
+`Floggfy-telemetry.log` is written in the `Floggfy` folder beside `Spotify.exe`. Each entry places its UTC time,
 method and destination, blocking rule/hook, content type/encoding and captured/decoded
 byte sizes above the payload. Normal headers are compact; incomplete capture and
 decoding problems produce explicit warnings and relevant part details. JSON is formatted for inspection. Gzip

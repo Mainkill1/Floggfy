@@ -109,7 +109,7 @@ void ValidRouting() {
 int wmain() {
     wchar_t executable[32768];assert(GetModuleFileNameW(nullptr,executable,32768));
     const std::wstring path=executable;test_root=path.substr(0,path.find_last_of(L'\\'));
-    history::settings.root=test_root;history::signal=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(history::signal);
+    history::settings.root=test_root;history::settings.data_root=test_root;history::signal=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(history::signal);
     RejectedEverywhere();ValidRouting();
     CloseHandle(history::signal);history::signal=nullptr;
     puts("PASS: renderer privacy across explicit logger paths, reserved-prefix rejection, Unicode/NUL handling and isolated diagnostic destination");

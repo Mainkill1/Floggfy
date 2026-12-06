@@ -18,6 +18,7 @@
 #include "collector_config.h"
 #include "../ui/marked_catalog.h"
 #include "../ui/marked_protocol.h"
+#include "../ui/playlist_export_controller.h"
 #include "../tooling/async_log.h"
 #include "../tooling/srw_guard.h"
 #include "../tooling/windows_utf8.h"
@@ -76,12 +77,18 @@ static void RunScript(Frame* frame,std::wstring_view script,std::wstring_view na
 // Replacing that structure breaks GetClient() round trips (CEF UnwrapDerived).
 // Intercept callback code instead, preserving every object and its references.
 struct CallbackHook {
+ const hooks::compatibility::Hook hook;
+ explicit CallbackHook(hooks::compatibility::Hook id):hook(id){}
  SRWLOCK lock=SRWLOCK_INIT;
  std::atomic<void*> target{nullptr},original{nullptr};
  std::atomic<bool> enabled{false};
  bool Install(void* address,void* callback,const char* name) {
-  if(!address)return false;
-  if(enabled.load(std::memory_order_acquire))return target.load()==address;
+  if(!address){if(!enabled.load())hooks::compatibility::Publish(hook,hooks::compatibility::Status::Unsupported);return false;}
+  if(enabled.load(std::memory_order_acquire)) {
+   const bool matches=target.load()==address;
+   if(matches)hooks::compatibility::Publish(hook,hooks::compatibility::Status::Active);
+   return matches;
+  }
   if(!TryAcquireSRWLockExclusive(&lock))return false;
   auto installed=target.load();MH_STATUS status=MH_OK;
   if(installed&&installed!=address){ReleaseSRWLockExclusive(&lock);return false;}
@@ -92,13 +99,16 @@ struct CallbackHook {
   // MinHook suspends other threads. Never hold a callback lock while enabling.
   ReleaseSRWLockExclusive(&lock);
   if(status==MH_OK)status=MH_EnableHook(address);
-  if(status==MH_OK||status==MH_ERROR_ENABLED){enabled.store(true,std::memory_order_release);return true;}
+  if(status==MH_OK||status==MH_ERROR_ENABLED){enabled.store(true,std::memory_order_release);hooks::compatibility::Publish(hook,hooks::compatibility::Status::Active);return true;}
+  hooks::compatibility::Publish(hook,hooks::compatibility::Status::Retrying);
   char line[180];snprintf(line,sizeof(line),"metadata callback %s unavailable: %s",name,MH_StatusToString(status));QueueDiagnostic(line);
   return false;
  }
  template<class F> F Original()const{return reinterpret_cast<F>(original.load(std::memory_order_acquire));}
 };
-static CallbackHook display_getter,load_getter,console_callback,loading_callback,load_end_callback,load_start_callback;
+static CallbackHook display_getter{hooks::compatibility::Hook::DisplayGetter},load_getter{hooks::compatibility::Hook::LoadGetter},
+ console_callback{hooks::compatibility::Hook::ConsoleBridge},loading_callback{hooks::compatibility::Hook::Loading},
+ load_end_callback{hooks::compatibility::Hook::LoadEnd},load_start_callback{hooks::compatibility::Hook::LoadStart};
 struct Task {Base base;void(*execute)(Task*);};
 struct PollTask {Task task;std::atomic<unsigned> refs{1};};
 static Frame* polling_frame=nullptr;static SRWLOCK frame_lock=SRWLOCK_INIT;
@@ -143,7 +153,7 @@ static void SchedulePoll(){
 static std::shared_ptr<MetadataRecord> observed_metadata; // Current client snapshot, including legacy clients without a timeline.
 static MetadataCache cache;static SRWLOCK cache_lock=SRWLOCK_INIT,message_lock=SRWLOCK_INIT;
 static std::atomic<std::uint64_t> metadata_revision{1};
-static hooks::InitController metadata_init;
+static hooks::InitController metadata_init(1000,hooks::compatibility::Hook::AppObserver);
 static hooks::CallbackCounter metadata_callbacks;
 static std::atomic<bool> metadata_running{false},metadata_polling{false};
 static hooks::QueuedHookSet<3> metadata_startup_hooks;
@@ -221,10 +231,10 @@ static std::wstring JsString(const std::string& utf8) {
 static std::wstring MarkedPlaylistScript() {
  const auto settings=GetSettings();
  ConfigureMarkedCatalog(settings.root,settings.marked_when_downloaded);
- std::wstring script;
+ std::wstring script=PlaylistExportPollScript();
  MarkedQueryReply reply;
  if(settings.marked_when_downloaded&&TakeMarkedReply(reply)) {
-  script=L"if(window.__floggfyMarkedReply)window.__floggfyMarkedReply({request:"+JsString(reply.request)+
+  script+=L"if(window.__floggfyMarkedReply)window.__floggfyMarkedReply({request:"+JsString(reply.request)+
       L",revision:"+std::to_wstring(reply.revision)+L",dates:[";
   bool first=true;
   for(const auto& item:reply.dates) {
@@ -647,6 +657,10 @@ static bool CurrentPlayback(const String* value) {
 }
 static bool ConsumeRendererMessage(const String* text) {
  const auto message=ConsoleText(text);
+ constexpr std::wstring_view playlist_prefix=L"FLOGGFY_PLAYLIST_V1:";
+ if(message.substr(0,playlist_prefix.size())==playlist_prefix) {
+  ConsumePlaylistExportMessage(message.substr(playlist_prefix.size()));return true;
+ }
  constexpr std::wstring_view saved_trace=L"FLOGGFY_SAVED_V1:";
  if(message.substr(0,saved_trace.size())==saved_trace) {
   // Bounded fixed-field diagnostics only; never accept multiline console text.
@@ -736,6 +750,7 @@ static void LoadEnd(Load* self,Browser* b,Frame* f,int status){
 static Display* GetDisplay(Client* self){
  auto callback=metadata_callbacks.Enter();auto result=display_getter.Original<Display*(*)(Client*)>()(self);
  if(result&&result->base.size==sizeof(Display))console_callback.Install(result->methods[6],reinterpret_cast<void*>(Console),"console");
+ else if(result&&!console_callback.enabled.load())hooks::compatibility::Publish(hooks::compatibility::Hook::ConsoleBridge,hooks::compatibility::Status::Unsupported);
  return result;
 }
 static Load* GetLoad(Client* self){
@@ -744,12 +759,23 @@ static Load* GetLoad(Client* self){
   if(privacy::Enabled())load_start_callback.Install(result->methods[1],reinterpret_cast<void*>(LoadStart),"privacy load start");
   loading_callback.Install(result->methods[0],reinterpret_cast<void*>(Loading),"loading");
   load_end_callback.Install(result->methods[2],reinterpret_cast<void*>(LoadEnd),"load end");
+ }else if(result) {
+  for(auto* hook:{&loading_callback,&load_end_callback})
+   if(!hook->enabled.load())hooks::compatibility::Publish(hook->hook,hooks::compatibility::Status::Unsupported);
+  if(privacy::Enabled()&&!load_start_callback.enabled.load())
+   hooks::compatibility::Publish(hooks::compatibility::Hook::LoadStart,hooks::compatibility::Status::Unsupported);
  }
  return result;
 }
 static Client* ObserveClient(Client* client){
  privacy::ObserveClient(client);
- if(!client||client->base.size!=sizeof(Client)){LogEvent(LogKind::Warning,"warning","metadata client ABI unsupported; collector not attached");return client;}
+ if(!client||client->base.size!=sizeof(Client)){
+  if(client) {
+   if(!display_getter.enabled.load())hooks::compatibility::Publish(hooks::compatibility::Hook::DisplayGetter,hooks::compatibility::Status::Unsupported);
+   if(!load_getter.enabled.load())hooks::compatibility::Publish(hooks::compatibility::Hook::LoadGetter,hooks::compatibility::Status::Unsupported);
+  }
+  LogEvent(LogKind::Warning,"warning","metadata client ABI unsupported; collector not attached");return client;
+ }
  const bool display=display_getter.Install(client->methods[4],reinterpret_cast<void*>(GetDisplay),"display getter");
  const bool load=load_getter.Install(client->methods[14],reinterpret_cast<void*>(GetLoad),"load getter");
  if(!display||!load)LogEvent(LogKind::Warning,"warning","Spotify app observer callbacks unavailable; Windows media fallback may be required");
@@ -762,6 +788,11 @@ static Create original_create;static Sync original_sync;static View original_vie
 static int CreateHook(const void* win,Client* client,const String* url,const void* settings,void* extra,void* context){auto callback=metadata_callbacks.Enter();return original_create(win,ObserveClient(client),url,settings,extra,context);}
 static Browser* SyncHook(const void* win,Client* client,const String* url,const void* settings,void* extra,void* context){auto callback=metadata_callbacks.Enter();return original_sync(win,ObserveClient(client),url,settings,extra,context);}
 static void* ViewHook(Client* client,const String* url,const void* settings,void* extra,void* context,void* delegate){auto callback=metadata_callbacks.Enter();return original_view(ObserveClient(client),url,settings,extra,context,delegate);}
+}
+bool QueuePlayingPlaylistExport() {
+ {SharedSrw guard(frame_lock);if(!polling_frame)return false;}
+ if(!BeginPlaylistExport(GetSettings()))return false;
+ SchedulePoll();return true;
 }
 std::uint64_t MetadataRevision() {
  return metadata_revision.load(std::memory_order_acquire);
@@ -796,8 +827,8 @@ static unsigned MetadataNumber(const std::string& text) {
 }
 void EnrichCatalog(const Media& media,Catalog& catalog) {
  if(!GetSettings().metadata)return;
- const char* keys[]={"TITLE","ALBUM","ALBUMARTIST","ARTIST","TRACKNUMBER","DISCNUMBER"};
- std::array<std::string,6> fields;std::string uri,album_uri;
+ const char* keys[]={"TITLE","ALBUM","ALBUMARTIST","ARTIST","TRACKNUMBER","DISCNUMBER","DATE","YEAR"};
+ std::array<std::string,8> fields;std::string uri,album_uri;
  {SharedSrw guard(cache_lock);
   const auto* record=FindMediaRecord(media);
   if(!record)return;
@@ -810,6 +841,12 @@ void EnrichCatalog(const Media& media,Catalog& catalog) {
  auto replace=[](std::wstring& target,const std::string& value){auto wide=MetadataWide(value);if(!wide.empty())target.swap(wide);};
  replace(next.title,fields[0]);replace(next.album,fields[1]);
  const auto album_artist=MetadataWide(fields[2]),contributors=MetadataWide(fields[3]);
+ if(!contributors.empty())next.track_artist=contributors;
+ for(const auto index:{6u,7u}) {
+  if(fields[index].size()<4)continue;
+  const auto year=MetadataNumber(fields[index].substr(0,4));
+  if(year>=1000&&year<=9999){next.year=year;break;}
+ }
  if(!media.album_artist.empty()) {
   next.artist=media.album_artist;
   next.folder_artist=media.album_artist;
