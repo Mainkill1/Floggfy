@@ -1,6 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include "playlist_export_controller.h"
-#include "playlist_export.h"
+#include "playlist_export_protocol.h"
 #include "../tooling/history_settings.h"
 #include "../tooling/async_log.h"
 #include <memory>

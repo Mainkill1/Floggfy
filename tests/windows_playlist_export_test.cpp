@@ -1,5 +1,5 @@
 #define WIN32_LEAN_AND_MEAN
-#include "../native/ui/playlist_export.h"
+#include "../native/ui/playlist_export_protocol.h"
 #include "../native/tooling/windows_path.h"
 #include "../native/tooling/history_settings.h"
 #include "../native/tooling/async_log.h"
