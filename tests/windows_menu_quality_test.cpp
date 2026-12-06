@@ -91,7 +91,9 @@ namespace history {bool SetBlockUpdatesForMenuTest(bool);bool SetNetworkKillSwit
 #define ReadSongDestination ReadSongDestinationForMenuTest
 #define ReadRecentDownloads ReadRecentDownloadsForMenuTest
 #define VirtualQuery CountQuery
+#define BeginPlaylistRebuild BeginPlaylistRebuildForMenuTest
 #include "../native/ui/to_disk_menu.cpp"
+#undef BeginPlaylistRebuild
 #undef LogEvent
 #undef PickSaveLocation
 #undef SetNetworkKillSwitch
@@ -115,7 +117,13 @@ static std::wstring published_song_file;
 static void SetSongFile(std::uint64_t identity,const std::wstring& file) {
   published_song_id=identity;published_song_file=file;published_song_generation=history::GetSettings().generation;
 }
+static unsigned playlist_exports=0;
+static bool playlist_export_ready=true;
+static unsigned playlist_rebuilds=0;
+static bool playlist_rebuild_ready=true;
 namespace history {
+bool BeginPlaylistRebuildForMenuTest(const Settings& settings){assert(settings.root==GetSettings().root);++playlist_rebuilds;return playlist_rebuild_ready;}
+bool QueuePlayingPlaylistExport(){++playlist_exports;return playlist_export_ready;}
 bool SetBlockUpdatesForMenuTest(bool enabled){return updates_setting_succeeds&&SetBlockUpdates(enabled);}
 bool SetNetworkKillSwitchForMenuTest(bool enabled) {return network_setting_succeeds&&SetNetworkKillSwitch(enabled);}
 bool ReadSongDestinationForMenuTest(std::uint64_t identity,unsigned generation,std::wstring& file) {
@@ -254,6 +262,11 @@ static void OriginalCommand(Delegate *, Menu *menu, int, int) {
 static int format_calls=0;
 static int OriginalFormat(Delegate*,Menu* menu,String*) {++format_calls;ReleaseMenu(menu);return 0;}
 static int ReleaseDelegate(Base *) { return 0; }
+static void RetainDelegate(Base*){}
+static Menu* creation_result=nullptr;
+static Menu* CreateFixtureMenu(Delegate* delegate) {
+  delegate->base.release(&delegate->base);return creation_result;
+}
 #ifdef FLOGGFY_SONG_SHORTCUT_TEST
 int RunMenuQualityTests() {
   const bool never_pause_hidden=false;
@@ -262,6 +275,19 @@ int main(int argc,char** argv) {
   assert(argc==1||(argc==2&&std::string(argv[1])=="--never-pause-hidden"));
   const bool never_pause_hidden=argc==2;
 #endif
+  {
+    using namespace hooks::compatibility;
+    Delegate delegate{};delegate.base.size=sizeof(Delegate);
+    delegate.base.add_ref=RetainDelegate;delegate.base.release=ReleaseDelegate;
+    const auto previous=original_create;original_create=CreateFixtureMenu;
+    Publish(hooks::compatibility::Hook::Submenu,Status::Waiting);
+    creation_result=nullptr;assert(::Hook(&delegate)==nullptr);
+    assert(Read()[size_t(hooks::compatibility::Hook::Submenu)]==Status::Waiting);
+    Model incompatible;Init(incompatible);incompatible.api.base.size=sizeof(Base);
+    creation_result=&incompatible.api;assert(::Hook(&delegate)==&incompatible.api);
+    assert(Read()[size_t(hooks::compatibility::Hook::Submenu)]==Status::Unsupported);
+    ReleaseMenu(&incompatible.api);original_create=previous;
+  }
   char setting_line[96]{};
   SettingOutcomeLine(podcasts_id,true,true,setting_line,sizeof(setting_line));
   assert(std::string(setting_line)=="Podcasts enabled");
@@ -293,7 +319,7 @@ int main(int argc,char** argv) {
   assert(default_speed.child);
   assert(Index(&default_speed.child->api,28471)<0);
   auto& default_misc=*default_speed.child->extra_children.at(misc_root_id);
-  assert(default_misc.entries.size()==5);
+    assert(default_misc.entries.size()==5);
   const auto default_kill_index=Index(&default_misc.api,network_kill_id);
   assert(default_kill_index>=0&&!default_misc.entries[default_kill_index].checked);
   assert(default_speed.child->extra_children.at(fallbacks_root_id)->entries.size()==5);
@@ -352,6 +378,7 @@ int main(int argc,char** argv) {
   auto& formats=*child.extra_children.at(formats_root_id);
   auto& misc=*child.extra_children.at(misc_root_id);
   auto& fallbacks=*child.extra_children.at(fallbacks_root_id);
+  auto& playlist=*child.extra_children.at(playlist_root_id);
   assert(formats.entries.size()==5&&formats.refs==1);
   assert(formats.entries[0].id==ogg_id&&formats.entries[1].id==flac_id&&formats.entries[2].id==aac_id&&formats.entries[3].id==podcasts_id);
   assert(!formats.entries[2].checked&&!formats.entries[3].checked);
@@ -370,7 +397,7 @@ int main(int argc,char** argv) {
   assert(fallbacks.entries[4].id==windows_fallback_id&&!fallbacks.entries[4].checked);
   assert((Index(&misc.api,network_kill_id)<0)==never_pause_hidden);
   for(int id:{location_id,ogg_id,flac_id,aac_id,podcasts_id,lyrics_id,auto_skip_id,windows_fallback_id,block_updates_id})assert(Index(&child.api,id)<0);
-  assert(child.entries.size()==(never_pause_hidden?13u:14u));
+  assert(child.entries.size()==(never_pause_hidden?14u:15u));
   const auto speed_child=child.extra_children.find(speed_root_id);
   assert(speed_child!=child.extra_children.end()&&speed_child->second->entries.size()==5);
   assert(speed_child->second->entries[0].checked);
@@ -385,7 +412,7 @@ int main(int argc,char** argv) {
   assert(type_calls==0); // Existing insertion is not rescanned or repopulated.
   assert(std::count_if(child.entries.begin(),child.entries.end(),[](const Entry& entry){return entry.id==project_id;})==1);
   assert(child.entries[0].id==project_id&&child.entries[1].type==4&&child.entries[2].id==downloads_id);
-  assert(child.entries.size() == (never_pause_hidden?13u:14u) && child.refs == 1);
+  assert(child.entries.size() == (never_pause_hidden?14u:15u) && child.refs == 1);
   capability_queries=type_calls=index_calls=0;
   original_add_submenu=AddChild;
   Model unrelated;Init(unrelated);unrelated.submenu=true;
@@ -409,9 +436,9 @@ int main(int argc,char** argv) {
     Populate(&translated.api);
     assert(translated.child && translated.entries.size()==4);
     assert(translated.entries.back().label==L"To Disk");
-    assert(translated.child->entries.size()==(never_pause_hidden?13u:14u) && translated.child->refs==1);
+    assert(translated.child->entries.size()==(never_pause_hidden?14u:15u) && translated.child->refs==1);
     Populate(&translated.api);
-    assert(translated.entries.size()==4 && translated.child->entries.size()==(never_pause_hidden?13u:14u));
+    assert(translated.entries.size()==4 && translated.child->entries.size()==(never_pause_hidden?14u:15u));
   }
   // The client changes first while SMTC still publishes the previous song.
   history::PlaybackQualitySnapshot actual;
@@ -473,9 +500,37 @@ int main(int argc,char** argv) {
   // Misc controls persist the feature flag and show scan state when reused.
   {
     auto click_marked=[&](int id){Retain(&misc.api.base);Execute(&wrapped.api,&misc.api,id,0);assert(misc.refs==1);};
+    assert(playlist.entries[Index(&playlist.api,playlist_export_id)].label==L"Extract Playing Playlist");
+    auto click_playlist=[&](int id){Retain(&playlist.api.base);Execute(&wrapped.api,&playlist.api,id,0);assert(playlist.refs==1);};
+    const auto messages_before=message_calls;
+    click_playlist(playlist_export_id);
+    assert(playlist_exports==1&&message_calls==messages_before);
+    playlist_export_ready=false;click_playlist(playlist_export_id);
+    assert(playlist_exports==2&&message_calls==messages_before+1);
     assert(history::GetSettings().marked_when_downloaded);
     assert(misc.entries[Index(&misc.api,marked_id)].label==L"Marked When Downloaded");
     assert(misc.entries[Index(&misc.api,marked_rebuild_id)].label==L"Marked DB Rebuild");
+    assert(playlist.entries[Index(&playlist.api,playlist_rebuild_id)].enabled);
+    assert(playlist.entries[Index(&playlist.api,playlist_rebuild_id)].label==L"Rebuild Playlists");
+    const auto rebuild_messages_before=message_calls;
+    click_playlist(playlist_rebuild_id);
+    assert(playlist_rebuilds==1&&message_calls==rebuild_messages_before);
+    playlist_rebuild_ready=false;click_playlist(playlist_rebuild_id);
+    assert(playlist_rebuilds==2&&message_calls==rebuild_messages_before+1);
+    auto& missing_menu=*playlist.child;
+    assert(missing_menu.entries[0].checked&&!missing_menu.entries[1].checked);
+    const auto playlist_epoch=history::CaptureEpoch();
+    for(unsigned mode:{1u,2u,0u}) {
+      Retain(&missing_menu.api.base);Execute(&wrapped.api,&missing_menu.api,first_playlist_missing_id+int(mode),0);
+      assert(unsigned(history::GetSettings().playlist_missing_tracks)==mode);
+      assert(history::FlushSettings(5000)&&GetPrivateProfileIntW(L"Playlist",L"MissingTracks",9,ini.c_str())==mode);
+      for(unsigned i=0;i<3;++i)assert(missing_menu.entries[i].checked==(i==mode));
+    }
+    click_playlist(playlist_unavailable_id);
+    assert(history::GetSettings().playlist_include_unavailable&&history::FlushSettings(5000));
+    assert(GetPrivateProfileIntW(L"Playlist",L"IncludeUnavailable",0,ini.c_str())==1);
+    click_playlist(playlist_unavailable_id);
+    assert(!history::GetSettings().playlist_include_unavailable&&history::CaptureEpoch()==playlist_epoch);
     click_marked(marked_rebuild_id);
     assert(history::MarkedRebuildRunning());
     assert(misc.entries[Index(&misc.api,marked_rebuild_id)].checked);
@@ -808,7 +863,7 @@ int main(int argc,char** argv) {
   q.format=history::PlaybackFormat::Unknown;history::PublishPlaybackQuality(q);
   build_root();assert(!child.entries[quality_index+2].visible && !child.entries[quality_index+3].visible);
   assert(child.entries[quality_index].visible && child.entries[quality_index+1].visible);
-  assert(child.entries.size()==(never_pause_hidden?13u:14u) && child.refs==1 && root.refs==1);
+  assert(child.entries.size()==(never_pause_hidden?14u:15u) && child.refs==1 && root.refs==1);
   actual.level=history::PlaybackLevel::Unknown;q.level=actual.level;
   history::PublishClientPlaybackQuality(actual);history::PublishPlaybackQuality(q);
   build_root();assert(!child.entries[quality_index+1].visible); // No Quality: Unavailable placeholder.

@@ -383,7 +383,37 @@
             }
         }
 
+        async function exportSnapshot(uri) {
+            if(uri!==playlistUri||!grid||grid.isConnected===false||nativeRollback||loading)return null;
+            const selectedGrid=grid;
+            let view=nativeView();
+            if(!view||own(view.cache,"nrValidItems")>10000)return null;
+            let original;
+            if(session?.original&&currentFor(session,view)&&session.original.length===own(view.cache,"nrValidItems")) {
+                original=session.original;
+            }else {
+                // Export must not change native filtering, sort or selection.
+                // A filtered/sorted view falls back to the playlist service.
+                if(session||(view.column!=null&&view.order!==0))return null;
+                let data=own(view.source,"invalid")===false&&complete(view,cachedValues(view));
+                if(!data) {
+                    const expected=view;
+                    await view.cache.cacheAll();
+                    await new Promise(resolve=>window.requestAnimationFrame(()=>window.requestAnimationFrame(resolve)));
+                    if(grid!==selectedGrid||playlistUri!==uri||session)return null;
+                    view=nativeView();
+                    if(!sameProvider(view,expected)||!sameSort(view,expected))return null;
+                    data=own(view.source,"invalid")===false&&complete(view,cachedValues(view));
+                }
+                if(!data)return null;
+                original=data.original;
+            }
+            const section=grid.closest?.('[data-testid="playlist-page"]');
+            return {uri,name:section?.querySelector?.('h1')?.textContent||"",items:original.map(entry=>own(entry,"value"))};
+        }
+
         return {
+            exportSnapshot,
             setContext(nextGrid, nextUri) {
                 if (grid === nextGrid && playlistUri === nextUri) return true;
                 if (!reset()) return false;

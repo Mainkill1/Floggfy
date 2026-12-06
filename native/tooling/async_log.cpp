@@ -125,12 +125,12 @@ static const char* LaneName(LogLane lane) noexcept {
 static void WriteBatch(const Record* records,size_t count,LogLane lane) noexcept {
  try {
   const auto settings=GetSettings();
-  if(settings.root.empty()||!LaneEnabled(lane))return;
+  if(settings.data_root.empty()||!LaneEnabled(lane))return;
   const bool diagnostics=lane!=LogLane::Activity;
   std::string batch;batch.reserve(count*1100);
   for(size_t i=0;i<count;++i)batch+=FormatLogRecord(records[i],diagnostics);
-  if(batch.empty()||!EnsureDirectory(settings.root))return;
-  WriteCappedLog(settings.root+LaneFile(lane),batch);
+  if(batch.empty()||!EnsureDirectory(settings.data_root))return;
+  WriteCappedLog(settings.data_root+LaneFile(lane),batch);
  }catch(...) {/* Logging failures must not stop capture or either log queue. */}
 }
 static bool Drain(LogQueue& queue,LogLane lane) noexcept {

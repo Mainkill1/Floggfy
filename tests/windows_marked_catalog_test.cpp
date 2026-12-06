@@ -1,7 +1,9 @@
 #include "../native/ui/marked_catalog.h"
+#include "../native/ui/playlist_export.h"
 #include "../native/media/marked_recording.h"
 #include "../native/tooling/history_settings.h"
 #include "../native/tooling/async_log.h"
+#include "../native/tooling/runtime_paths.h"
 #include "../native/vendor/sqlite/sqlite3.h"
 #include <atomic>
 #include <cassert>
@@ -9,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include <mutex>
 
 using namespace std::chrono_literals;
 namespace fs = std::filesystem;
@@ -18,6 +21,14 @@ const std::string early = "2025-01-01T10:00:01Z";
 const std::string late = "2025-02-01T10:00:01Z";
 std::atomic<bool> block_reader{false}, reader_entered{false}, fail_reader{false}, backfill{false};
 std::atomic<unsigned> starts{0}, finishes{0}, cancels{0}, read_warnings{0}, reads{0};
+std::wstring test_data_root,test_library_root;
+std::mutex test_settings_mutex;
+std::wstring TestLibraryRoot(){std::lock_guard<std::mutex> guard(test_settings_mutex);return test_library_root;}
+std::atomic<unsigned> playlist_refreshes{0};
+void Configure(const std::wstring& root,bool enabled) {
+    {std::lock_guard<std::mutex> guard(test_settings_mutex);test_library_root=root;}
+    history::ConfigureMarkedCatalog(root,enabled);
+}
 std::atomic<unsigned> replies_ready{0}, query_failures{0};
 void ReplyReady() {
     // Delivery must be signalled outside the worker lock, after publication.
@@ -66,7 +77,14 @@ namespace history {
 Settings GetSettings() {
     Settings settings;
     settings.metadata = backfill;
+    settings.data_root=test_data_root;
+    settings.root=TestLibraryRoot();
     return settings;
+}
+bool RefreshPlaylistExports(const std::wstring& root,PlaylistRefreshResult& result,std::wstring&,
+                            PlaylistExportPermit permit,void* context) {
+    assert(root==TestLibraryRoot()&&permit&&permit(context));
+    ++playlist_refreshes;result={};return true;
 }
 void LogEvent(LogKind kind, const char*, const std::string& detail) {
     if (kind == LogKind::Warning && detail == "could not read saved dates; query can be retried") ++query_failures;
@@ -106,11 +124,17 @@ bool BackfillMarkedDate(const std::wstring& path, unsigned) {
 int main() {
     const auto base = fs::temp_directory_path() /
         (L"floggfy-marked-test-" + std::to_wstring(GetCurrentProcessId()));
+    test_data_root=(base/L"Spotify"/L"Floggfy").wstring();
     const auto root = base / L"original";
     const auto other = base / L"other";
     fs::create_directories(root / L"Unmatched");
     fs::create_directories(root / L"DumpStreams");
     fs::create_directories(other);
+    auto spelling=root.wstring();
+    for(auto& c:spelling)if(c>=L'a'&&c<=L'z')c-=L'a'-L'A';
+    assert(history::LibraryIdentity(root.wstring())==history::LibraryIdentity(spelling+L"\\.\\"));
+    assert(history::LibraryIdentity(root.wstring()+L"\\\u00c4")==history::LibraryIdentity(root.wstring()+L"\\\u00e4"));
+    assert(history::MarkedCatalogPath(test_data_root,root.wstring())!=history::MarkedCatalogPath(test_data_root,other.wstring()));
     const auto a = root / L"older.ogg";
     const auto b = root / L"new.flac";
     Write(a, early);
@@ -118,17 +142,17 @@ int main() {
     Write(root / L"Unmatched" / L"ignored.ogg", late);
     Write(root / L"DumpStreams" / L"ignored.flac", late);
     Write(root / L"ignored.flac.partial", late);
-    history::ConfigureMarkedCatalog(root.wstring(), true);
+    Configure(root.wstring(), true);
     assert(Query().empty());
     assert(history::QueueMarkedQuery("notify", {uri}, ReplyReady));
     WaitFor([] { return replies_ready.load() == 1; });
     auto revision = history::MarkedCatalogRevision();
-    history::ConfigureMarkedCatalog(root.wstring(), true);
+    Configure(root.wstring(), true);
     assert(history::MarkedCatalogRevision() == revision);
     history::QueueMarkedFile(root.wstring(), a.wstring());
     history::QueueMarkedFile(root.wstring(), b.wstring());
     WaitFor([&] { return Query() == late; });
-    assert(fs::is_regular_file(root / L"Floggfy-marked.db"));
+    assert(fs::is_regular_file(history::MarkedCatalogPath(test_data_root,root.wstring())));
 
     const char* missing_uri = "spotify:track:0000000000000000000000";
     const auto before_mixed = catalog_selects.load();
@@ -139,7 +163,8 @@ int main() {
     assert(catalog_prepares == 3 && catalog_selects == before_mixed + 1);
 
     sqlite3* competing = nullptr;
-    assert(sqlite3_open((root / L"Floggfy-marked.db").u8string().c_str(), &competing) == SQLITE_OK);
+    assert(sqlite3_open((history::MarkedCatalogPath(test_data_root,root.wstring())).u8string().c_str(), &competing) == SQLITE_OK);
+    assert(sqlite3_exec(competing,"CREATE TABLE migration_evidence(value TEXT); INSERT INTO migration_evidence VALUES('preserved')",nullptr,nullptr,nullptr)==SQLITE_OK);
     assert(sqlite3_exec(competing, "BEGIN EXCLUSIVE", nullptr, nullptr, nullptr) == SQLITE_OK);
     assert(history::QueueMarkedQuery("locked_query", {uri}));
     history::MarkedQueryReply locked;
@@ -200,11 +225,11 @@ int main() {
     assert(Query() == early);
 
     assert(history::QueueMarkedQuery("stale", {uri}));
-    history::ConfigureMarkedCatalog(other.wstring(), true);
+    Configure(other.wstring(), true);
     history::MarkedQueryReply reply;
     assert(!history::TakeMarkedReply(reply));
     assert(Query().empty());
-    history::ConfigureMarkedCatalog(root.wstring(), true);
+    Configure(root.wstring(), true);
     assert(Query() == early);
     assert(history::ToggleMarkedRebuild());
     WaitFor([] { return !history::MarkedRebuildRunning(); });
@@ -234,10 +259,60 @@ int main() {
     assert(paged.dates == (decltype(paged.dates){{uri, late}, {missing_uri, late}}));
     assert(catalog_selects == before_paged + 2);
     assert(starts == 4 && cancels == 1 && finishes == 3);
+    assert(playlist_refreshes==3); // Full rebuilds only; cancelled rebuild did not refresh.
+    fail_reader=true;
+    assert(history::ToggleMarkedRebuild());
+    WaitFor([] { return !history::MarkedRebuildRunning(); });
+    fail_reader=false;
+    assert(playlist_refreshes==3); // Failed reads prevent path refresh as well.
+
+    // Migration copies the whole database (including metadata outside the date
+    // index), isolates library identities, and never changes music files.
+    Configure(other.wstring(),true);
+    assert(Query().empty());
+    const auto migrated=base/L"legacy-library";
+    fs::create_directory(migrated);
+    fs::copy_file(history::MarkedCatalogPath(test_data_root,root.wstring()),migrated/L"Floggfy-marked.db");
+    fs::copy_file(a,migrated/a.filename());
+    const auto original_audio_size=fs::file_size(migrated/a.filename());
+    Configure(migrated.wstring(),true);
+    assert(Query()==early);
+    const auto migrated_db=history::MarkedCatalogPath(test_data_root,migrated.wstring());
+    assert(fs::is_regular_file(migrated_db));
+    assert(!fs::exists(migrated/L"Floggfy-marked.db"));
+    assert(fs::is_regular_file(migrated_db.parent_path()/L"Legacy-marked.db"));
+    assert(fs::file_size(migrated/a.filename())==original_audio_size);
+    sqlite3* migrated_connection=nullptr;
+    assert(sqlite3_open_v2(migrated_db.u8string().c_str(),&migrated_connection,SQLITE_OPEN_READONLY,nullptr)==SQLITE_OK);
+    sqlite3_stmt* evidence=nullptr;
+    assert(sqlite3_prepare_v2(migrated_connection,"SELECT value FROM migration_evidence",-1,&evidence,nullptr)==SQLITE_OK);
+    assert(sqlite3_step(evidence)==SQLITE_ROW);
+    assert(std::strcmp(reinterpret_cast<const char*>(sqlite3_column_text(evidence,0)),"preserved")==0);
+    sqlite3_finalize(evidence);sqlite3_close(migrated_connection);
+
+    // A live WAL database must be backed up through SQLite, never copied as
+    // a bare .db or split from its sidecars. Keep the source open during migration.
+    Configure(other.wstring(),true);
+    assert(Query().empty());
+    const auto wal_library=base/L"legacy-wal";
+    fs::create_directory(wal_library);
+    fs::copy_file(migrated_db,wal_library/L"Floggfy-marked.db");
+    fs::copy_file(a,wal_library/a.filename());
+    sqlite3* wal_source=nullptr;
+    assert(sqlite3_open((wal_library/L"Floggfy-marked.db").u8string().c_str(),&wal_source)==SQLITE_OK);
+    assert(sqlite3_exec(wal_source,"PRAGMA journal_mode=WAL; INSERT INTO migration_evidence VALUES('committed WAL')",nullptr,nullptr,nullptr)==SQLITE_OK);
+    Configure(wal_library.wstring(),true);
+    assert(Query()==early);
+    assert(fs::exists(wal_library/L"Floggfy-marked.db"));
+    const auto wal_destination=history::MarkedCatalogPath(test_data_root,wal_library.wstring());
+    assert(sqlite3_open_v2(wal_destination.u8string().c_str(),&migrated_connection,SQLITE_OPEN_READONLY,nullptr)==SQLITE_OK);
+    assert(sqlite3_prepare_v2(migrated_connection,"SELECT value FROM migration_evidence WHERE value='committed WAL'",-1,&evidence,nullptr)==SQLITE_OK);
+    assert(sqlite3_step(evidence)==SQLITE_ROW);
+    sqlite3_finalize(evidence);sqlite3_close(migrated_connection);sqlite3_close(wal_source);
 
     assert(!history::QueueMarkedQuery("invalid token", {uri}));
     assert(!history::QueueMarkedQuery("large", std::vector<std::string>(257, uri)));
-    history::ConfigureMarkedCatalog(root.wstring(), false);
+    Configure(root.wstring(), false);
     assert(!history::QueueMarkedQuery("disabled", {uri}));
     assert(!history::TakeMarkedReply(reply) && !history::ToggleMarkedRebuild());
     history::StopMarkedCatalog();

@@ -316,7 +316,7 @@ bool ReadMarkedRecording(uint64_t bytes,const MarkedReadAt& read,MarkedRecording
         return false;
     }
     auto uri=std::move(fields.values[Uri]).value_or(std::string{});
-    if(!ValidSpotifyTrackUri(uri))uri.clear();
+    if(!ValidSpotifyMediaUri(uri))uri.clear();
     const bool complete=fields.values[CompleteStream]=="1" || fields.values[CompleteListen]=="1";
     const auto& source=fields.values[CaptureSource];
     const bool owned=complete && source && MatchesRecordingCapture(codec,*source);

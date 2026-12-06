@@ -126,6 +126,13 @@ int main() {
 
     Catalog catalog;catalog.spotify_uri=uri;
     for(unsigned format=0;format<4;++format) {
+        auto episode_tags=TagsFor(format);
+        episode_tags.fields.front().second="spotify:episode:0123456789abcdefghijkl";
+        MarkedRecording episode_record;
+        assert(Read(Encode(format,episode_tags),episode_record));
+        assert(episode_record.uri=="spotify:episode:0123456789abcdefghijkl"&&episode_record.complete);
+        episode_tags.fields.front().second="spotify:episode:invalid";
+        assert(Read(Encode(format,episode_tags),episode_record)&&episode_record.uri.empty());
         auto tags=TagsFor(format);
         auto bytes=Encode(format,tags);
         MarkedRecording mark;

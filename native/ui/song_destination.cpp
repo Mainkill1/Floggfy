@@ -61,7 +61,9 @@ struct DestinationTryExclusive {
     ~DestinationTryExclusive(){if(locked)ReleaseSRWLockExclusive(&destination_lock);}
 };
 static bool SameCatalog(const Catalog& x,const Catalog& y) {
-    return x.kind==y.kind && x.artist==y.artist && x.folder_artist==y.folder_artist && x.legacy_artist==y.legacy_artist && x.album==y.album && x.title==y.title &&
+    return x.kind==y.kind && x.music_layout==y.music_layout &&
+        x.path_template==y.path_template && x.track_artist==y.track_artist && x.year==y.year &&
+        x.artist==y.artist && x.folder_artist==y.folder_artist && x.legacy_artist==y.legacy_artist && x.album==y.album && x.title==y.title &&
         x.author==y.author && x.series==y.series && x.book==y.book && x.show==y.show &&
         x.track==y.track && x.episode_year==y.episode_year && x.disc==y.disc &&
         x.spotify_uri==y.spotify_uri && x.spotify_album_uri==y.spotify_album_uri && x.duration==y.duration;
@@ -80,8 +82,10 @@ static std::uint64_t IntentKey(std::uint64_t identity,const std::wstring& root,c
     std::uint64_t hash=kFnv1aOffset;
     auto number=[&](std::uint64_t value) {for(unsigned i=0;i<8;++i)hash=Fnv1aByte(hash,uint8_t(value>>(i*8)));};
     auto wide=[&](const std::wstring& value) {number(value.size());for(wchar_t c:value)number(unsigned(c));};
-    number(identity);number(generation);number(music_folder);number(track_numbers);number(unsigned(catalog.kind));wide(root);
-    for(const auto* value:{&catalog.artist,&catalog.folder_artist,&catalog.legacy_artist,&catalog.album,&catalog.title,&catalog.author,&catalog.series,&catalog.book,&catalog.show})wide(*value);
+    number(identity);number(generation);number(music_folder);number(track_numbers);
+    number(unsigned(catalog.kind));number(unsigned(catalog.music_layout));wide(root);
+    for(const auto* value:{&catalog.artist,&catalog.folder_artist,&catalog.legacy_artist,&catalog.album,&catalog.title,&catalog.author,&catalog.series,&catalog.book,&catalog.show,&catalog.path_template,&catalog.track_artist})wide(*value);
+    number(catalog.year);
     number(catalog.track);number(catalog.episode_year);number(catalog.disc);
     number(catalog.spotify_uri.size());for(unsigned char c:catalog.spotify_uri)number(c);
     number(catalog.spotify_album_uri.size());for(unsigned char c:catalog.spotify_album_uri)number(c);

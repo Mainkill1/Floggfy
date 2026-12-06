@@ -6,9 +6,15 @@
 
 static std::wstring helper_warning_path;
 static std::string helper_warning_text;
-namespace network { bool Initialize(HMODULE,bool,int) {return true;} bool Enabled() {return false;} }
+namespace network { bool Initialize(HMODULE,bool,int) {return true;} bool Enabled() {return false;} bool Available(){return false;} }
 namespace updates {
 bool Initialize(bool){return true;}
+bool Available(){return false;}
+bool InstallSpotifyDllPreload(HMODULE) noexcept {return false;}
+void ConfigureSpotifyDllPreload(bool) noexcept {}
+bool SpotifyDllPreloadInstalled() noexcept {return false;}
+bool SpotifyDllExecutableLoadComplete() noexcept {return false;}
+bool MigrateLegacyUpdateAcl(DWORD*) noexcept {return true;}
 bool Attach(HMODULE){return true;}
 bool Blocked(){return false;}
 DWORD LastError(){return 0;}
@@ -18,7 +24,7 @@ void FinalizeToDiskMenu(bool){}
 void StartAudioHistory(HMODULE,HMODULE){}
 extern "C" MH_STATUS WINAPI MH_ApplyQueued(){return MH_OK;}
 namespace privacy {
-bool PrepareCrash(bool,HMODULE,int) noexcept {return false;}
+bool PrepareCrash(bool,HMODULE,int,bool) noexcept {return false;}
 void FinalizeCrash(bool) noexcept {}
 CrashStatus GetCrashStatus() noexcept {return {};}
 bool Prepare(HMODULE,bool) noexcept {return false;}
@@ -103,7 +109,7 @@ void Settings() {
     const auto folder=exe.substr(0,exe.find_last_of(L'\\'));
     assert(WritePrivateProfileStringW(L"To Disk",L"Save Location",folder.c_str(),path.c_str()));
     LogHelperNetworkFailure();
-    assert(helper_warning_path==folder+L"\\Floggfy.log");
+    assert(helper_warning_path==folder+L"\\Floggfy\\Floggfy.log");
     assert(helper_warning_text.find("coverage is partial")!=std::string::npos);
     assert(helper_warning_text.find("pid=")!=std::string::npos);
     helper_warning_text.clear();

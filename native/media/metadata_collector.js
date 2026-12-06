@@ -379,6 +379,7 @@
   while(queue.length&&walked<8000&&clock()<deadline){
    const o=queue.pop();if(!object(o)||seen.has(o))continue;
    seen.add(o);walked++;
+   try{own(window,'__floggfyPlaylistObserve')?.(o);}catch{}
    if(typeof observeArtwork==='function')try{observeArtwork(o);}catch{}
    // getState is the PlayerAPI's local snapshot accessor. No other client
    // methods are called (including registry.resolve and query fetchers).

@@ -545,7 +545,7 @@ static void TestAutoSkipDownloaded() {
   std::puts("PASS: auto-skip waits for exact quality and successful metadata, preserves upgrades, deduplicates instances and ignores podcasts");
 }
 static std::string ReadActivityLog() {
-  const auto path=WindowsPath(GetSettings().root+L"\\Floggfy.log");
+  const auto path=WindowsPath(GetSettings().data_root+L"\\Floggfy.log");
   HANDLE f=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
   if(f==INVALID_HANDLE_VALUE)return {};
   DWORD size=GetFileSize(f,nullptr),n=0;std::string text;

@@ -19,6 +19,7 @@
 #include <memory>
 #include <filesystem>
 #include <algorithm>
+#include "../tooling/hook_compatibility.h"
 
 namespace privacy {
 namespace {
@@ -73,6 +74,7 @@ bool Releasable(void* p) noexcept {
 }
 void Drop(void* p) noexcept {if(p)static_cast<Base*>(p)->release(static_cast<Base*>(p));}
 void Unsupported() noexcept {unsupported.fetch_add(1,std::memory_order_relaxed);dirty=true;}
+void RootUnsupported() noexcept {hooks::compatibility::Publish(hooks::compatibility::Hook::Telemetry,hooks::compatibility::Status::Unsupported);Unsupported();}
 void Count(Rule rule) noexcept {blocked[static_cast<unsigned>(rule)].fetch_add(1,std::memory_order_relaxed);dirty=true;}
 Rule RequestRule(Request* request) noexcept {
  if(!free_string||!Prefix(request,sizeof(Base)+2*sizeof(void*))||!Memory(request->methods[1],1,true)){Unsupported();return Rule::Allow;}
@@ -369,12 +371,17 @@ void DrainDumps() noexcept {
 }
 
 struct CallbackHook {
+ hooks::compatibility::Hook hook;
+ explicit CallbackHook(hooks::compatibility::Hook id):hook(id){}
  SRWLOCK lock=SRWLOCK_INIT;
  std::atomic<void*> target{nullptr},original{nullptr};
  std::atomic<bool> active{false};
  bool Install(void* address,void* callback) noexcept {
-  if(!Memory(address,1,true)){Unsupported();return false;}
-  if(active.load(std::memory_order_acquire)){if(target.load()==address)return true;Unsupported();return false;}
+  if(active.load(std::memory_order_acquire)){
+   if(target.load()==address){hooks::compatibility::Publish(hook,hooks::compatibility::Status::Active);return true;}
+   Unsupported();return false;
+  }
+  if(!Memory(address,1,true)){hooks::compatibility::Publish(hook,hooks::compatibility::Status::Unsupported);Unsupported();return false;}
   if(!TryAcquireSRWLockExclusive(&lock)){Unsupported();return false;}
   auto installed=target.load();MH_STATUS status=MH_OK;
   if(installed&&installed!=address){ReleaseSRWLockExclusive(&lock);Unsupported();return false;}
@@ -382,12 +389,14 @@ struct CallbackHook {
   // Enabling suspends other threads, so do not hold our callback lock here.
   ReleaseSRWLockExclusive(&lock);
   if(status==MH_OK)status=MH_EnableHook(address);
-  if(status==MH_OK||status==MH_ERROR_ENABLED){active.store(true,std::memory_order_release);dirty=true;return true;}
+  if(status==MH_OK||status==MH_ERROR_ENABLED){active.store(true,std::memory_order_release);dirty=true;hooks::compatibility::Publish(hook,hooks::compatibility::Status::Active);return true;}
+  hooks::compatibility::Publish(hook,hooks::compatibility::Status::Retrying);
   Unsupported();return false;
  }
  template<class F> F Original()const noexcept{return reinterpret_cast<F>(original.load(std::memory_order_acquire));}
 };
-CallbackHook create_hook,handler_hook,resource_hook,before_hook;
+CallbackHook create_hook{hooks::compatibility::Hook::Telemetry},handler_hook{hooks::compatibility::Hook::TelemetryHandler},
+ resource_hook{hooks::compatibility::Hook::TelemetryResource},before_hook{hooks::compatibility::Hook::TelemetryBefore};
 // Owned exclusively by the startup worker. All callback/trampoline storage
 // remains alive even when a shared batch enables only a prefix before failing.
 bool preparation_attempted=false,root_prepared=false;
@@ -477,24 +486,25 @@ bool Prepare(HMODULE cef,bool preference) noexcept {
  win32::LastError error;
  if(preparation_attempted)return false;
  preparation_attempted=true;
+ hooks::compatibility::Publish(hooks::compatibility::Hook::Telemetry,hooks::compatibility::Status::Installing);
  try{
   const auto settings=EffectiveOptions(history::GetSettings());ConfigureCategories(settings);
-  if(preference&&settings.dump_telemetry&&!settings.root.empty()){dump.location=settings.root;GetSystemTime(&dump.started);dump.enabled=true;}
+  if(preference&&settings.dump_telemetry&&!settings.data_root.empty()){dump.location=settings.data_root;GetSystemTime(&dump.started);dump.enabled=true;}
  }catch(...){preference=false;}
  enabled.store(preference,std::memory_order_release);dirty=true;
  if(!preference)return false;
- if(!cef){Unsupported();return false;}
+ if(!cef){RootUnsupported();return false;}
  free_string=Export<decltype(free_string)>(cef,"cef_string_userfree_utf16_free");
- if(!Memory(reinterpret_cast<void*>(free_string),1,true)){free_string=nullptr;Unsupported();return false;}
- const auto status=MH_Initialize();if(status!=MH_OK&&status!=MH_ERROR_ALREADY_INITIALIZED){Unsupported();return false;}
+ if(!Memory(reinterpret_cast<void*>(free_string),1,true)){free_string=nullptr;RootUnsupported();return false;}
+ const auto status=MH_Initialize();if(status!=MH_OK&&status!=MH_ERROR_ALREADY_INITIALIZED){RootUnsupported();return false;}
  auto address=Export<void*>(cef,"cef_urlrequest_create");
- if(!Memory(address,1,true)){Unsupported();return false;}
+ if(!Memory(address,1,true)){RootUnsupported();return false;}
  void* trampoline=nullptr;
- if(MH_CreateHook(address,reinterpret_cast<void*>(CreateRequest),&trampoline)!=MH_OK){Unsupported();return false;}
+ if(MH_CreateHook(address,reinterpret_cast<void*>(CreateRequest),&trampoline)!=MH_OK){RootUnsupported();return false;}
  create_hook.original.store(trampoline,std::memory_order_release);
  create_hook.target.store(address,std::memory_order_release);
  // Queueing changes no executable code and never suspends another thread.
- if(MH_QueueEnableHook(address)!=MH_OK){MH_QueueDisableHook(address);Unsupported();return false;}
+ if(MH_QueueEnableHook(address)!=MH_OK){MH_QueueDisableHook(address);RootUnsupported();return false;}
  root_prepared=true;
  return true;
 }
@@ -502,17 +512,17 @@ void Finalize(bool applied) noexcept {
  win32::LastError error;
  if(!root_prepared)return;
  root_prepared=false;
- if(applied){create_hook.active.store(true,std::memory_order_release);dirty=true;return;}
+ if(applied){create_hook.active.store(true,std::memory_order_release);dirty=true;hooks::compatibility::Publish(hooks::compatibility::Hook::Telemetry,hooks::compatibility::Status::Active);return;}
  const auto target=create_hook.target.load(std::memory_order_acquire);
  // DisableHook(ERROR_DISABLED) does not clear queued enable intent. Clear it
  // explicitly before disabling a potentially activated prefix of the batch.
  const auto queued=MH_QueueDisableHook(target);
  const auto disabled=MH_DisableHook(target);
  if(disabled==MH_OK||disabled==MH_ERROR_DISABLED||disabled==MH_ERROR_NOT_CREATED)create_hook.active=false;
- if(queued!=MH_OK&&queued!=MH_ERROR_NOT_CREATED)Unsupported();
+ if(queued!=MH_OK&&queued!=MH_ERROR_NOT_CREATED)RootUnsupported();
  // Never remove a trampoline after activation was attempted: a resumed thread
  // can be entering its detour, and secondary callback hooks may already exist.
- Unsupported();
+ RootUnsupported();
 }
 void ObserveClient(void* client) noexcept {
  win32::LastError error;

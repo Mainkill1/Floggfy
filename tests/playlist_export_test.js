@@ -1,0 +1,146 @@
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const test = require("node:test");
+const source = fs.readFileSync(require.resolve("../native/ui/playlist_export.js"), "utf8");
+const uri = "spotify:playlist:" + "P".repeat(22);
+const track = n => ({uri: "spotify:track:" + n.repeat(22), name: "Song " + n,
+    artists: [{name: "Artist"}], album: {name: "Album", artists: [{name: "Album Artist"}]},
+    trackNumber: 3, discNumber: 1, duration: {milliseconds: 123456}});
+function fixture(items = [track("A"), track("B"), track("A")]) {
+    const messages = [], calls = [];
+    const state = {context: {uri}, item: items[0]};
+    const api = {getMetadata: async () => ({name: "Night / café"}),
+        async getContents(id, options) {
+            calls.push([id, options]);
+            return {offset: options.offset, totalLength: items.length,
+                items: items.slice(options.offset, options.offset + options.limit)};
+        }};
+    const window = {__floggfyMarkedCurrentPlayer: () => ({getState: () => state}),
+        Spicetify: {Platform: {PlaylistAPI: api}}};
+    vm.runInNewContext(source, {window, console: {log: line => messages.push(line)}, setTimeout, clearTimeout});
+    return {window, state, api, calls, messages};
+}
+test("exports complete playlist order, duplicate occurrences and Unicode metadata", async () => {
+    const f = fixture();
+    await f.window.__floggfyExportPlayingPlaylist(1);
+    const text = f.messages.join("\n");
+    assert.match(text, /1\|begin\|spotify:playlist:P{22}\|Night%20%2F%20caf%C3%A9\|3/);
+    assert.match(text, /1\|item\|0\|spotify:track:A{22}\|Song%20A\|Artist\|Album\|Album%20Artist\|3\|1\|123/);
+    assert.match(text, /1\|item\|2\|spotify:track:A{22}/);
+    assert.match(text, /1\|end/);
+    assert.equal(f.calls[0][0], uri);
+    assert.equal(f.calls[0][1].offset, 0);
+});
+test("retains unavailable-track identity and reports availability separately from disk policy",async()=>{
+    const available=track("A"),unavailable=track("B");
+    available.isPlayable=true;unavailable.isPlayable=false;
+    const f=fixture([available,unavailable]);
+    await f.window.__floggfyExportPlayingPlaylist(12);
+    const text=f.messages.join("\n");
+    assert.match(text,/12\|begin\|.*\|2/);
+    assert.match(text,/12\|item\|0\|[^\n]*\|0\|1(?:\n|$)/);
+    assert.match(text,/12\|item\|1\|spotify:track:B{22}\|[^\n]*\|0\|0(?:\n|$)/);
+});
+test("loads all pages and suppresses repeated polling of the same request", async () => {
+    const f = fixture(Array.from({length: 503}, () => track("A")));
+    await f.window.__floggfyExportPlayingPlaylist(2);
+    assert.ok(f.calls.length >= 3);
+    assert.match(f.messages.join("\n"), /2\|item\|502\|/);
+    const calls = f.calls.length;
+    await f.window.__floggfyExportPlayingPlaylist(2);
+    assert.equal(f.calls.length, calls);
+});
+test("rejects an incomplete page and a changing playback context", async () => {
+    for (const change of [false, true]) {
+        const f = fixture();
+        f.api.getContents = async () => {
+            if (change) f.state.context.uri = "spotify:album:" + "X".repeat(22);
+            return {offset: 0, totalLength: 3, items: [track("A")]};
+        };
+        await f.window.__floggfyExportPlayingPlaylist(3);
+        assert.match(f.messages.join("\n"), /3\|error\|/);
+        assert.doesNotMatch(f.messages.join("\n"), /3\|end/);
+    }
+});
+test("non-playlist contexts do not fetch or export the visible page", async () => {
+    const f = fixture(); f.state.context.uri = "spotify:album:" + "X".repeat(22);
+    await f.window.__floggfyExportPlayingPlaylist(4);
+    assert.equal(f.calls.length, 0);
+    assert.match(f.messages.join("\n"), /4\|error\|/);
+});
+test("discovers native playlist services without Spicetify and escapes protocol separators", async () => {
+    const item = track("A"); item.name = "line\nwith|separators";
+    const f = fixture([item]); delete f.window.Spicetify;
+    f.window.__floggfyPlaylistObserve({_map: new Map([[Symbol("PlaylistAPI"), {instance: f.api}]])});
+    await f.window.__floggfyExportPlayingPlaylist(5);
+    assert.match(f.messages.join("\n"), /line%0Awith%7Cseparators/);
+    assert.match(f.messages.join("\n"), /5\|end/);
+});
+test("native singular album artist, multi-credit normalization and release year match local naming", async () => {
+    const item = track("A");
+    item.album = {name: "Album", artist: {name: "Various Artists"}};
+    item.artists = [{name: "One"}, {name: "Two"}, {name: "One"}];
+    item.release = {date: "2024-03-10", precision: "day"};
+    const f = fixture([item]); delete f.window.Spicetify;
+    f.window.__floggfyPlaylistObserve(f.api);
+    await f.window.__floggfyExportPlayingPlaylist(6);
+    assert.match(f.messages.join("\n"), /Song%20A\|One%3B%20Two\|Album\|Various%20Artists\|3\|1\|123\|2024/);
+    assert.match(f.messages.join("\n"), /6\|end/);
+});
+test("rejects same-count playlist edits between pages", async () => {
+    const items = Array.from({length: 251}, (_, i) => ({...track("A"),
+        uri: "spotify:track:" + String(i).padStart(22, "0"), uid: "row-" + i}));
+    const f = fixture(items), contents = f.api.getContents.bind(f.api);
+    let reads = 0;
+    f.api.getContents = async (...args) => {
+        if (++reads === 2) items.unshift(items.pop());
+        return contents(...args);
+    };
+    await f.window.__floggfyExportPlayingPlaylist(7);
+    assert.match(f.messages.join("\n"), /7\|error\|/);
+    assert.doesNotMatch(f.messages.join("\n"), /7\|end/);
+});
+test("root-library discovery cannot replace the playing-playlist service", async () => {
+    const f=fixture();delete f.window.Spicetify;
+    f.api._playlistDataClient={};
+    f.window.__floggfyPlaylistObserve(f.api);
+    f.window.__floggfyPlaylistObserve({
+        _rootlistDataClient:{},_playlistDataClient:{},getPlaylist(){},
+        async getMetadata(){return {nrWritablePlaylistsAndFolders:5};},
+        async getContents(){return {type:"folder",items:[{uri}],totalItemCount:1};}
+    });
+    await f.window.__floggfyExportPlayingPlaylist(8);
+    assert.match(f.messages.join("\n"),/8\|end/);
+    assert.doesNotMatch(f.messages.join("\n"),/8\|error/);
+});
+test("reuses the complete Saved-sort snapshot instead of reading visible rows or refetching", async () => {
+    const items=[track("A"),track("B"),track("A")],f=fixture(items);
+    let reads=0;
+    f.window.__floggfyReadMarkedPlaylistSnapshot=async id=>{
+        assert.equal(id,uri);++reads;
+        return {uri,name:"Complete native list",items};
+    };
+    f.api.getContents=()=>assert.fail("complete Saved snapshot should be reused");
+    await f.window.__floggfyExportPlayingPlaylist(9);
+    assert.equal(reads,1);
+    assert.match(f.messages.join("\n"),/9\|begin\|.*\|Complete%20native%20list\|3/);
+    assert.match(f.messages.join("\n"),/9\|item\|2\|spotify:track:A{22}/);
+});
+test("a complete filtered Saved view cannot truncate the exported playlist",async()=>{
+    const f=fixture();
+    f.api.getMetadata=async()=>({name:"Unfiltered playlist",totalLength:3,unfilteredTotalLength:3});
+    f.window.__floggfyReadMarkedPlaylistSnapshot=async()=>({uri,name:"Filtered view",items:[track("A")]});
+    await f.window.__floggfyExportPlayingPlaylist(10);
+    assert.match(f.messages.join("\n"),/10\|begin\|.*\|Unfiltered%20playlist\|3/);
+    assert.match(f.messages.join("\n"),/10\|item\|2\|/);
+});
+test("native playlist pages may report zero offset while returning the requested rows",async()=>{
+    const items=Array.from({length:503},(_,i)=>({...track("A"),uid:"occurrence-"+i})),f=fixture(items);
+    const read=f.api.getContents.bind(f.api);
+    f.api.getContents=async(...args)=>({...await read(...args),offset:0});
+    await f.window.__floggfyExportPlayingPlaylist(11);
+    assert.match(f.messages.join("\n"),/11\|item\|502\|/);
+    assert.match(f.messages.join("\n"),/11\|end/);
+});

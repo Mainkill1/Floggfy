@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Package the automatic DLL and the separate launcher ZIP."""
 import argparse
-import hashlib
 from pathlib import Path
 import shutil
 import tempfile
@@ -15,35 +14,40 @@ if not version or any(c not in '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL
 root = Path(__file__).resolve().parent
 out = root / 'dist'
 out.mkdir(exist_ok=True)
+vendor = root / 'native' / 'vendor'
+
+readme = (root / 'docs' / 'releases' / 'launcher-readme.md').read_text(encoding='utf-8')
+readme_sections = [readme.format(version=version).strip(), '## Licenses and notices']
+notices = (
+    ('Floggfy', root / 'LICENSE'),
+    ('Soggfy', vendor / 'soggfy' / 'LICENSE.txt'),
+    ('MinHook', vendor / 'minhook' / 'LICENSE.txt'),
+    ('libogg', vendor / 'libogg' / 'LICENSE.txt'),
+    ('Chromium Embedded Framework', vendor / 'cef' / 'LICENSE.txt'),
+    ('stb and stb_image_write', vendor / 'stb' / 'LICENSE.txt'),
+    ('minimp4', vendor / 'minimp4' / 'LICENSE'),
+    ('libwebp license', vendor / 'libwebp' / 'COPYING'),
+    ('libwebp patent grant', vendor / 'libwebp' / 'PATENTS'),
+    ('libwebp contributors', vendor / 'libwebp' / 'AUTHORS'),
+    ('MinGW-w64 runtime', vendor / 'mingw-w64' / 'COPYING.runtime'),
+)
+for name, source in notices:
+    notice = source.read_text(encoding='utf-8-sig').strip()
+    readme_sections.append(f'### {name}\n\n```text\n{notice}\n```')
+
+# The puff header opens with its redistribution notice.
+puff_header = (vendor / 'puff' / 'puff.h').read_text(encoding='utf-8')
+puff_notice, end, _ = puff_header.partition('*/')
+if not end:
+    raise ValueError('Missing puff license comment')
+readme_sections.append(f'### puff\n\n```text\n{puff_notice}{end}\n```')
+
 payloads = {
     'Floggfy.exe': (root / 'build' / 'Floggfy.exe').read_bytes(),
     'Floggfy.dll': (root / 'build' / 'version.dll').read_bytes(),
+    'README.md': ('\n\n'.join(readme_sections) + '\n').encode('utf-8'),
+    'SpotifyHistory.ini': (root / 'SpotifyHistory.ini').read_bytes(),
 }
-payloads['SHA256SUMS.txt'] = ''.join(
-    f'{hashlib.sha256(data).hexdigest()}  {name}\n'
-    for name, data in payloads.items()).encode()
-for name in ['README.md', 'AUDIO-HISTORY.md', 'LICENSE', 'SpotifyHistory.ini']:
-    payloads[name] = (root / name).read_bytes()
-payloads['tools/spotify_update_patch.py'] = (root / 'tools/spotify_update_patch.py').read_bytes()
-for vendor in ['minhook', 'libogg', 'cef', 'soggfy', 'stb']:
-    payloads[f'third-party/{vendor}/LICENSE.txt'] = (
-        root / 'native' / 'vendor' / vendor / 'LICENSE.txt').read_bytes()
-payloads['third-party/minimp4/LICENSE'] = (
-    root / 'native' / 'vendor' / 'minimp4' / 'LICENSE').read_bytes()
-for vendor, names in {
-    'libwebp': ['COPYING', 'PATENTS', 'AUTHORS', 'README.floggfy.md'],
-    'sqlite': ['README.md', 'sqlite3.h'],
-    'stb_image_write': ['README.floggfy.md', 'stb_image_write.h'],
-}.items():
-    for name in names:
-        payloads[f'third-party/{vendor}/{name}'] = (
-            root / 'native' / 'vendor' / vendor / name).read_bytes()
-# Keep the inflate decoder's license with the binary distribution.
-for name in ['puff.h', 'UPSTREAM.md']:
-    payloads[f'third-party/puff/{name}'] = (
-        root / 'native' / 'vendor' / 'puff' / name).read_bytes()
-for name in ['telemetry-testing.md', 'telemetry-schema-source.md', 'telemetry-schema-1.3.9.2055.json']:
-    payloads[f'docs/{name}'] = (root / 'docs' / name).read_bytes()
 path = out / f'Floggfy-v{version}-Launcher-Windows-x64.zip'
 # Complete both outputs before replacing or removing any published files.
 stage = Path(tempfile.mkdtemp(dir=out, prefix='.package-release-'))

@@ -1114,8 +1114,10 @@ static void TraceCaptureDisposition(const Capture& capture,const char* event,con
         capture.lossless?FlacReaderDetail(capture.flac_source.reason):"not-flac");
     DecisionLog(line);
 }
-static Catalog CatalogFor(const Media& media) {
+static Catalog CatalogFor(const Media& media,MusicLayout music_layout=MusicLayout::Organized,const std::wstring& path_template={}) {
     Catalog c; c.spotify_uri=media.spotify_uri; c.title=media.title; c.album=media.album; c.track=media.track;c.duration=media.duration;
+    c.music_layout=music_layout;
+    c.path_template=path_template;c.track_artist=media.artist;
     c.artist=media.album_artist.empty() ? media.artist : media.album_artist;
     c.folder_artist=media.album_artist;
     if(media.spotify_uri.rfind("spotify:episode:",0)==0) {
@@ -1127,7 +1129,7 @@ static void QueueFilenameCheck(const Media&,const Settings&);
 static void CancelFilenameChecks();
 static void PublishCurrentDestination(const Media& media,const Settings& settings) {
     PublishSongDestination(media.title.empty() ? 0 : PlaybackIdentity(media.PlaybackKey()),
-                           settings.root,CatalogFor(media),settings.music_folder,settings.generation,settings.track_number_in_filename);
+                           settings.root,CatalogFor(media,settings.music_layout,settings.music_path_template),settings.music_folder,settings.generation,settings.track_number_in_filename);
 }
 static void UpdateCurrentDestination(const Media* ready,const Media& last_ready,bool unavailable,const Settings& settings) {
     Media item;
@@ -1166,7 +1168,7 @@ static std::string SavedAudioDetails(const Quality& quality,size_t bytes) {
 }
 static std::string ExistingSkipReason(const RecordingFile& inspected,const Quality& incoming,const Catalog& catalog) {
     if(!inspected.complete)return "existing file quality could not be verified; retained";
-    if(!MatchesRecording(inspected,catalog))return "different recording found at destination; retained";
+    if(!MatchesExistingRecording(inspected,catalog))return "different recording found at destination; retained";
     if(!inspected.owned)return "existing file is not a Floggfy recording; retained";
     const auto& existing=inspected.quality;
     const bool same=existing.codec==incoming.codec && existing.rate && existing.rate==incoming.rate &&
@@ -1201,7 +1203,7 @@ static bool FilenameStillCurrent(void* argument) {
 // publication worker invokes this helper; menu/capture code never renames files.
 static FilenameConversion ConvertResolvedFilename(RecordingDestination& resolved,const Catalog& catalog,
     const Settings& settings,const wchar_t* extension,uint64_t serial=0,bool duplicates=false) {
-    if(!settings.convert_numbered_filenames || settings.track_number_in_filename ||
+    if(HasMusicPathTemplate(catalog) || !settings.convert_numbered_filenames || settings.track_number_in_filename ||
        resolved.state!=RecordingDestinationState::Existing || !resolved.recording.complete || !resolved.recording.owned)
         return FilenameConversion::Unchanged;
     const auto latest=GetSettings();
@@ -1255,6 +1257,8 @@ static bool PublicationStillCurrent(void* context) {
     }
     return latest.destination_revision==permit.settings.destination_revision&&
         latest.root==permit.settings.root&&latest.music_folder==permit.settings.music_folder&&
+        latest.music_layout==permit.settings.music_layout&&
+        latest.music_path_template==permit.settings.music_path_template&&
         latest.track_number_in_filename==permit.settings.track_number_in_filename&&
         latest.convert_numbered_filenames==permit.settings.convert_numbered_filenames&&
         permit.preferences.Matches(latest)&&MetadataRevision()==permit.metadata_revision;
@@ -1405,12 +1409,13 @@ static AacPreparation PreparePublicationAac(Capture& capture,const Tags& tags,
        !ReserveConstruction(capture,size_t(plan.peak_bytes-external)))return AacPreparation::MuxMemory;
     return MakeAacM4a(info,packets,tags,output,error,nullptr,external)?AacPreparation::Ready:AacPreparation::MuxFailed;
 }
-static bool VerifiedExistingPublication(const std::wstring& path,const Catalog& catalog,RecordingFile* inspected=nullptr) {
+static bool VerifiedExistingPublication(const std::wstring& path,const Catalog& catalog,RecordingFile* inspected=nullptr,
+    bool allow_external=false) {
     const win32::Handle file{CreateFileW(WindowsPath(path).c_str(),GENERIC_READ,FILE_SHARE_READ,
         nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
     RecordingFile recording;
-    if(!ReadLockedRecording(file.value,recording)||!recording.complete||
-       !MatchesRecording(recording,catalog))return false;
+    if(!ReadLockedRecording(file.value,recording)||!recording.complete)return false;
+    if(!(allow_external?MatchesExistingRecording(recording,catalog):MatchesRecording(recording,catalog)))return false;
     if(inspected)*inspected=std::move(recording);
     return true;
 }
@@ -1482,7 +1487,7 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
     auto settings=GetSettings();
     const PublicationPreferences preferences(settings);
     const auto metadata_revision=MetadataRevision();
-    auto catalog=CatalogFor(heard.media);
+    auto catalog=CatalogFor(heard.media,settings.music_layout,settings.music_path_template);
     Quality quality=c.Encoding();
     if(settings.capture_epoch!=expected_epoch || !PublicationEnabled(quality.codec,catalog.kind,settings)) return finish(Publication::Cancelled,"skipped","capture settings changed or downloads/format disabled");
     Tags tags;
@@ -1505,7 +1510,7 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
     // Use the same RAM-only canonical catalog as Song probing. Enrichment may
     // arrive while a completed listen waits for publication; make final tags
     // and path planning agree before inspecting any existing recording.
-    catalog=CatalogFor(heard.media);ApplyCatalogIdentity(tags,catalog);
+    catalog=CatalogFor(heard.media,settings.music_layout,settings.music_path_template);ApplyCatalogIdentity(tags,catalog);
     DestinationPermit permit{settings,preferences,expected_epoch,quality.codec,catalog.kind,metadata_revision,Publication::Replan};
     if(!PublicationStillCurrent(&permit))return finish(permit.rejected,"deferred","publication inputs changed; completed audio retained");
     PublicationDestinations destinations;
@@ -1555,7 +1560,7 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
             result=FillExistingRecording(resolved,tags,catalog,settings);
         if(result==FileMetadataUpdate::Skipped&&!PublicationStillCurrent(&permit))
             return finish(permit.rejected,"deferred",plan_changed);
-        if(!VerifiedExistingPublication(destination,catalog))
+        if(!VerifiedExistingPublication(destination,catalog,nullptr,true))
             return finish(Publication::Replan,"deferred",result==FileMetadataUpdate::Failed
                 ?"existing recording unavailable after metadata update; source retained"
                 :"existing recording changed before acknowledgement; source retained");
@@ -1664,7 +1669,7 @@ struct DumpWorkerLifetime {
     DumpWorkerLifetime(){dump_worker_count.fetch_add(1,std::memory_order_acq_rel);}
     ~DumpWorkerLifetime(){if(dump_worker_count.fetch_sub(1,std::memory_order_acq_rel)==1)stream_dump::Stop();}
 };
-static hooks::InitController audio_init;
+static hooks::InitController audio_init(1000,hooks::compatibility::Hook::AudioCapture);
 static bool QueueReleaseAudit(Capture& capture,const char* reason,
                               const ownership::DecoderOwnershipTracker* tracker=nullptr) {
     ReleaseAuditJob job;job.reason=reason;
@@ -1736,13 +1741,13 @@ static void QueueFilenameCheck(const Media& media,const Settings& settings) {
         const auto metadata_revision=update?MetadataRevision():0;
         const auto media_identity=PlaybackIdentity(media.PlaybackKey());
         const auto quality=auto_skip?ReadPlaybackQuality():PlaybackQualitySnapshot{};
-        auto catalog=CatalogFor(media);
+        auto catalog=CatalogFor(media,settings.music_layout,settings.music_path_template);
         std::string key;
         auto text=[&](const std::string& value){key+=std::to_string(value.size())+":"+value;};
         auto wide=[&](const std::wstring& value){text(Utf8(value));};
         // Use raw identity, not sanitized filenames: A/B and A:B may share a
         // basename but are still distinct recordings when Spotify URI is absent.
-        const std::wstring* fields[]={&settings.root,&catalog.title,&catalog.artist,&catalog.folder_artist,&catalog.legacy_artist,&catalog.album,&catalog.author,&catalog.series,&catalog.book,&catalog.show};
+        const std::wstring* fields[]={&settings.root,&catalog.title,&catalog.artist,&catalog.folder_artist,&catalog.legacy_artist,&catalog.album,&catalog.author,&catalog.series,&catalog.book,&catalog.show,&catalog.path_template,&catalog.track_artist};
         for(const auto* field:fields)wide(*field);
         text(catalog.spotify_uri);text(catalog.spotify_album_uri);
         if(auto_skip) {
@@ -1755,7 +1760,7 @@ static void QueueFilenameCheck(const Media& media,const Settings& settings) {
         key+=std::to_string(unsigned(catalog.kind))+":"+std::to_string(catalog.track)+":"+
             std::to_string(catalog.disc)+":"+std::to_string(catalog.episode_year)+":"+
             std::to_string(catalog.duration)+":"+std::to_string(settings.generation)+":"+std::to_string(settings.music_folder)+":"+
-            std::to_string(metadata_revision);
+            std::to_string(unsigned(catalog.music_layout))+":"+std::to_string(catalog.year)+":"+std::to_string(metadata_revision);
         // Invalidate the previous intent even if submission loses the try-lock.
         // Retrying this same intent preserves its serial instead of starving I/O.
         if(key!=last_filename_check_key || last_filename_check_serial!=filename_check_serial.load(std::memory_order_acquire)) {
@@ -3948,7 +3953,7 @@ static DWORD WINAPI Worker(LPVOID) {
     try {
         const auto dump_preferences=GetSettings();
         if(dump_preferences.dump_streams) {
-            const bool started=stream_dump::Start(dump_preferences.root);
+            const bool started=stream_dump::Start(dump_preferences.data_root);
             if(started)LogEvent(LogKind::Activity,"dump","DumpStreams started: "+Utf8(stream_dump::SessionFolder()));
             else LogEvent(LogKind::Warning,"warning","DumpStreams could not start");
         }
@@ -4129,6 +4134,10 @@ static DWORD WINAPI Worker(LPVOID) {
         workers_running.store(false,std::memory_order_release);
         for(auto* hook:installed_audio_hooks)if(hook)MH_DisableHook(hook);
         installed_audio_hooks={};
+        if(audio_init.State()==hooks::InitState::Active) {
+            hooks::compatibility::Publish(hooks::compatibility::Hook::AudioCapture,hooks::compatibility::Status::Unsupported);
+            hooks::compatibility::Publish(hooks::compatibility::Hook::PlaybackIdentity,hooks::compatibility::Status::Unsupported);
+        }
         playback_identity_available.store(false,std::memory_order_release);
         SetCaptureAccelerationAvailable(false);
     }
@@ -4251,6 +4260,8 @@ void StartAudioHistory(HMODULE spotify_module,HMODULE proxy) {
         if(status==MH_OK) {
             std::copy_n(created_targets.begin(),created_count,installed_audio_hooks.begin());
             playback_identity_available.store(created_count==2,std::memory_order_release);
+            hooks::compatibility::Publish(hooks::compatibility::Hook::PlaybackIdentity,
+                created_count==2?hooks::compatibility::Status::Active:hooks::compatibility::Status::Unsupported);
             SetCaptureAccelerationAvailable(true);
             audio_init.Activate();
         }

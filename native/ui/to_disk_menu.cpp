@@ -14,7 +14,9 @@
 #include "playback_labels.h"
 #include "recent_downloads.h"
 #include "marked_catalog.h"
+#include "playlist_export_controller.h"
 #include "song_destination.h"
+#include "../media/metadata_bridge.h"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <memory>
@@ -54,11 +56,11 @@ using SetString=int(*)(const wchar_t*,size_t,String*,int);
 SetString set_string=nullptr;
 using AddSubmenu=MenuMethods::AddSubmenuFunction;
 AddSubmenu original_add_submenu;
-hooks::InitController menu_init;
+hooks::InitController menu_init(1000,hooks::compatibility::Hook::Menu);
 hooks::CallbackCounter menu_callbacks;
 hooks::QueuedHookSet<1> menu_startup_hooks;
 bool menu_prepared=false;
-hooks::InitController submenu_init;
+hooks::InitController submenu_init(1000,hooks::compatibility::Hook::Submenu);
 constexpr int root_id=28480,downloads_id=28481,location_id=28482,flac_id=28483,ogg_id=28484;
 constexpr int song_id=28485,last_quality_id=song_id+int(history::kPlaybackLabelPrefixes.size())-1,lyrics_id=28489;
 constexpr int recent_id=28490,first_recent_id=28491;
@@ -69,6 +71,9 @@ constexpr int fallbacks_root_id=28470,windows_fallback_id=28469,misc_root_id=284
 constexpr int formats_root_id=28466,aac_id=28465,block_updates_id=28464;
 constexpr int project_id=28463;
 constexpr int marked_id=28458,marked_rebuild_id=28457;
+constexpr int playlist_export_id=28456,playlist_rebuild_id=28455;
+constexpr int playlist_root_id=28454,playlist_missing_root_id=28453;
+constexpr int first_playlist_missing_id=28450,last_playlist_missing_id=28452,playlist_unavailable_id=28449;
 constexpr wchar_t root_label[]=L"To Disk";
 constexpr wchar_t recent_label[]=L"Latest Downloads";
 constexpr wchar_t project_label[]=L"Floggfy - " FLOGGFY_VERSION_W;
@@ -276,6 +281,20 @@ static void Populate(Menu* menu) {
         }
     }
     add_toggle_submenu(fallbacks_root_id,L"Fallbacks",fallback_items);
+    if(auto* playlist=submenu(child,playlist_root_id,L"Playlist Extractor")) {
+        MenuReference playlist_reference(playlist);
+        const auto extract=Text(L"Extract Playing Playlist"),rebuild=Text(L"Rebuild Playlists");
+        MenuMethods::AddItem(playlist,playlist_export_id,&extract);
+        MenuMethods::AddItem(playlist,playlist_rebuild_id,&rebuild);
+        MenuMethods::AddSeparator(playlist);
+        if(auto* missing=submenu(playlist,playlist_missing_root_id,L"Missing Tracks")) {
+            MenuReference missing_reference(missing);
+            constexpr const wchar_t* labels[]={L"Local Files Only",L"Include Future File Paths",L"Include Spotify URIs"};
+            for(unsigned i=0;i<std::size(labels);++i)
+                AddCheckItem(missing,first_playlist_missing_id+int(i),labels[i],unsigned(state.playlist_missing_tracks)==i);
+        }
+        AddCheckItem(playlist,playlist_unavailable_id,L"Include Unavailable Spotify Tracks",state.playlist_include_unavailable);
+    }
     RefreshSpeedMenu(child);
     UpdateQuality(child);
 }
@@ -424,6 +443,30 @@ static void Execute(Delegate* self,Menu* menu,int command,int flags) try {
     MenuReference reference(menu);
     auto* wrapped=Self(self);
     if(command==project_id)return;
+    if(command>=first_playlist_missing_id&&command<=last_playlist_missing_id) {
+        const auto mode=history::PlaylistMissingTracks(command-first_playlist_missing_id);
+        if(history::SetPlaylistMissingTracks(mode)) {
+            for(int id=first_playlist_missing_id;id<=last_playlist_missing_id;++id)
+                MenuMethods::SetChecked(menu,id,id==command);
+        }else MessageBoxW(GetActiveWindow(),L"The playlist setting could not be saved.",L"Playlist Extractor",MB_OK|MB_ICONERROR);
+        return;
+    }
+    if(command==playlist_unavailable_id) {
+        const bool enabled=!history::GetSettings().playlist_include_unavailable;
+        if(history::SetPlaylistIncludeUnavailable(enabled))MenuMethods::SetChecked(menu,command,enabled);
+        else MessageBoxW(GetActiveWindow(),L"The playlist setting could not be saved.",L"Playlist Extractor",MB_OK|MB_ICONERROR);
+        return;
+    }
+    if(command==playlist_rebuild_id) {
+        if(!history::BeginPlaylistRebuild(history::GetSettings()))
+            MessageBoxW(GetActiveWindow(),L"A playlist extraction or rebuild is already running, or the save location is unavailable. Try again when it finishes.",L"Playlist Extractor",MB_OK|MB_ICONINFORMATION);
+        return;
+    }
+    if(command==playlist_export_id) {
+        if(!history::QueuePlayingPlaylistExport())
+            MessageBoxW(GetActiveWindow(),L"Playlist export is busy or playback metadata is unavailable. Start a playlist and try again.",L"To Disk",MB_OK|MB_ICONINFORMATION);
+        return;
+    }
     if(command==song_id) {
         const auto& file=wrapped->opening.snapshot.song_file;
         if(!file.empty())RevealSavedFile(file,true);
@@ -436,7 +479,7 @@ static void Execute(Delegate* self,Menu* menu,int command,int flags) try {
         return;
     }
     if(command==recent_id || command==speed_root_id || command==formats_root_id ||
-       command==fallbacks_root_id || command==misc_root_id ||
+       command==fallbacks_root_id || command==misc_root_id || command==playlist_root_id || command==playlist_missing_root_id ||
        (command>song_id && command<=last_quality_id))return;
     if(command>=first_speed_id && command<=last_speed_id) {
         const auto speed=speeds[command-first_speed_id];
@@ -509,6 +552,13 @@ static void WillShow(Delegate* self,Menu* menu) try {
     MenuReference reference(menu);
     auto* wrapped=Self(self);
     RefreshSpeedMenu(menu);
+    if(MenuMethods::IndexOf(menu,first_playlist_missing_id)>=0) {
+        const auto state=history::GetSettings();
+        for(int id=first_playlist_missing_id;id<=last_playlist_missing_id;++id)
+            MenuMethods::SetChecked(menu,id,unsigned(state.playlist_missing_tracks)==unsigned(id-first_playlist_missing_id));
+    }
+    if(MenuMethods::IndexOf(menu,playlist_unavailable_id)>=0)
+        MenuMethods::SetChecked(menu,playlist_unavailable_id,history::GetSettings().playlist_include_unavailable);
     if(MenuMethods::IndexOf(menu,marked_id)>=0) RefreshMarkedMenu(menu,history::GetSettings().marked_when_downloaded);
     if(wrapped->CapableCached(menu) && MenuMethods::IndexOf(menu,root_id)>=0) wrapped->opening.Show();
     auto* original=wrapped->original;
@@ -578,7 +628,11 @@ static Menu* Hook(Delegate* delegate) {
     if(!delegate || !cef_menu::SupportsDelegate(delegate->base.size) ||
        !Executable(reinterpret_cast<const void*>(delegate->base.add_ref)) ||
        !Executable(reinterpret_cast<const void*>(delegate->base.release)))
+    {
+        if(delegate&&submenu_init.State()!=hooks::InitState::Active)
+            hooks::compatibility::Publish(hooks::compatibility::Hook::Submenu,hooks::compatibility::Status::Unsupported);
         return original_create(delegate);
+    }
     auto* w=new(std::nothrow) Wrapped;
     if(!w) return original_create(delegate);
     w->api={{sizeof(Delegate),Add,Release,One,Any},Execute,Outside,Open,Close,WillShow,Closed,Format};
@@ -587,7 +641,10 @@ static Menu* Hook(Delegate* delegate) {
     // callback object. Hold the original transferred reference until teardown.
     w->original=delegate;
     Menu* result=original_create(&w->api);
-    if(Capable(result) && submenu_init.TryBegin(GetTickCount64())) {
+    const bool capable=Capable(result);
+    if(result&&!capable&&submenu_init.State()!=hooks::InitState::Active)
+        hooks::compatibility::Publish(hooks::compatibility::Hook::Submenu,hooks::compatibility::Status::Unsupported);
+    if(capable && submenu_init.TryBegin(GetTickCount64())) {
         void* address=reinterpret_cast<void*>(MenuMethods::SubmenuImplementation(result));
         MH_STATUS status=address ? MH_CreateHook(address,reinterpret_cast<void*>(AddSubmenuHook),reinterpret_cast<void**>(&original_add_submenu)) : MH_ERROR_NOT_EXECUTABLE;
         bool created=status==MH_OK;

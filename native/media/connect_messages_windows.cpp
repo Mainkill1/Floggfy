@@ -18,7 +18,7 @@ using JsonParser=unsigned char(*)(void*,const void*);
 JsonParser decoded_original=nullptr;
 std::atomic<bool> decoded_enabled{false};
 std::uintptr_t decoded_plain_return=0,decoded_compressed_return=0;
-hooks::InitController decoded_init;
+hooks::InitController decoded_init(1000,hooks::compatibility::Hook::ConnectMessages);
 hooks::CallbackCounter decoded_callbacks;
 HMODULE decoded_module=nullptr; // Retained while the optional detour can exist.
 // Zero represents a fresh unread record so the empty queue needs no bytes in the DLL.

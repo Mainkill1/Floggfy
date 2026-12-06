@@ -14,6 +14,7 @@
 #include "tooling/hook_init_state.h"
 #include "tooling/hook_startup_minhook.h"
 #include "tooling/history_settings.h"
+#include "tooling/runtime_paths.h"
 #include "ui/marked_catalog.h"
 #include "tooling/async_log.h"
 #include "tooling/hook_diagnostics.h"
@@ -26,6 +27,7 @@
 #include "telemetry/telemetry_queue_exit.h"
 #include "tooling/pe_imports.h"
 #include "ui/to_disk_menu.h"
+#include "ui/hook_failure_alert.h"
 #include "tooling/startup_ready.h"
 #include "tooling/network_kill_switch.h"
 #include "tooling/legacy_update_acl.h"
@@ -38,7 +40,7 @@ static SRWLOCK hook_lock = SRWLOCK_INIT;
 static INIT_ONCE version_once = INIT_ONCE_STATIC_INIT;
 static HMODULE real_version;
 static HMODULE proxy_module;
-static hooks::InitController connectivity_init;
+static hooks::InitController connectivity_init(1000,hooks::compatibility::Hook::Connectivity);
 
 static void Log(const char* message) {
     history::QueueDiagnostic(message);
@@ -386,17 +388,7 @@ static void LogHelperNetworkFailure() noexcept {
         ini.resize(slash+1);ini+=L"SpotifyHistory.ini";
         const int legacy_log=GetPrivateProfileIntW(L"To Disk",L"LogLevel",1,ini.c_str());
         if(GetPrivateProfileIntW(L"Debug",L"LogLevel",legacy_log,ini.c_str())==0)return;
-        wchar_t raw[2048]{},expanded[4096]{};
-        GetPrivateProfileStringW(L"To Disk",L"Save Location",L"",raw,2048,ini.c_str());
-        std::wstring root;
-        if(raw[0]) {
-            const DWORD size=ExpandEnvironmentStringsW(raw,expanded,4096);
-            if(!size||size>4096)return;
-            root=expanded;
-        } else {
-            if(FAILED(history::ReadKnownFolder(FOLDERID_Music,root)))return;
-            root+=L"\\Spotify";
-        }
+        const auto root=history::RuntimeDataRoot(ini);
         SYSTEMTIME t{};GetSystemTime(&t);char line[320];
         std::snprintf(line,sizeof(line),"%04u-%02u-%02uT%02u:%02u:%02uZ warning pid=%lu Network Kill Switch hooks unavailable in Spotify helper; coverage is partial\r\n",
             t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,GetCurrentProcessId());
@@ -440,10 +432,26 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
 
     history::InitSettings(proxy_module);
     const auto startup_settings=privacy::EffectiveOptions(history::GetSettings());
+    using hooks::compatibility::Hook;
+    using hooks::compatibility::Status;
+    using hooks::compatibility::Publish;
+    hooks::compatibility::Snapshot hook_report;
+    hook_report.requested.fill(true);
+    auto requested=[&](Hook hook,bool enabled){hook_report.requested[size_t(hook)]=enabled;};
+    requested(Hook::Menu,startup_settings.menu);requested(Hook::Submenu,startup_settings.menu);
+    for(auto hook:{Hook::LoadStart,Hook::Telemetry,Hook::TelemetryHandler,Hook::TelemetryResource,Hook::TelemetryBefore})
+        requested(hook,startup_settings.block_telemetry);
+    requested(Hook::Updates,startup_settings.block_updates);
+    requested(Hook::Network,startup_settings.network_kill_switch>=0);
+    requested(Hook::Connectivity,startup_settings.network_patch);
+    requested(Hook::ConnectMessages,startup_settings.debug_networking&&startup_settings.log_level==4);
+    requested(Hook::QueueExit,startup_settings.block_telemetry&&startup_settings.block_queued_telemetry);
     if(startup_settings.network_kill_switch_telemetry_lock&&startup_settings.network_kill_switch==1)
         history::LogEvent(history::LogKind::Activity,"privacy-lock","Network Kill Switch forces all supported telemetry blocking for this session; saved Telemetry preferences preserved");
     if(startup_settings.block_telemetry&&startup_settings.block_queued_telemetry) {
-        if(!privacy::InstallRoamingQueueExitCleanup(true,startup_settings.root+L"\\Floggfy.log",startup_settings.log_level))
+        const bool installed=privacy::InstallRoamingQueueExitCleanup(true,startup_settings.data_root+L"\\Floggfy.log",startup_settings.log_level);
+        Publish(Hook::QueueExit,installed?Status::Active:Status::Unsupported);
+        if(!installed)
             history::LogEvent(history::LogKind::Warning,"privacy-queue","Normal-exit queue cleanup hook unavailable; startup cleanup remains active.");
         const auto cleanup=privacy::ClearRoamingTrackingQueues(true);
         char line[320];
@@ -474,12 +482,20 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
         Log(startup_settings.network_kill_switch<0 ? "NetworkKillSwitch=-1; network kill hooks disabled" :
             network::Enabled() ? "NetworkKillSwitch=1; Winsock hooks active in this process; queued I/O and uninjected processes are outside coverage" :
                                  "NetworkKillSwitch=0; Winsock hooks ready, networking allowed");
+    Publish(Hook::Network,network::Available()?Status::Active:Status::Unsupported);
     // Attach this independent launch guard as early as the settings allow.
     // Do not wait for CEF: it cannot cover the separate crash reporter process.
     const int child_mode=startup_settings.block_updates?2:startup_settings.hook_all_sub_processes;
     if(privacy::PrepareCrash(startup_settings.block_telemetry&&startup_settings.block_crash_reports,
                              proxy_module,child_mode,history::DirectCrashDumpsToNull()))
         privacy::FinalizeCrash(MH_ApplyQueued()==MH_OK);
+    wchar_t floggfy_path[32768]{};
+    const auto floggfy_length=GetModuleFileNameW(proxy_module,floggfy_path,32768);
+    const auto* floggfy_name=floggfy_length&&floggfy_length<32768?wcsrchr(floggfy_path,L'\\'):nullptr;
+    requested(Hook::ProcessLaunch,hooks::compatibility::ProcessLaunchRequested(child_mode,
+        !floggfy_name||!_wcsicmp(floggfy_name+1,L"Floggfy.dll"),startup_settings.block_updates,
+        startup_settings.block_telemetry&&startup_settings.block_crash_reports,history::DirectCrashDumpsToNull()));
+    Publish(Hook::ProcessLaunch,privacy::GetCrashStatus().hook_active?Status::Active:Status::Unsupported);
     updates::ConfigureSpotifyDllPreload(startup_settings.block_updates);
     // Launcher mode may resume application entry now: the update loader gate
     // is configured and future Spotify helper launches will receive Floggfy.
@@ -525,6 +541,8 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
             history::HookDiagnosticScope diagnostic(history::diagnostics::Phase::StartupHooks);
             StartConnectivityHook(module,network_patch_enabled);
             if (i >= 80) {
+                Publish(Hook::Updates,updates::Available()?Status::Active:
+                    updates::LastError()==ERROR_RETRY?Status::Retrying:Status::Unsupported);
                 StartAudioHistory(module, proxy_module);
                 history::StartDecodedConnectMessages(module,decoded_messages_enabled);
             }
@@ -533,6 +551,8 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
         history::DrainDecodedConnectMessages();
         privacy::DrainStatus();
         DrainProcessLaunchStatus();
+        hook_report.status=hooks::compatibility::Read();
+        hooks::compatibility::PollHookFailures(hook_report,GetTickCount64());
         Sleep(i < 600 ? 25 : 1000);
     }
     return 0;

@@ -1,12 +1,15 @@
 #include "marked_catalog.h"
+#include "playlist_export.h"
 #include "../media/marked_recording.h"
 #include "../tooling/async_log.h"
 #include "../tooling/history_settings.h"
 #include "../tooling/windows_handle.h"
 #include "../media/recording_formats.h"
 #include "../tooling/sqlite.h"
+#include "../tooling/runtime_paths.h"
 #include <algorithm>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <iterator>
@@ -190,6 +193,67 @@ struct Row {
 
 enum class Mutation { Unchanged, Changed, Failed };
 
+// Run only on the catalog worker. SQLite backup includes committed WAL state;
+// publishing the completed snapshot never replaces an existing destination.
+bool MigrateLegacyCatalog(const fs::path& root,const fs::path& destination) {
+    const auto source=root/L"Floggfy-marked.db";
+    const auto attributes=GetFileAttributesW(WindowsPath(source.wstring()).c_str());
+    if(attributes==INVALID_FILE_ATTRIBUTES)return win32::PathMissing(GetLastError());
+    if(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))return false;
+    std::error_code error;
+    if(fs::exists(destination,error))return !error;
+    if(error)return false;
+    auto staging=destination;
+    staging+=L".migration-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
+    {
+        win32::Handle reserve{CreateFileW(WindowsPath(staging.wstring()).c_str(),GENERIC_WRITE,0,nullptr,
+                                         CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr)};
+        if(reserve.value==INVALID_HANDLE_VALUE)return false;
+    }
+    bool copied=false;
+    {
+        auto old=sqlite::Open(source.u8string(),SQLITE_OPEN_READONLY|SQLITE_OPEN_NOMUTEX,"win32-longpath");
+        auto next=sqlite::Open(staging.u8string(),SQLITE_OPEN_READWRITE|SQLITE_OPEN_NOMUTEX,"win32-longpath");
+        if(old&&next) {
+            sqlite3_busy_timeout(old.get(),100);
+            if(auto* backup=sqlite3_backup_init(next.get(),"main",old.get(),"main")) {
+                const int status=sqlite3_backup_step(backup,-1);
+                const int finished=sqlite3_backup_finish(backup);
+                copied=status==SQLITE_DONE&&finished==SQLITE_OK;
+            }
+        }
+    }
+    if(!copied||!MoveFileExW(WindowsPath(staging.wstring()).c_str(),WindowsPath(destination.wstring()).c_str(),
+                            MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(WindowsPath(staging.wstring()).c_str());
+        Warn("legacy catalog migration could not complete; original catalog retained");
+        return false;
+    }
+    // Do not split a journal/WAL family or rename a database another process has
+    // open. Failure to archive is safe: the completed new snapshot is authoritative.
+    bool sidecars=false;
+    for(const auto* suffix:{L"-journal",L"-wal",L"-shm"}) {
+        const auto attr=GetFileAttributesW(WindowsPath(source.wstring()+suffix).c_str());
+        if(attr!=INVALID_FILE_ATTRIBUTES||!win32::PathMissing(GetLastError()))sidecars=true;
+    }
+    bool archived=false;
+    if(!sidecars) {
+        win32::Handle exclusive{CreateFileW(WindowsPath(source.wstring()).c_str(),GENERIC_READ|DELETE,0,
+                                           nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
+        if(exclusive.value!=INVALID_HANDLE_VALUE) {
+            const auto archive=WindowsPath((destination.parent_path()/L"Legacy-marked.db").wstring());
+            std::vector<unsigned char> bytes(sizeof(FILE_RENAME_INFO)+archive.size()*sizeof(wchar_t));
+            auto* rename=reinterpret_cast<FILE_RENAME_INFO*>(bytes.data());
+            rename->ReplaceIfExists=FALSE;rename->RootDirectory=nullptr;
+            rename->FileNameLength=DWORD(archive.size()*sizeof(wchar_t));
+            std::memcpy(rename->FileName,archive.data(),rename->FileNameLength);
+            archived=SetFileInformationByHandle(exclusive.value,FileRenameInfo,rename,DWORD(bytes.size()))!=FALSE;
+        }
+    }
+    if(!archived)Warn("legacy catalog copied; original evidence retained because it could not be safely archived");
+    return true;
+}
+
 class Database {
     struct Queries {
         sqlite::Connection db;
@@ -217,7 +281,11 @@ public:
     bool Open(const fs::path& root) {
         if (queries_) return true;
         if (!IsPlainDirectory(WindowsPath(root.native()))) return false;
-        const auto path = root / L"Floggfy-marked.db";
+        const auto path = MarkedCatalogPath(GetSettings().data_root,root.wstring());
+        if(path.empty())return false;
+        std::error_code directory_error;
+        fs::create_directories(path.parent_path(),directory_error);
+        if(directory_error||!MigrateLegacyCatalog(root,path))return false;
         const auto db_attributes = GetFileAttributesW(WindowsPath(path.native()).c_str());
         if (db_attributes != INVALID_FILE_ATTRIBUTES &&
             (db_attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
@@ -481,11 +549,31 @@ void AnswerQuery(Database& db, bool available, CatalogPath& path, const Query& q
     if (query.ready) query.ready();
 }
 
+struct RefreshPermit {std::uint64_t epoch,scan;std::wstring root;};
+bool CanRefresh(void* value) {
+    const auto& permit=*static_cast<RefreshPermit*>(value);
+    return Current(permit.epoch,permit.scan)&&GetSettings().root==permit.root;
+}
 void FinishScan(std::uint64_t epoch, std::uint64_t sequence, const ScanStats& stats) {
     auto& state = Shared();
+    RefreshPermit permit{epoch,sequence,{}};
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         if (state.epoch != epoch || !state.rebuilding || state.scan != sequence) return;
+        permit.root=state.root;
+    }
+    // Disk scanning and playlist writes remain on this worker. A cancelled or
+    // incomplete rebuild never publishes playlist path changes.
+    if(!stats.errors&&CanRefresh(&permit)) {
+        PlaylistRefreshResult refreshed;std::wstring error;
+        if(!RefreshPlaylistExports(permit.root,refreshed,error,CanRefresh,&permit))
+            Warn("playlist path refresh could not complete; original files retained where replacement failed");
+        else if(refreshed.updated)LogEvent(LogKind::Activity,"playlist-export",
+            "playlist paths refreshed after rebuild; updated="+std::to_string(refreshed.updated));
+    }
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if(state.epoch!=epoch||!state.rebuilding||state.scan!=sequence)return;
         state.rebuilding = false;
         ++state.revision;
     }

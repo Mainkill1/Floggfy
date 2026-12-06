@@ -9,6 +9,7 @@
 #include <cwchar>
 #include <cstring>
 #include "async_log.h"
+#include "runtime_paths.h"
 #include "srw_guard.h"
 #include "settings_file.h"
 #include "../telemetry/telemetry_options.h"
@@ -234,6 +235,22 @@ static bool ParseUnsignedSetting(const settings_file::IniValue& value,unsigned m
     }
     return parsed>=minimum;
 }
+static MusicLayout ReadMusicLayout(const settings_file::IniValue& layout) {
+    if(!layout.present || layout.duplicate)return MusicLayout::Organized;
+    if(layout.value==L"1" || settings_file::EqualKey(layout.value,L"artist-album"))return MusicLayout::ArtistAlbum;
+    if(layout.value==L"2" || settings_file::EqualKey(layout.value,L"flat"))return MusicLayout::Flat;
+    if(layout.value==L"3" || settings_file::EqualKey(layout.value,L"flat-artist"))return MusicLayout::FlatArtist;
+    if(layout.value==L"4")return MusicLayout::Custom;
+    return MusicLayout::Organized;
+}
+static bool ReadMusicPathTemplate(const settings_file::IniValue& setting,std::wstring& result) {
+    result.clear();
+    if(setting.duplicate)return false;
+    auto value=setting.present?setting.value:std::wstring_view(kDefaultMusicPathTemplate);
+    if(value.size()>=2&&value.front()==L'"'&&value.back()==L'"')value=value.substr(1,value.size()-2);
+    if(!ValidMusicPathTemplate(value))return false;
+    result=value;return true;
+}
 static bool ReadRestartOptionsText(Settings& target,std::wstring_view text) {
     bool missing=false;
     for(const auto& flag:restart_flags) {
@@ -252,7 +269,13 @@ static bool ReadRestartOptionsText(Settings& target,std::wstring_view text) {
     const auto budget=CategorizedValue(text,L"MetadataCacheReadMiB");
     unsigned parsed=0;
     target.metadata_cache_read_mib=ParseUnsignedSetting(budget,1,4096,parsed)?parsed:256;
-    return ReadBlockingOptionsText(target,text)||child_hook_pending||missing||!budget.present||CategoriesNeedMigration(text);
+    const auto layout=settings_file::Find(text,L"MusicLayout");
+    target.music_layout=ReadMusicLayout(layout);
+    const auto path_template=settings_file::Find(text,L"MusicPathTemplate");
+    target.music_path_template.clear();
+    if(target.music_layout==MusicLayout::Custom)ReadMusicPathTemplate(path_template,target.music_path_template);
+    const bool normalize_layout=layout.duplicate||layout.raw_value!=std::to_wstring(unsigned(target.music_layout));
+    return ReadBlockingOptionsText(target,text)||child_hook_pending||missing||!budget.present||normalize_layout||!path_template.present||CategoriesNeedMigration(text);
 }
 static bool ReadRestartOptions(Settings& target,const settings_file::Snapshot& file) {
     if(!file.readable) {
@@ -295,6 +318,12 @@ static void InsertMissingRestartDefaults(std::wstring& text) {
     }
     settings_file::Erase(text,legacy_crash_dump_key,L"[Telemetry]");
     settings_file::Erase(text,legacy_crash_dump_key,L"[Misc]");
+    const auto layout=settings_file::Find(text,L"MusicLayout");
+    const auto layout_number=std::to_wstring(unsigned(ReadMusicLayout(layout)));
+    if(layout.duplicate||layout.raw_value!=layout_number)
+        settings_file::Set(text,L"MusicLayout",layout_number);
+    if(!settings_file::Find(text,L"MusicPathTemplate").present)
+        settings_file::Set(text,L"MusicPathTemplate",L"\""+std::wstring(kDefaultMusicPathTemplate)+L"\"");
     if(!settings_file::Find(text,L"MarkedWhenDownloaded",L"[Misc]").present)
         settings_file::Set(text,L"MarkedWhenDownloaded",L"1",L"[Misc]");
     if(!settings_file::Find(text,L"MetadataCacheReadMiB",L"[History]").present)
@@ -351,6 +380,8 @@ static DWORD WINAPI PersistSettings(LPVOID) {
                 settings_file::Set(text,L"NetworkKillSwitch",std::to_wstring(snapshot.network_kill_switch),L"[Misc]");
                 settings_file::Set(text,L"BlockUpdates",snapshot.block_updates?L"1":L"0",L"[Misc]");
                 flag(L"MarkedWhenDownloaded",snapshot.marked_when_downloaded);
+                settings_file::Set(text,L"MissingTracks",std::to_wstring(unsigned(snapshot.playlist_missing_tracks)),L"[Playlist]");
+                settings_file::Set(text,L"IncludeUnavailable",snapshot.playlist_include_unavailable?L"1":L"0",L"[Playlist]");
                 settings_file::Erase(text,L"Log");settings_file::Erase(text,L"DebugLog");
                 flag(L"TrackNumberInFilename",snapshot.track_number_in_filename);
                 flag(L"ConvertNumberedFilenames",snapshot.convert_numbered_filenames && !snapshot.track_number_in_filename);
@@ -393,6 +424,7 @@ static bool ReadDownloads(const std::wstring& path) {
 void InitSettings(HMODULE proxy) {
     ini=StartupSettingsPath(proxy);
     if(ini.empty())return;
+    settings.data_root=RuntimeDataRoot(ini);
     DWORD attributes=GetFileAttributesW(ini.c_str());
     const bool default_ini_failed=attributes==INVALID_FILE_ATTRIBUTES &&
        win32::PathMissing(GetLastError()) &&
@@ -408,6 +440,8 @@ void InitSettings(HMODULE proxy) {
     startup_options_pending|=ReadFilenameOptions(settings,file);
     startup_options_pending|=ReadCaptureSpeed(settings,file);
     startup_options_pending|=ReadEnrichmentFallbacks(settings,file);
+    startup_options_pending|=file.ReadChoice(settings_file::Find(file.text,L"MissingTracks",L"[Playlist]"),settings.playlist_missing_tracks,0,{0,1,2});
+    startup_options_pending|=file.ReadChoice(settings_file::Find(file.text,L"IncludeUnavailable",L"[Playlist]"),settings.playlist_include_unavailable,0,{0,1});
     startup_options_pending|=ReadWindowsPlaybackFallback(settings,file);
     startup_options_pending|=file.ReadChoice(settings_file::Find(file.text,L"AutoSkipDownloaded"),settings.auto_skip_downloaded,0,{0,1});
     startup_options_pending|=file.ReadChoice(settings_file::Find(file.text,L"NeverPause"),settings.never_pause,-1,{-1,0,1});
@@ -434,7 +468,9 @@ void InitSettings(HMODULE proxy) {
     downloads_enabled=settings.downloads; ogg_enabled=settings.ogg; flac_enabled=settings.flac; aac_enabled=settings.aac;
     capture_speed_value=LONG(settings.capture_speed);
     log_level_value=LONG(settings.log_level);networking_enabled=settings.debug_networking;connect_logging_enabled=settings.debug_connect;hook_diagnostics_enabled=settings.debug_hook_diagnostics;
+    const bool diagnostics_migrated=MigrateLegacyDiagnostics(settings.root,settings.data_root);
     StartLogger();
+    if(!diagnostics_migrated)LogEvent(LogKind::Warning,"warning","some legacy diagnostics could not be relocated; original files retained in Save Location");
     settings_signal=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     persist_done=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     HANDLE thread=settings_signal&&persist_done ? CreateThread(nullptr,0,PersistSettings,nullptr,0,nullptr) : nullptr;
@@ -449,6 +485,11 @@ void InitSettings(HMODULE proxy) {
     if(startup_options_pending && settings_signal)SetEvent(settings_signal);
     if(default_ini_failed)LogEvent(LogKind::Warning,"warning","default SpotifyHistory.ini could not be created; using built-in settings");
     if(migration_failed)LogEvent(LogKind::Warning,"warning","settings Unicode migration could not be completed; original file retained");
+    const auto configured_template=settings_file::Find(file.text,L"MusicPathTemplate");
+    std::wstring parsed_template;
+    if(ReadMusicLayout(settings_file::Find(file.text,L"MusicLayout"))==MusicLayout::Custom&&
+       (!ReadMusicPathTemplate(configured_template,parsed_template)||parsed_template.empty()))
+        LogEvent(LogKind::Warning,"warning","MusicPathTemplate is empty, invalid or repeated; using the organized layout. The INI entry was retained for correction.");
     if(!thread)LogEvent(LogKind::Failure,"failed","settings persistence worker unavailable; changes cannot be saved");
 }
 bool ReadBlockUpdatesSetting(HMODULE proxy) noexcept {
@@ -540,6 +581,11 @@ static bool SetVisibleToggle(int& setting,bool enabled) {
 }
 bool SetBlockUpdates(bool enabled) { return Set(enabled,settings.block_updates,nullptr,false); }
 bool SetMarkedWhenDownloaded(bool enabled) { return Set(enabled,settings.marked_when_downloaded,nullptr,false); }
+bool SetPlaylistMissingTracks(PlaylistMissingTracks mode) {
+    if(unsigned(mode)>2)return false;
+    return ChangeSettings([&]{settings.playlist_missing_tracks=mode;return true;});
+}
+bool SetPlaylistIncludeUnavailable(bool enabled) {return Set(enabled,settings.playlist_include_unavailable,nullptr,false);}
 bool SetNeverPause(bool enabled) { return SetVisibleToggle(settings.never_pause,enabled); }
 bool SetNetworkKillSwitch(bool enabled) { return SetVisibleToggle(settings.network_kill_switch,enabled); }
 bool SetUpdateExistingMetadata(bool v) { return Set(v,settings.update_existing_metadata,nullptr,false); }
