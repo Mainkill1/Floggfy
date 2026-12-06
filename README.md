@@ -2,7 +2,7 @@
 
 Save the music you play in Spotify on Windows.
 
-Development checks covered Spotify 1.2.97, 1.3.9, and 1.3.10 on Windows x64. The final cross-version compatibility checks used telemetry blocking disabled.
+Development checks covered Spotify 1.2.97, 1.3.9, and 1.3.10 on Windows x64. Spotify 1.3.12.2781 passed live startup, FLAC capture, and playlist extraction checks. The final cross-version compatibility checks used telemetry blocking disabled.
 
 - Saves fully played songs with available artwork, metadata and lyrics.
 - Organizes music by album artist and album.
