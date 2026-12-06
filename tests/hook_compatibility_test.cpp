@@ -20,14 +20,14 @@ int main() {
     assert(!policy.Ready(snapshot,1000001));
     assert(policy.Ready(snapshot,1001001));
     const auto text=Report(snapshot,L"1.4.3");
-    assert(text.find(L"Audio capture (saves local audio): Unsupported")!=text.npos);
-    assert(text.find(L"App observer (reads playback and metadata): Active")!=text.npos);
-    for(const auto& info:descriptions)assert(text.find(info)!=text.npos);
+    assert(text==L"Floggfy 1.4.3\r\nHook Status Alert\r\n\r\nAudio capture: failed\r\n");
+    snapshot.status[size_t(Hook::ConsoleBridge)]=Status::Retrying;
+    assert(Report(snapshot,L"1.4.3")==L"Floggfy 1.4.3\r\nHook Status Alert\r\n\r\nAudio capture: failed\r\nConsole bridge: failed\r\n");
     policy.MarkShown();assert(!policy.Ready(snapshot,9999999));
     AlertPolicy disabled;
     snapshot.requested.fill(false);snapshot.status.fill(Status::Unsupported);
     assert(!disabled.Ready(snapshot,0)&&!disabled.Ready(snapshot,9999999));
-    assert(Report(snapshot,L"1.4.3").find(L"Disabled by settings")!=text.npos);
+    assert(Report(snapshot,L"1.4.3")==L"Floggfy 1.4.3\r\nHook Status Alert\r\n\r\n");
     AlertPolicy retry;
     snapshot.requested.fill(true);snapshot.status.fill(Status::Active);
     snapshot.status[0]=Status::Retrying;

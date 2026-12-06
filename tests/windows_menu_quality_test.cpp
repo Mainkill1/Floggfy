@@ -379,6 +379,7 @@ int main(int argc,char** argv) {
   auto& misc=*child.extra_children.at(misc_root_id);
   auto& fallbacks=*child.extra_children.at(fallbacks_root_id);
   auto& playlist=*child.extra_children.at(playlist_root_id);
+  assert(Index(&child.api,playlist_root_id)+1==Index(&child.api,formats_root_id));
   assert(formats.entries.size()==5&&formats.refs==1);
   assert(formats.entries[0].id==ogg_id&&formats.entries[1].id==flac_id&&formats.entries[2].id==aac_id&&formats.entries[3].id==podcasts_id);
   assert(!formats.entries[2].checked&&!formats.entries[3].checked);

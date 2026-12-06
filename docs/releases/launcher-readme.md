@@ -1,7 +1,7 @@
 # Floggfy {version} for Windows x64
 
 Development testing included Spotify 1.3.9.2055, Spotify 1.2.97, and Spotify
-1.3.10 on Windows x64. Live playlist extraction and correction were also tested
+1.3.10.2586 on Windows x64. Live playlist extraction and correction were also tested
 with Spotify 1.3.11.2657. The final cross-version checks used telemetry blocking
 disabled.
 

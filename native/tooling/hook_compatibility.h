@@ -12,28 +12,28 @@ enum class Hook : unsigned {
 };
 enum class Status : unsigned char {Waiting,Installing,Active,Unsupported,Retrying};
 constexpr size_t count=size_t(Hook::Count);
-inline constexpr std::array<const wchar_t*,count> descriptions{{
-    L"Audio capture (saves local audio)",
-    L"Playback identity (matches audio to tracks)",
-    L"App observer (reads playback and metadata)",
-    L"Display handler (finds the console bridge)",
-    L"Load handler (finds page callbacks)",
-    L"Console bridge (receives metadata and playlists)",
-    L"Page loading (refreshes app integration)",
-    L"Page loaded (injects app integration)",
-    L"Page navigation (injects privacy controls)",
-    L"Menu creation (adds To Disk)",
-    L"Menu construction (adds Floggfy controls)",
-    L"URL requests (blocks selected telemetry)",
-    L"Request handler (observes browser requests)",
-    L"Resource handler (filters browser resources)",
-    L"Before-load handler (blocks telemetry resources)",
-    L"Update protection (blocks Spotify self-updates)",
-    L"Network controls (supports the offline switch)",
-    L"Process launch (loads helpers and guards Crashpad)",
-    L"Network compatibility (repairs connectivity reports)",
-    L"Connect diagnostics (observes decoded messages)",
-    L"Telemetry exit cleanup (clears queued reports)"
+inline constexpr std::array<const wchar_t*,count> hook_names{{
+    L"Audio capture",
+    L"Playback identity",
+    L"App observer",
+    L"Display handler",
+    L"Load handler",
+    L"Console bridge",
+    L"Page loading",
+    L"Page loaded",
+    L"Page navigation",
+    L"Menu creation",
+    L"Menu construction",
+    L"URL requests",
+    L"Request handler",
+    L"Resource handler",
+    L"Before-load handler",
+    L"Update protection",
+    L"Network controls",
+    L"Process launch",
+    L"Network compatibility",
+    L"Connect diagnostics",
+    L"Telemetry exit cleanup"
 }};
 inline std::array<std::atomic<Status>,count> states{};
 inline void Publish(Hook hook,Status status) noexcept {
@@ -75,21 +75,11 @@ public:
     void MarkShown() noexcept {shown_=true;}
 };
 inline std::wstring Report(const Snapshot& snapshot,const wchar_t* version) {
-    std::wstring text=L"Floggfy ";text+=version;
-    text+=L" could not attach all enabled hooks. This Spotify version may not be fully supported.\n\n";
+    std::wstring text=L"Floggfy ";text+=version;text+=L"\r\nHook Status Alert\r\n\r\n";
     for(size_t i=0;i<count;++i) {
-        text+=descriptions[i];text+=L": ";
-        if(!snapshot.requested[i])text+=L"Disabled by settings";
-        else switch(snapshot.status[i]) {
-            case Status::Active:text+=L"Active";break;
-            case Status::Unsupported:text+=L"Unsupported / could not attach";break;
-            case Status::Retrying:text+=L"Failed; retrying";break;
-            case Status::Installing:text+=L"Installing";break;
-            case Status::Waiting:text+=L"Waiting for the client";break;
-        }
-        text+=L"\n";
+        if(!snapshot.requested[i]||(snapshot.status[i]!=Status::Unsupported&&snapshot.status[i]!=Status::Retrying))continue;
+        text+=hook_names[i];text+=L": failed\r\n";
     }
-    text+=L"\nCheck for a newer Floggfy release or use a supported Spotify version. Failed features may be unavailable; details are in Floggfy\\Floggfy.log beside Spotify.exe.";
     return text;
 }
 }

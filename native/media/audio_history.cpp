@@ -85,8 +85,12 @@ std::atomic<unsigned> decoded_fallback_reason{0};
 hooks::CallbackCounter audio_callbacks;
 SRWLOCK audio_hook_lock=SRWLOCK_INIT;
 std::array<void*,2> installed_audio_hooks{}; // Protected by audio_hook_lock.
-enum class AudioEventKind : unsigned { OggPage,FlacBegin,FlacBytes,FlacFrame,FlacError,FlacEnd,
-    AacBegin,AacBytes,Mp3Begin,Mp3Bytes,Mp3Boundary,EncodedBytes };
+enum class AudioEventKind : unsigned { OggPage=0,FlacBegin=1,FlacBytes=2,
+#ifndef NDEBUG
+    // Retained for archived callback replay; installed hooks emit encoded bytes.
+    FlacFrame=3,FlacError=4,FlacEnd=5,
+#endif
+    AacBegin=6,AacBytes=7,Mp3Begin=8,Mp3Bytes=9,Mp3Boundary=10,EncodedBytes=11 };
 enum class FlacErrorSource : unsigned { None,ReadCallback,FrameCallback,DecoderCallback };
 struct Slot { uintptr_t context; unsigned length; double time; AudioEventKind kind;unsigned epoch; uint64_t input_length;
     uint64_t sequence,input_generation;
@@ -780,7 +784,9 @@ struct Capture {
     FlacInfo flac;
     FlacCoverage coverage;
     FlacCaptureReader flac_source;
+#ifndef NDEBUG
     const char* reported_flac_coverage_reason=nullptr;
+#endif
     const char* reported_flac_source_reason=nullptr;
     uint64_t flac_input_bytes=0;
     size_t flac_audio_offset=0;
@@ -2741,12 +2747,15 @@ static void ObserveCodecQuality(const Slot& s,PlaybackQualityTracker& quality) {
         case AudioEventKind::OggPage: quality.Ogg(s.context,s.bytes,s.length,s.time); break;
         case AudioEventKind::FlacBegin: quality.FlacBegin(s.context,s.time); break;
         case AudioEventKind::FlacBytes: quality.FlacBytes(s.context,s.bytes,s.length,size_t(s.input_length)); break;
+#ifndef NDEBUG
         case AudioEventKind::FlacFrame: quality.FlacFrame(s.context,s.bytes,s.length); break;
         case AudioEventKind::FlacError: quality.FlacEnd(s.context,true); break;
         case AudioEventKind::FlacEnd: quality.FlacEnd(s.context,false); break;
+#endif
         default:break;
     }
 }
+#ifndef NDEBUG
 static const char* ErrorOrigin(FlacErrorSource source) {
     switch(source) {
         case FlacErrorSource::ReadCallback:return "native-read-return";
@@ -2755,6 +2764,7 @@ static const char* ErrorOrigin(FlacErrorSource source) {
         default:return "unknown";
     }
 }
+#endif
 static void LogCaptureContext(const Slot& s,const Capture* capture,const char* origin,const char* extra="") {
     if(!DebugLoggingEnabled()&&!stream_dump::Enabled())return;
     char line[760];snprintf(line,sizeof(line),
@@ -2766,6 +2776,7 @@ static void LogCaptureContext(const Slot& s,const Capture* capture,const char* o
         static_cast<unsigned long long>(capture?capture->flac.total_samples:0),static_cast<unsigned long long>(capture?capture->bytes:0),dropped,extra);
     DecisionLog(line);
 }
+#ifndef NDEBUG
 static bool RestartFlacCaptureAtSampleZero(Capture& capture,const Slot& slot,
                                            CaptureBuffers& buffers) {
     if(!capture.metadata||!capture.flac_audio_offset||
@@ -2792,6 +2803,7 @@ static bool RestartFlacCaptureAtSampleZero(Capture& capture,const Slot& slot,
         "FLAC sample-zero restart began a fresh compressed capture");
     return true;
 }
+#endif
 static void TraceFlacSource(Capture& capture,bool terminal=false) {
     const auto& reader=capture.flac_source;
     const char* reason=reader.reason;
@@ -2829,15 +2841,21 @@ static void ScanFlacCapture(Capture& capture,CaptureBuffers& buffers) {
 static void ProcessFlacCapture(const Slot& s,CaptureBuffers& buffers) {
     if(stream_dump::Enabled()) {
         const char* name=s.kind==AudioEventKind::FlacBegin?"flac_begin":
-            s.kind==AudioEventKind::FlacBytes?"flac_bytes":s.kind==AudioEventKind::FlacFrame?"flac_frame":
-            s.kind==AudioEventKind::FlacEnd?"flac_end":s.kind==AudioEventKind::FlacError?"flac_error":nullptr;
+            s.kind==AudioEventKind::FlacBytes?"flac_bytes":
+#ifndef NDEBUG
+            s.kind==AudioEventKind::FlacFrame?"flac_frame":
+            s.kind==AudioEventKind::FlacEnd?"flac_end":s.kind==AudioEventKind::FlacError?"flac_error":
+#endif
+            nullptr;
         if(name)stream_dump::CaptureEvent(s.context,s.epoch,s.sequence,name,s.bytes,s.length,s.time,
             s.format,unsigned(s.error_source),s.requested,s.returned,s.input_length);
     }
     auto& active=buffers.active;
     const auto found=active.find(s.context);
+#ifndef NDEBUG
     if(s.kind==AudioEventKind::FlacError && (found==active.end()||!found->second->lossless))
         LogCaptureContext(s,nullptr,ErrorOrigin(s.error_source));
+#endif
     if(s.kind==AudioEventKind::FlacBegin) {
         if(found!=active.end()) {
             buffers.RecordLostActive(found->second.get(),ownership::CaptureAbortReason::Reinitialized);
@@ -2849,11 +2867,13 @@ static void ProcessFlacCapture(const Slot& s,CaptureBuffers& buffers) {
     }
     if(found==active.end() || !found->second->lossless) return;
     Capture& c=*found->second;
+#ifndef NDEBUG
     if(s.kind==AudioEventKind::FlacError) {
         LogCaptureContext(s,&c,ErrorOrigin(s.error_source));
         buffers.DiscardActive(active,found,ownership::CaptureAbortReason::DecoderError);
         Log(LogKind::Failure,"FLAC decoder error; stream discarded");return;
     }
+#endif
     if(s.kind==AudioEventKind::FlacBytes) {
         if(!buffers.Append(c,s)) {
             buffers.DiscardActive(active,found,ownership::CaptureAbortReason::MemoryLimit);
@@ -2870,7 +2890,9 @@ static void ProcessFlacCapture(const Slot& s,CaptureBuffers& buffers) {
             c.metadata=true;c.flac_audio_offset=audio; char line[180]; snprintf(line,sizeof(line),"FLAC STREAMINFO rate=%u channels=%u bits=%u total=%llu metadata_bytes=%zu",c.flac.rate,c.flac.channels,c.flac.bits,static_cast<unsigned long long>(c.flac.total_samples),audio); Log(LogKind::Diagnostic,line);
         }
         ScanFlacCapture(c,buffers);
-    } else if(s.kind==AudioEventKind::FlacFrame) {
+    }
+#ifndef NDEBUG
+    else if(s.kind==AudioEventKind::FlacFrame) {
         uint32_t frame[6]; uint64_t number; memcpy(frame,s.bytes,24); memcpy(&number,s.bytes+24,8);
         if(frame[5]==0) number=uint32_t(number);
         const char* reason="metadata-not-ready";
@@ -2897,12 +2919,17 @@ static void ProcessFlacCapture(const Slot& s,CaptureBuffers& buffers) {
             TraceCaptureDisposition(c,"retained","decoded-coverage-disagrees-with-source");
         }
     } else if(s.kind!=AudioEventKind::FlacEnd)return;
+#else
+    else return;
+#endif
     if(!c.flac_source.complete) {
+#ifndef NDEBUG
         if(s.kind==AudioEventKind::FlacEnd) {
             TraceFlacSource(c,true);
             LogCaptureContext(s,&c,"end-before-compressed-coverage");
             buffers.RetainUnresolved(active,found,s.time,"FLAC end before complete compressed coverage");
         }
+#endif
         return;
     }
     c.finished=s.time;

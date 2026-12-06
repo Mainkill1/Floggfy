@@ -267,20 +267,6 @@ static void Populate(Menu* menu) {
     }
     if(state.never_pause>=0)
         AddCheckItem(child,never_pause_id,L"Never Pause",state.never_pause==1);
-    add_toggle_submenu(formats_root_id,L"Allowed Formats",format_items);
-    if(auto* misc=submenu(child,misc_root_id,L"Misc")) {
-        MenuReference misc_reference(misc);
-        const auto location_text=Text(L"Save Location");
-        MenuMethods::AddItem(misc,location_id,&location_text);
-        add_toggle(misc,auto_skip_item);
-        AddCheckItem(misc,marked_id,L"Marked When Downloaded",state.marked_when_downloaded);
-        AddCheckItem(misc,marked_rebuild_id,L"Marked DB Rebuild",history::MarkedRebuildRunning(),state.marked_when_downloaded);
-        if(state.network_kill_switch>=0) {
-            const bool can_kill_network=network::Available();
-            AddCheckItem(misc,network_kill_id,ProtectionLabel(network_kill_id,can_kill_network),network::Enabled(),can_kill_network);
-        }
-    }
-    add_toggle_submenu(fallbacks_root_id,L"Fallbacks",fallback_items);
     if(auto* playlist=submenu(child,playlist_root_id,L"Playlist Extractor")) {
         MenuReference playlist_reference(playlist);
         const auto extract=Text(L"Extract Playing Playlist"),rebuild=Text(L"Rebuild Playlists");
@@ -295,6 +281,20 @@ static void Populate(Menu* menu) {
         }
         AddCheckItem(playlist,playlist_unavailable_id,L"Include Unavailable Spotify Tracks",state.playlist_include_unavailable);
     }
+    add_toggle_submenu(formats_root_id,L"Allowed Formats",format_items);
+    if(auto* misc=submenu(child,misc_root_id,L"Misc")) {
+        MenuReference misc_reference(misc);
+        const auto location_text=Text(L"Save Location");
+        MenuMethods::AddItem(misc,location_id,&location_text);
+        add_toggle(misc,auto_skip_item);
+        AddCheckItem(misc,marked_id,L"Marked When Downloaded",state.marked_when_downloaded);
+        AddCheckItem(misc,marked_rebuild_id,L"Marked DB Rebuild",history::MarkedRebuildRunning(),state.marked_when_downloaded);
+        if(state.network_kill_switch>=0) {
+            const bool can_kill_network=network::Available();
+            AddCheckItem(misc,network_kill_id,ProtectionLabel(network_kill_id,can_kill_network),network::Enabled(),can_kill_network);
+        }
+    }
+    add_toggle_submenu(fallbacks_root_id,L"Fallbacks",fallback_items);
     RefreshSpeedMenu(child);
     UpdateQuality(child);
 }
