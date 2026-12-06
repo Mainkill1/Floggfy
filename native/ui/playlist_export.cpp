@@ -2,6 +2,7 @@
 #include "playlist_export.h"
 #include "../media/marked_recording.h"
 #include "../media/recording_formats.h"
+#include "../media/soggfy_lookup.h"
 #include "../tooling/windows_utf8.h"
 #include "../tooling/windows_file_write.h"
 #include "../tooling/windows_handle.h"
@@ -39,6 +40,17 @@ int FormatRank(const fs::path& path) {
     for(size_t i=0;i<kRecordingFormats.size();++i)
         if(!_wcsicmp(path.extension().c_str(),kRecordingFormats[i].extension))return int(i);
     return -1;
+}
+bool MatchesPlaylistFile(const fs::path& path,const Catalog& track,bool require_identity) {
+    if(!PlainFile(path))return false;
+    MarkedRecording recording;
+    std::string detail;
+    if(!ReadMarkedRecording(path.native(),recording,detail))return false;
+    if(!recording.uri.empty())return recording.uri==track.spotify_uri;
+    if(recording.soggfy_identity_conflict)return false;
+    if(!recording.soggfy_track_id.empty())
+        return ValidSpotifyTrackUri(track.spotify_uri)&&track.spotify_uri.compare(14,22,recording.soggfy_track_id)==0;
+    return !require_identity;
 }
 bool Excluded(const fs::path& path) {
     const auto name=path.filename().native();
@@ -83,8 +95,9 @@ bool WritePlaylistExport(const PlaylistSnapshot& snapshot,const PlaylistExportOp
     try {
         const auto root=fs::path(options.root).lexically_normal();
         if(!ValidSpotifyUri(snapshot.uri,"spotify:playlist:")||snapshot.tracks.size()>10000||
-           !root.is_absolute()||!PlainDirectory(root)) {error=L"The playlist or save location is unavailable.";return false;}
+           !root.is_absolute()) {error=L"The playlist or save location is unavailable.";return false;}
         if(permit&&!permit(context)){error=L"The save location changed.";return false;}
+        if(!EnsureDirectory(root.native())||!PlainDirectory(root)){error=L"The save location is unavailable.";return false;}
         const auto directory=root/L"PlayLists";
         if(!EnsureDirectory(directory.native())||!PlainDirectory(directory)) {error=L"Cannot create the PlayLists folder.";return false;}
         std::unordered_set<std::string> wanted;
@@ -112,12 +125,12 @@ bool WritePlaylistExport(const PlaylistSnapshot& snapshot,const PlaylistExportOp
                 // Existing exports and external files can lack Floggfy tags.
                 // Probe the selected layout across formats without editing them.
                 for(const auto& format:kRecordingFormats) {
-                    const fs::path candidate=OutputPath(root.native(),item,format.extension,options.music_folder,options.track_numbers);
-                    if(!PlainFile(candidate))continue;
-                    MarkedRecording recording;std::string detail;
-                    if(!ReadMarkedRecording(candidate.native(),recording,detail))continue;
-                    if(!recording.uri.empty()&&recording.uri!=item.spotify_uri)continue;
-                    path=candidate;break;
+                    const auto candidate=OutputPath(root.native(),item,format.extension,options.music_folder,options.track_numbers);
+                    if(MatchesPlaylistFile(candidate,item,false)){path=candidate;break;}
+                    for(const auto& alias:SoggfyRecordingAliases(candidate,item,options.track_numbers)) {
+                        if(MatchesPlaylistFile(alias,item,true)){path=alias;break;}
+                    }
+                    if(!path.empty())break;
                 }
             }
             const bool local=!path.empty();
@@ -160,16 +173,20 @@ bool WritePlaylistExport(const PlaylistSnapshot& snapshot,const PlaylistExportOp
 namespace {
 struct PlaylistPathLine {size_t begin,end;std::string uri;};
 struct RefreshFile {fs::path path;std::string text;std::vector<PlaylistPathLine> paths;};
+bool ReadPlaylistBytes(HANDLE file,std::string& text) {
+    constexpr DWORD limit=8*1024*1024;
+    LARGE_INTEGER size{};
+    if(!GetFileSizeEx(file,&size)||size.QuadPart<0||size.QuadPart>limit)return false;
+    text.resize(size_t(size.QuadPart));
+    DWORD read=0;
+    return ReadFile(file,text.data(),DWORD(text.size()),&read,nullptr)&&read==text.size();
+}
 // Keep byte offsets so even unknown comments and original line endings survive.
 bool ReadRefreshFile(const fs::path& path,RefreshFile& file) {
-    constexpr DWORD limit=8*1024*1024;
     const win32::Handle source{CreateFileW(WindowsPath(path.native()).c_str(),GENERIC_READ,FILE_SHARE_READ,
                                          nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
-    if(source.value==INVALID_HANDLE_VALUE)return false;
-    LARGE_INTEGER size{};
-    if(!GetFileSizeEx(source.value,&size)||size.QuadPart<0||size.QuadPart>limit)return false;
-    file.path=path;file.text.resize(size_t(size.QuadPart));DWORD read=0;
-    if(!ReadFile(source.value,file.text.data(),DWORD(file.text.size()),&read,nullptr)||read!=file.text.size())return false;
+    if(source.value==INVALID_HANDLE_VALUE||!ReadPlaylistBytes(source.value,file.text))return false;
+    file.path=path;
     if(file.text.find('\0')!=std::string::npos)return false;
     std::wstring unicode;
     if(!win32::AppendUtf8(unicode,file.text))return false;
@@ -195,30 +212,47 @@ bool ReadRefreshFile(const fs::path& path,RefreshFile& file) {
     }
     return header&&generated&&!file.paths.empty()&&pending.empty();
 }
-bool ReplaceRefreshFile(const RefreshFile& file,const std::string& text,
+enum class RefreshReplacement { Updated,Failed,KeptBackup };
+RefreshReplacement ReplaceRefreshFile(const RefreshFile& file,const std::string& text,
                         PlaylistExportPermit permit,void* context) {
     static std::atomic<unsigned> serial{0};
     const auto temporary=file.path.native()+L".refresh-"+std::to_wstring(GetCurrentProcessId())+
         L"-"+std::to_wstring(++serial)+L".tmp";
-    bool created=false;
+    const auto backup=temporary+L".previous";
+    const win32::Handle output{CreateFileW(WindowsPath(temporary).c_str(),GENERIC_WRITE|DELETE,0,nullptr,
+                                         CREATE_NEW,FILE_ATTRIBUTE_TEMPORARY,nullptr)};
+    if(output.value==INVALID_HANDLE_VALUE)return RefreshReplacement::Failed;
     try {
-        {
-            const win32::Handle output{CreateFileW(WindowsPath(temporary).c_str(),GENERIC_WRITE,0,nullptr,
-                                                 CREATE_NEW,FILE_ATTRIBUTE_TEMPORARY,nullptr)};
-            if(output.value==INVALID_HANDLE_VALUE)return false;
-            created=true;
-            if(!WriteAllBytes(output.value,text.data(),text.size())||!FlushFileBuffers(output.value))
-                throw std::runtime_error("playlist write failed");
-        }
-        if((permit&&!permit(context))||!PlainDirectory(file.path.parent_path())||!PlainFile(file.path))
-            throw std::runtime_error("playlist destination changed");
-        RefreshFile current;
-        if(!ReadRefreshFile(file.path,current)||current.text!=file.text)
-            throw std::runtime_error("playlist changed during refresh");
-        if(!MoveFileExW(WindowsPath(temporary).c_str(),WindowsPath(file.path.native()).c_str(),
-                        MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("playlist replace failed");
-        return true;
-    }catch(...) {if(created)DeleteFileW(WindowsPath(temporary).c_str());return false;}
+        if(!WriteAllBytes(output.value,text.data(),text.size())||!FlushFileBuffers(output.value)||
+           (permit&&!permit(context))||!PlainDirectory(file.path.parent_path()))
+            throw std::runtime_error("playlist staging failed");
+        const auto& destination=file.path.native();
+        // Deny writes and moves while verifying the original, then rename that
+        // same open file. Publication must never replace a racing save.
+        const win32::Handle source{CreateFileW(WindowsPath(destination).c_str(),GENERIC_READ|DELETE,FILE_SHARE_READ,
+            nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        BY_HANDLE_FILE_INFORMATION info{};
+        std::string current;
+        if(source.value==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(source.value,&info)||
+           (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||
+           !ReadPlaylistBytes(source.value,current)||current!=file.text||
+           !RenameWithoutReplacing(source.value,backup))
+            throw std::runtime_error("playlist changed during rebuild");
+        try {
+            if(RenameWithoutReplacing(output.value,destination)) {
+                win32::DeleteOnClose(source.value);
+                return RefreshReplacement::Updated;
+            }
+        } catch(...) {}
+        win32::DeleteOnClose(output.value);
+        try {
+            if(RenameWithoutReplacing(source.value,destination))return RefreshReplacement::Failed;
+        } catch(...) {}
+        return RefreshReplacement::KeptBackup;
+    }catch(...) {
+        win32::DeleteOnClose(output.value);
+        return RefreshReplacement::Failed;
+    }
 }
 } // namespace
 
@@ -249,6 +283,7 @@ bool RefreshPlaylistExports(const std::wstring& library,PlaylistRefreshResult& r
         if(files.empty())return true;
         std::unordered_map<std::string,fs::path> found;
         if(!Scan(root,wanted,found,error,permit,context))return false;
+        bool kept_backup=false;
         for(const auto& file:files) {
             if(permit&&!permit(context))return false;
             std::string text;size_t copied=0;
@@ -262,10 +297,18 @@ bool RefreshPlaylistExports(const std::wstring& library,PlaylistRefreshResult& r
             if(!copied)continue;
             text.append(file.text,copied,std::string::npos);
             if(text==file.text)continue;
-            if(ReplaceRefreshFile(file,text,permit,context))++result.updated;
-            else ++result.failed;
+            const auto replacement=ReplaceRefreshFile(file,text,permit,context);
+            if(replacement==RefreshReplacement::Updated)++result.updated;
+            else {
+                ++result.failed;
+                kept_backup=kept_backup||replacement==RefreshReplacement::KeptBackup;
+            }
         }
-        if(result.failed){error=L"Some playlist files could not be replaced; their original contents were retained.";return false;}
+        if(result.failed) {
+            error=L"Some playlists changed during rebuild or could not be replaced.";
+            if(kept_backup)error+=L" Displaced originals are saved in .previous files.";
+            return false;
+        }
         return true;
     }catch(...) {error=L"Playlist refresh could not complete; existing files were retained.";return false;}
 }

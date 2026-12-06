@@ -388,13 +388,16 @@
             const selectedGrid=grid;
             let view=nativeView();
             if(!view||own(view.cache,"nrValidItems")>10000)return null;
+            // A Saved session can retain a native sorted baseline when the
+            // app cannot clear its sort. Fetch playlist-service order for it.
+            if (view.column != null && view.order !== 0) return null;
             let original;
             if(session?.original&&currentFor(session,view)&&session.original.length===own(view.cache,"nrValidItems")) {
                 original=session.original;
             }else {
                 // Export must not change native filtering, sort or selection.
                 // A filtered/sorted view falls back to the playlist service.
-                if(session||(view.column!=null&&view.order!==0))return null;
+                if(session)return null;
                 let data=own(view.source,"invalid")===false&&complete(view,cachedValues(view));
                 if(!data) {
                     const expected=view;

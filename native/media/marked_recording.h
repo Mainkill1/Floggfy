@@ -10,6 +10,8 @@ struct MarkedRecording {
     std::string uri,saved_utc;
     uint64_t bytes=0,write_time=0;
     bool complete=false,owned=false;
+    std::string soggfy_track_id;
+    bool soggfy_identity_conflict=false;
 };
 
 inline bool ValidMarkedDate(const std::string& date) {

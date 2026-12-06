@@ -10,6 +10,36 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+namespace fs=std::filesystem;
+static fs::path racing_path;
+static const std::string racing_text="#EXTM3U\r\n#USER-EDIT:after validation\r\n";
+static bool racing_write=false;
+static void Write(const fs::path& path,const std::string& text);
+static BOOL WINAPI InterceptMove(LPCWSTR source,LPCWSTR target,DWORD flags) {
+    if(!racing_path.empty()&&target==history::WindowsPath(racing_path.native())&&
+       std::wstring_view(source).find(L".refresh-")!=std::wstring::npos) {
+        Write(racing_path,racing_text);
+        racing_write=true;
+    }
+    return MoveFileExW(source,target,flags);
+}
+static BOOL WINAPI InterceptFileInfo(HANDLE file,FILE_INFO_BY_HANDLE_CLASS kind,LPVOID info,DWORD bytes) {
+    const auto ok=SetFileInformationByHandle(file,kind,info,bytes);
+    if(ok&&kind==FileRenameInfo&&!racing_path.empty()) {
+        const auto* rename=static_cast<FILE_RENAME_INFO*>(info);
+        const std::wstring_view destination(rename->FileName,rename->FileNameLength/sizeof(wchar_t));
+        if(destination.size()>=9&&destination.substr(destination.size()-9)==L".previous") {
+            Write(racing_path,racing_text);
+            racing_write=true;
+        }
+    }
+    return ok;
+}
+#define MoveFileExW InterceptMove
+#define SetFileInformationByHandle InterceptFileInfo
+#include "../native/ui/playlist_export.cpp"
+#undef MoveFileExW
+#undef SetFileInformationByHandle
 using namespace history;
 static Settings current_settings;
 static bool fail_worker=false;
@@ -42,7 +72,6 @@ FileMetadataUpdate UpdateRecordingMetadata(const std::wstring&,const Tags&,const
     assert(false);return FileMetadataUpdate::Failed;
 }
 }
-namespace fs=std::filesystem;
 static std::string Read(const fs::path& path) {
     std::ifstream file(path,std::ios::binary);return {std::istreambuf_iterator<char>(file),{}};
 }
@@ -61,11 +90,14 @@ static void Flac(const fs::path& path,const std::string& uri) {
     fs::create_directories(path.parent_path());std::ofstream file(path,std::ios::binary);
     file.write(reinterpret_cast<const char*>(audio.data()),audio.size());assert(file.good());
 }
-static void Ogg(const fs::path& path,const std::string& uri) {
+static void Ogg(const fs::path& path,const std::string& uri,bool soggfy=false) {
     std::vector<unsigned char> comment{3,'v','o','r','b','i','s'};
     const auto number=[&](size_t n){for(unsigned j=0;j<4;++j)comment.push_back(static_cast<unsigned char>(n>>(j*8)));};
-    number(0);number(2);
-    for(const auto& field:{"SPOTIFY_URI="+uri,std::string("HISTORY_COMPLETE_STREAM=1")}) {
+    const auto tags=soggfy?
+        std::vector<std::string>{"DESCRIPTION=https://open.spotify.com/track/"+uri.substr(uri.size()-22)}:
+        std::vector<std::string>{"SPOTIFY_URI="+uri,"HISTORY_COMPLETE_STREAM=1"};
+    number(0);number(tags.size());
+    for(const auto& field:tags) {
         number(field.size());comment.insert(comment.end(),field.begin(),field.end());
     }
     comment.push_back(1);
@@ -144,10 +176,34 @@ int wmain(int argc,wchar_t** argv) {
     // A cancelled export must not create a folder in the old save location.
     auto cancelled_options=options;
     const auto cancelled_root=root/L"Cancelled export";
-    fs::create_directory(cancelled_root);
     cancelled_options.root=cancelled_root.native();
     assert(!WritePlaylistExport(good.snapshot,cancelled_options,result,error,[](void*){return false;},nullptr));
-    assert(!fs::exists(cancelled_root/L"PlayLists"));
+    assert(!fs::exists(cancelled_root));
+    for(const auto policy:{PlaylistMissingTracks::FuturePaths,PlaylistMissingTracks::SpotifyUris}) {
+        auto first_export=options;
+        first_export.root=(root/L"First export"/std::to_wstring(static_cast<int>(policy))/L"Music").native();
+        first_export.missing_tracks=policy;
+        assert(!fs::exists(first_export.root));
+        assert(WritePlaylistExport(good.snapshot,first_export,result,error));
+        assert(result.local==0&&result.missing==3);
+        assert(Read(result.path).find(policy==PlaylistMissingTracks::FuturePaths?"..\\Song A.flac":a+"\r\n")!=std::string::npos);
+        fs::remove_all(first_export.root);
+    }
+    auto soggfy_options=options;
+    const auto soggfy_root=root/L"Soggfy";
+    soggfy_options.root=soggfy_root.native();
+    soggfy_options.missing_tracks=PlaylistMissingTracks::LocalOnly;
+    auto intro=good.snapshot;
+    intro.tracks.resize(1);
+    intro.tracks.front().title=L"Intro";
+    Ogg(soggfy_root/L"Intro.ogg",good.snapshot.tracks[1].spotify_uri,true);
+    assert(WritePlaylistExport(intro,soggfy_options,result,error));
+    assert(result.local==0&&result.missing==1);
+    Ogg(soggfy_root/L"03. Intro.ogg",intro.tracks.front().spotify_uri,true);
+    assert(WritePlaylistExport(intro,soggfy_options,result,error));
+    assert(result.local==1&&result.missing==0);
+    assert(Read(result.path).find("..\\03. Intro.ogg\r\n")!=std::string::npos);
+    fs::remove_all(soggfy_root);
     // All layout presets generate future local paths using the production builder.
     for(const auto layout:{MusicLayout::Organized,MusicLayout::ArtistAlbum,MusicLayout::FlatArtist}) {
         options.layout=layout;assert(WritePlaylistExport(good.snapshot,options,result,error));
@@ -217,6 +273,16 @@ int wmain(int argc,wchar_t** argv) {
         return true;
     },&edit));
     assert(edit.changed&&Read(result.path)==edit.text);
+    Write(result.path,before_refresh);
+    racing_path=result.path;
+    assert(!RefreshPlaylistExports(options.root,refreshed,error));
+    racing_path.clear();
+    assert(racing_write&&refreshed.failed==1&&refreshed.updated==0&&Read(result.path)==racing_text);
+    fs::path previous;
+    for(const auto& entry:fs::directory_iterator(playlists))
+        if(entry.path().extension()==L".previous")previous=entry.path();
+    assert(!previous.empty()&&Read(previous)==before_refresh);
+    fs::remove(previous);
     Write(result.path,before_refresh);
     assert(RefreshPlaylistExports(options.root,refreshed,error));
     assert(refreshed.updated==1&&refreshed.failed==0);
@@ -298,6 +364,6 @@ int wmain(int argc,wchar_t** argv) {
     PlaylistExportAssembly out_of_order(11);
     assert(out_of_order.Accept(L"11"+prefix.substr(1),error)==PlaylistMessage::Accepted);
     assert(out_of_order.Accept(L"11|item|1"+row.substr(row.find(L"|spotify:")),error)==PlaylistMessage::Rejected);
-    std::puts("PASS: complete playlist assembly; Unicode M3U8, duplicates, actual and missing local paths, all layouts, atomic replacement");
+    std::puts("PASS: complete playlist assembly, first-run export, Soggfy lookup, and concurrent rebuild protection");
     return 0;
 }

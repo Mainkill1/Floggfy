@@ -2,6 +2,7 @@
 #include "marked_recording.h"
 #include "mp3_header.h"
 #include "recording_formats.h"
+#include "soggfy_lookup.h"
 #include "vorbis_comments.h"
 #include <algorithm>
 #include <array>
@@ -27,28 +28,43 @@ struct Input {
         return !length || read(at,dest,length);
     }
 };
-enum Field { Uri,SavedUtc,CaptureSource,CompleteStream,CompleteListen,Unknown };
+enum Field { Uri,SavedUtc,CaptureSource,CompleteStream,CompleteListen,Unknown,Comment,Description };
 Field FindField(std::string_view key) {
-    constexpr std::array<std::string_view,Unknown> names{
-        "SPOTIFY_URI","HISTORY_SAVED_UTC","HISTORY_CAPTURE","HISTORY_COMPLETE_STREAM","HISTORY_COMPLETE_LISTEN"};
+    constexpr std::array<std::string_view,Description+1> names{
+        "SPOTIFY_URI","HISTORY_SAVED_UTC","HISTORY_CAPTURE","HISTORY_COMPLETE_STREAM","HISTORY_COMPLETE_LISTEN",
+        "","COMMENT","DESCRIPTION"};
     const auto upper_equal=[](char ch,char upper) {
         return (ch>='a'&&ch<='z'?ch-'a'+'A':ch)==upper;
     };
     const auto match=std::find_if(names.begin(),names.end(),[&](std::string_view name) {
         return std::equal(key.begin(),key.end(),name.begin(),name.end(),upper_equal);
     });
-    return Field(match-names.begin());
+    return match==names.end()?Unknown:Field(match-names.begin());
 }
 struct Fields {
     std::array<std::optional<std::string>,Unknown> values;
+    std::string soggfy_track_id;
+    bool soggfy_identity_conflict=false;
     bool Set(const MarkedReadAt& get,uint64_t at,uint64_t bytes,Field key) {
-        if(key==Unknown)return true;
+        if(key>=Unknown)return true;
         if(bytes>value_limit)return false;
         std::string value(size_t(bytes),'\0');
         if(bytes && !get(at,value.data(),value.size()))return false;
         auto& existing=values[key];
         if(existing)return *existing==value;
         existing=std::move(value);
+        return true;
+    }
+    bool SetVorbisComment(const MarkedReadAt& get,uint64_t at,uint64_t bytes,Field key) {
+        if(key!=Comment&&key!=Description)return Set(get,at,bytes,key);
+        char value[kSoggfyTrackUrl.size()+22];
+        if(bytes!=sizeof(value))return true;
+        if(!get(at,value,sizeof(value)))return false;
+        const auto id=SoggfyTrackId(key==Comment?"COMMENT":"DESCRIPTION",{value,sizeof(value)});
+        if(!id.empty()) {
+            if(soggfy_track_id.empty())soggfy_track_id.assign(id);
+            else if(soggfy_track_id!=id)soggfy_identity_conflict=true;
+        }
         return true;
     }
 };
@@ -62,8 +78,10 @@ bool Comments(const MarkedReadAt& get,uint64_t size,Fields& fields,bool vorbis) 
         const auto probe=std::min<size_t>(bytes,sizeof(prefix));
         if(probe && !get(at,prefix,probe))return false;
         const auto split=std::string_view(prefix,probe).find('=');
-        return split==std::string_view::npos ||
-               fields.Set(get,at+split+1,bytes-split-1,FindField({prefix,split}));
+        if(split==std::string_view::npos)return true;
+        const auto key=FindField({prefix,split});
+        return vorbis?fields.SetVorbisComment(get,at+split+1,bytes-split-1,key):
+                      fields.Set(get,at+split+1,bytes-split-1,key);
     },vorbis);
 }
 
@@ -240,7 +258,7 @@ bool Freeform(Input& input,const Box& entry,Fields& fields) {
         }
         at=box.end;
     }
-    if(!itunes || key==Unknown)return true;
+    if(!itunes || key>=Unknown)return true;
     bool found=false;
     for(uint64_t at=entry.body;at<entry.end;) {
         Box box;
@@ -320,7 +338,8 @@ bool ReadMarkedRecording(uint64_t bytes,const MarkedReadAt& read,MarkedRecording
     const bool complete=fields.values[CompleteStream]=="1" || fields.values[CompleteListen]=="1";
     const auto& source=fields.values[CaptureSource];
     const bool owned=complete && source && MatchesRecordingCapture(codec,*source);
-    out={std::move(uri),std::move(fields.values[SavedUtc]).value_or(std::string{}),bytes,0,complete,owned};
+    out={std::move(uri),std::move(fields.values[SavedUtc]).value_or(std::string{}),bytes,0,complete,owned,
+         std::move(fields.soggfy_track_id),fields.soggfy_identity_conflict};
     return true;
 }
 }
