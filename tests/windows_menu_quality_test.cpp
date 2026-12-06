@@ -406,7 +406,7 @@ int main(int argc,char** argv) {
   assert(fallbacks.entries[4].id==windows_fallback_id&&!fallbacks.entries[4].checked);
   assert((Index(&misc.api,network_kill_id)<0)==never_pause_hidden);
   for(int id:{location_id,ogg_id,flac_id,aac_id,podcasts_id,lyrics_id,auto_skip_id,windows_fallback_id,block_updates_id})assert(Index(&child.api,id)<0);
-  assert(child.entries.size()==(never_pause_hidden?17u:18u));
+  assert(child.entries.size()==(never_pause_hidden?14u:15u));
   const auto speed_child=child.extra_children.find(speed_root_id);
   assert(speed_child!=child.extra_children.end()&&speed_child->second->entries.size()==5);
   assert(speed_child->second->entries[0].checked);
@@ -421,7 +421,7 @@ int main(int argc,char** argv) {
   assert(type_calls==0); // Existing insertion is not rescanned or repopulated.
   assert(std::count_if(child.entries.begin(),child.entries.end(),[](const Entry& entry){return entry.id==project_id;})==1);
   assert(child.entries[0].id==project_id&&child.entries[1].type==4&&child.entries[2].id==downloads_id);
-  assert(child.entries.size() == (never_pause_hidden?17u:18u) && child.refs == 1);
+  assert(child.entries.size() == (never_pause_hidden?14u:15u) && child.refs == 1);
   capability_queries=type_calls=index_calls=0;
   original_add_submenu=AddChild;
   Model unrelated;Init(unrelated);unrelated.submenu=true;
@@ -445,9 +445,9 @@ int main(int argc,char** argv) {
     Populate(&translated.api);
     assert(translated.child && translated.entries.size()==4);
     assert(translated.entries.back().label==L"To Disk");
-    assert(translated.child->entries.size()==(never_pause_hidden?17u:18u) && translated.child->refs==1);
+    assert(translated.child->entries.size()==(never_pause_hidden?14u:15u) && translated.child->refs==1);
     Populate(&translated.api);
-    assert(translated.entries.size()==4 && translated.child->entries.size()==(never_pause_hidden?17u:18u));
+    assert(translated.entries.size()==4 && translated.child->entries.size()==(never_pause_hidden?14u:15u));
   }
   // The client changes first while SMTC still publishes the previous song.
   history::PlaybackQualitySnapshot actual;
@@ -872,7 +872,7 @@ int main(int argc,char** argv) {
   q.format=history::PlaybackFormat::Unknown;history::PublishPlaybackQuality(q);
   build_root();assert(!child.entries[quality_index+2].visible && !child.entries[quality_index+3].visible);
   assert(child.entries[quality_index].visible && child.entries[quality_index+1].visible);
-  assert(child.entries.size()==(never_pause_hidden?17u:18u) && child.refs==1 && root.refs==1);
+  assert(child.entries.size()==(never_pause_hidden?14u:15u) && child.refs==1 && root.refs==1);
   actual.level=history::PlaybackLevel::Unknown;q.level=actual.level;
   history::PublishClientPlaybackQuality(actual);history::PublishPlaybackQuality(q);
   build_root();assert(!child.entries[quality_index+1].visible); // No Quality: Unavailable placeholder.
@@ -946,45 +946,48 @@ int main(int argc,char** argv) {
   published_playlist.name=L"Night & café\nMix";published_playlist.path=L"C:\\Saved\\Playlists\\Night.m3u8";
   published_playlist.total=3;published_playlist.local=2;published_playlist.saved=true;
   playlist_details_ready=true;build_root();
-  const auto name_row=size_t(Index(&child.api,playlist_name_id));
-  assert(child.entries[name_row].visible&&child.entries[name_row].enabled);
-  assert(child.entries[name_row].label==L"Playlist: Night && café Mix");
-  assert(child.entries[Index(&child.api,playlist_total_id)].label==L"Tracks: 3");
-  assert(child.entries[Index(&child.api,playlist_local_id)].label==L"On Disk: 2");
-  assert(!child.entries[Index(&child.api,playlist_total_id)].enabled&&!child.entries[Index(&child.api,playlist_local_id)].enabled);
+  assert(Index(&child.api,playlist_name_id)<0);
+  const auto name_row=size_t(Index(&playlist.api,playlist_name_id));
+  assert(Index(&playlist.api,playlist_name_id)>Index(&playlist.api,playlist_unavailable_id));
+  assert(playlist.entries[name_row].visible&&playlist.entries[name_row].enabled);
+  assert(playlist.entries[name_row].label==L"Playlist: Night && café Mix");
+  assert(playlist.entries[Index(&playlist.api,playlist_total_id)].label==L"Tracks: 3");
+  assert(playlist.entries[Index(&playlist.api,playlist_local_id)].label==L"On Disk: 2");
+  assert(!playlist.entries[Index(&playlist.api,playlist_total_id)].enabled&&!playlist.entries[Index(&playlist.api,playlist_local_id)].enabled);
   assert(filesystem_calls==playlist_fs_before&&shell_calls==playlist_shell_before);
   Retain(&root.api.base);WillShow(&wrapped.api,&root.api);
   published_playlist.uri="spotify:playlist:"+std::string(22,'Q');
   published_playlist.name=L"Next playlist";published_playlist.path=L"C:\\Saved\\Playlists\\Next.m3u8";
   old_label=L"Playlist: Unavailable";rendered=Text(old_label);
-  Retain(&child.api.base);Format(&wrapped.api,&child.api,&rendered);
+  Retain(&playlist.api.base);Format(&wrapped.api,&playlist.api,&rendered);
   assert(std::wstring(rendered.str,rendered.length)==L"Playlist: Night && café Mix");rendered.dtor(rendered.str);
-  Retain(&child.api.base);Execute(&wrapped.api,&child.api,playlist_name_id,0);
+  Retain(&playlist.api.base);Execute(&wrapped.api,&playlist.api,playlist_name_id,0);
   assert(selected_path==L"C:\\Saved\\Playlists\\Night.m3u8"&&shell_calls==playlist_shell_before+1);
   assert(folder_opens==playlist_folders_before);
-  Retain(&child.api.base);Execute(&wrapped.api,&child.api,playlist_total_id,0);
-  Retain(&child.api.base);Execute(&wrapped.api,&child.api,playlist_local_id,0);
+  Retain(&playlist.api.base);Execute(&wrapped.api,&playlist.api,playlist_total_id,0);
+  Retain(&playlist.api.base);Execute(&wrapped.api,&playlist.api,playlist_local_id,0);
   assert(original_commands==0);
   Retain(&root.api.base);Closed(&wrapped.api,&root.api);
   published_playlist.saved=false;published_playlist.path.clear();build_root();
-  assert(child.entries[name_row].visible&&!child.entries[name_row].enabled);
-  assert(child.entries[name_row].label==L"Playlist: Next playlist");
+  assert(playlist.entries[name_row].visible&&!playlist.entries[name_row].enabled);
+  assert(playlist.entries[name_row].label==L"Playlist: Next playlist");
   const auto disabled_playlist_fs=filesystem_calls;
-  Retain(&child.api.base);Execute(&wrapped.api,&child.api,playlist_name_id,0);
+  Retain(&playlist.api.base);Execute(&wrapped.api,&playlist.api,playlist_name_id,0);
   assert(filesystem_calls==disabled_playlist_fs);
-  // An album or absent context removes all playlist rows on the next opening.
+  // The submenu keeps its status row when no playlist context is available.
   published_playlist={};playlist_details_ready=false;build_root();
   for(int id:{playlist_name_id,playlist_total_id,playlist_local_id})
-    assert(!child.entries[Index(&child.api,id)].visible&&!child.entries[Index(&child.api,id)].enabled);
+    assert(playlist.entries[Index(&playlist.api,id)].visible&&!playlist.entries[Index(&playlist.api,id)].enabled);
+  assert(playlist.entries[name_row].label==L"Playlist: No playlist playing");
   // A pending opening may accept only the result for its original URI.
   published_playlist.uri="spotify:playlist:"+std::string(22,'P');build_root();
   published_playlist.uri="spotify:playlist:"+std::string(22,'Q');
   published_playlist.name=L"Other result";playlist_details_ready=true;
-  Retain(&child.api.base);WillShow(&wrapped.api,&child.api);
-  assert(!child.entries[name_row].visible);
+  Retain(&playlist.api.base);WillShow(&wrapped.api,&playlist.api);
+  assert(playlist.entries[name_row].visible&&playlist.entries[name_row].label==L"Playlist: Loading...");
   published_playlist={};playlist_details_ready=false;
   Retain(&root.api.base);Closed(&wrapped.api,&root.api);build_root();
-  std::puts("PASS: playlist rows show total/local counts from RAM, freeze reveal targets, hide absent contexts and reject another URI's pending result");
+  std::puts("PASS: playlist rows show total/local counts from RAM, freeze reveal targets, show missing/loading states and reject another URI's pending result");
   wrapped.ClearValidation();assert(child.refs==1);
   // A previously installed submenu trampoline remains owned on startup failure.
   menu_init.Retry(0); // Start a separate simulated failure case.

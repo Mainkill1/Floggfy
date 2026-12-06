@@ -581,7 +581,7 @@ Floggfy, run **Marked DB Rebuild** to index the library. A successful full scan
 also rebuilds playlist paths. The dedicated playlist rebuild uses those indexed
 locations across folders and formats and reports the number of updated files.
 
-The playing playlist appears beside the song details in **To Disk**, with track
+The playing playlist appears in **To Disk → Playlist Extractor**, with track
 and local-file counts. Click its name to reveal the saved M3U8 in Explorer.
 Playlist records share the per-library Saved database under `Floggfy` beside
 Spotify. Background workers refresh the menu details from that database.

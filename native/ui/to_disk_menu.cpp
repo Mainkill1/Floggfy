@@ -204,15 +204,16 @@ static std::wstring PlaylistLabel(const history::PlaylistDetails& details,size_t
     return std::wstring(playlist_prefixes[row])+(row==0?history::MenuTitle(details.name,0x9f):
         std::to_wstring(row==1?details.total:details.local));
 }
-static void UpdatePlaylist(Menu* menu,const history::PlaylistDetails* details=nullptr) {
+static void UpdatePlaylist(Menu* menu,const history::PlaylistDetails* details=nullptr,bool playing=false) {
     constexpr int ids[]{playlist_name_id,playlist_total_id,playlist_local_id};
     for(size_t i=0;i<std::size(ids);++i) {
-        const auto label=details?PlaylistLabel(*details,i):std::wstring(playlist_prefixes[i])+L"-";
+        const auto label=details?PlaylistLabel(*details,i):std::wstring(playlist_prefixes[i])+
+            (i==0?(playing?L"Loading...":L"No playlist playing"):L"-");
         const auto text=Text(label);
         if(MenuMethods::IndexOf(menu,ids[i])<0)MenuMethods::AddItem(menu,ids[i],&text);
         else MenuMethods::SetLabel(menu,ids[i],&text);
         MenuMethods::SetEnabled(menu,ids[i],i==0&&details&&details->saved&&!details->path.empty());
-        MenuMethods::SetVisible(menu,ids[i],details!=nullptr);
+        MenuMethods::SetVisible(menu,ids[i],1);
     }
 }
 static void RefreshSpeedMenu(Menu* parent) {
@@ -297,6 +298,8 @@ static void Populate(Menu* menu) {
                 AddCheckItem(missing,first_playlist_missing_id+int(i),labels[i],unsigned(state.playlist_missing_tracks)==i);
         }
         AddCheckItem(playlist,playlist_unavailable_id,L"Include Unavailable Spotify Tracks",state.playlist_include_unavailable);
+        MenuMethods::AddSeparator(playlist);
+        UpdatePlaylist(playlist);
     }
     add_toggle_submenu(formats_root_id,L"Allowed Formats",format_items);
     if(auto* misc=submenu(child,misc_root_id,L"Misc")) {
@@ -314,7 +317,6 @@ static void Populate(Menu* menu) {
     add_toggle_submenu(fallbacks_root_id,L"Fallbacks",fallback_items);
     RefreshSpeedMenu(child);
     UpdateQuality(child);
-    UpdatePlaylist(child);
 }
 static Menu* AddSubmenuHook(Menu* menu,int id,const String* text) {
     history::HookDiagnosticScope diagnostic(history::diagnostics::Phase::MenuSubmenu);
@@ -377,9 +379,23 @@ struct Wrapped {
     bool HasQualityRows(Menu* menu) {
         return CapableCached(menu) && MenuMethods::IndexOf(menu,song_id)>=0 && MenuMethods::IndexOf(menu,downloads_id)>=0;
     }
+    bool HasPlaylistRows(Menu* menu) {
+        return CapableCached(menu) && MenuMethods::IndexOf(menu,playlist_name_id)>=0 && MenuMethods::IndexOf(menu,playlist_export_id)>=0;
+    }
     void ClearValidation() { capability.ClearValidation(); }
     ~Wrapped() { if(original) original->base.release(&original->base); }
 };
+static void RefreshPlaylist(Wrapped* wrapped,Menu* menu,bool bind) {
+    if(!wrapped->HasPlaylistRows(menu))return;
+    auto& snapshot=wrapped->opening.snapshot;
+    snapshot.RefreshPlaylist(bind);
+    UpdatePlaylist(menu,snapshot.playlist_ready?&snapshot.playlist:nullptr,!snapshot.playlist.uri.empty());
+}
+static void RefreshPlaylistSubmenu(Wrapped* wrapped,Menu* parent,bool bind) {
+    auto* menu=MenuMethods::GetSubmenu(parent,playlist_root_id);
+    MenuReference reference(menu);
+    RefreshPlaylist(wrapped,menu,bind);
+}
 static Wrapped* Self(void* p) { return static_cast<Wrapped*>(p); }
 static void Add(Base* p) { Self(p)->refs.fetch_add(1,std::memory_order_relaxed); }
 static int Release(Base* p) { auto* w=Self(p); if(w->refs.fetch_sub(1,std::memory_order_acq_rel)==1) { delete w; return 1; } return 0; }
@@ -605,8 +621,9 @@ static void WillShow(Delegate* self,Menu* menu) try {
         auto& snapshot=wrapped->opening.snapshot;
         snapshot.RefreshSong(!snapshot.song_bound);
         UpdateQuality(menu,&snapshot.song,!snapshot.song_file.empty());
-        snapshot.RefreshPlaylist(!snapshot.playlist_bound);
-        UpdatePlaylist(menu,snapshot.playlist_ready?&snapshot.playlist:nullptr);
+        RefreshPlaylistSubmenu(wrapped,menu,!snapshot.playlist_bound);
+    } else if(wrapped->HasPlaylistRows(menu)) {
+        RefreshPlaylist(wrapped,menu,!wrapped->opening.snapshot.playlist_bound);
     } else Populate(menu);
 }catch(...) {/* Keep prior labels if allocation fails. */}
 static void Closed(Delegate* self,Menu* menu) {
@@ -641,10 +658,14 @@ static int Format(Delegate* self,Menu* menu,String* label) {
             if(wrapped->HasQualityRows(child)) {
                 snapshot.RefreshSong(!wrapped->opening.Visible());
                 UpdateQuality(child,&snapshot.song,!snapshot.song_file.empty());
-                snapshot.RefreshPlaylist(!wrapped->opening.Visible());
-                UpdatePlaylist(child,snapshot.playlist_ready?&snapshot.playlist:nullptr);
+                RefreshPlaylistSubmenu(wrapped,child,!wrapped->opening.Visible());
                 if(!wrapped->opening.Visible()) RefreshRecent(wrapped,child);
             }
+            return changed;
+        }
+        if(text==L"Playlist Extractor") {
+            if(!wrapped->CapableCached(menu))return changed;
+            RefreshPlaylistSubmenu(wrapped,menu,!snapshot.playlist_bound);
             return changed;
         }
         // Skip ordinary labels before probing menu capabilities or scanning rows.
@@ -652,9 +673,8 @@ static int Format(Delegate* self,Menu* menu,String* label) {
         for(size_t i=0;i<std::size(playlist_prefixes);++i) {
             const auto prefix=playlist_prefixes[i];
             if(text.substr(0,prefix.size())!=prefix)continue;
-            if(!wrapped->HasQualityRows(menu))break;
-            snapshot.RefreshPlaylist(!snapshot.playlist_bound);
-            UpdatePlaylist(menu,snapshot.playlist_ready?&snapshot.playlist:nullptr);
+            if(!wrapped->HasPlaylistRows(menu))break;
+            RefreshPlaylist(wrapped,menu,!snapshot.playlist_bound);
             if(snapshot.playlist_ready) {
                 const auto row=PlaylistLabel(snapshot.playlist,i);
                 if(set_string(row.data(),row.size(),label,1))changed=1;
