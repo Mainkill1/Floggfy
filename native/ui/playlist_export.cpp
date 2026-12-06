@@ -3,7 +3,7 @@
 #include "../media/marked_recording.h"
 #include "../media/recording_formats.h"
 #include "../media/soggfy_lookup.h"
-#include "../tooling/windows_utf8.h"
+#include "../tooling/text_encoding.h"
 #include "../tooling/windows_file_write.h"
 #include "../tooling/windows_handle.h"
 #include <atomic>
@@ -187,9 +187,7 @@ bool ReadRefreshFile(const fs::path& path,RefreshFile& file) {
                                          nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
     if(source.value==INVALID_HANDLE_VALUE||!ReadPlaylistBytes(source.value,file.text))return false;
     file.path=path;
-    if(file.text.find('\0')!=std::string::npos)return false;
-    std::wstring unicode;
-    if(!win32::AppendUtf8(unicode,file.text))return false;
+    if(!text_encoding::ValidUtf8(file.text,text_encoding::Ascii::NoNull))return false;
     bool generated=false,header=false;std::string pending;
     for(size_t begin=0;begin<file.text.size();) {
         const auto newline=file.text.find('\n',begin);
@@ -215,17 +213,13 @@ bool ReadRefreshFile(const fs::path& path,RefreshFile& file) {
 enum class RefreshReplacement { Updated,Failed,KeptBackup };
 RefreshReplacement ReplaceRefreshFile(const RefreshFile& file,const std::string& text,
                         PlaylistExportPermit permit,void* context) {
-    static std::atomic<unsigned> serial{0};
-    const auto temporary=file.path.native()+L".refresh-"+std::to_wstring(GetCurrentProcessId())+
-        L"-"+std::to_wstring(++serial)+L".tmp";
+    const auto temporary=UniqueSibling(file.path.native(),L".refresh-")+L".tmp";
     const auto backup=temporary+L".previous";
-    const win32::Handle output{CreateFileW(WindowsPath(temporary).c_str(),GENERIC_WRITE|DELETE,0,nullptr,
-                                         CREATE_NEW,FILE_ATTRIBUTE_TEMPORARY,nullptr)};
-    if(output.value==INVALID_HANDLE_VALUE)return RefreshReplacement::Failed;
     try {
-        if(!WriteAllBytes(output.value,text.data(),text.size())||!FlushFileBuffers(output.value)||
+        StagingFile output;
+        if(!output.WriteNew(temporary,text.data(),text.size(),FILE_ATTRIBUTE_TEMPORARY)||
            (permit&&!permit(context))||!PlainDirectory(file.path.parent_path()))
-            throw std::runtime_error("playlist staging failed");
+            return RefreshReplacement::Failed;
         const auto& destination=file.path.native();
         // Deny writes and moves while verifying the original, then rename that
         // same open file. Publication must never replace a racing save.
@@ -237,22 +231,18 @@ RefreshReplacement ReplaceRefreshFile(const RefreshFile& file,const std::string&
            (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||
            !ReadPlaylistBytes(source.value,current)||current!=file.text||
            !RenameWithoutReplacing(source.value,backup))
-            throw std::runtime_error("playlist changed during rebuild");
+            return RefreshReplacement::Failed;
         try {
-            if(RenameWithoutReplacing(output.value,destination)) {
+            if(output.Publish(destination)) {
                 win32::DeleteOnClose(source.value);
                 return RefreshReplacement::Updated;
             }
         } catch(...) {}
-        win32::DeleteOnClose(output.value);
         try {
             if(RenameWithoutReplacing(source.value,destination))return RefreshReplacement::Failed;
         } catch(...) {}
         return RefreshReplacement::KeptBackup;
-    }catch(...) {
-        win32::DeleteOnClose(output.value);
-        return RefreshReplacement::Failed;
-    }
+    }catch(...) {return RefreshReplacement::Failed;}
 }
 } // namespace
 

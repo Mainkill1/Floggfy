@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include "playlist_export_protocol.h"
+#include "../tooling/text_encoding.h"
 #include "../tooling/windows_utf8.h"
 #include <algorithm>
 #include <utility>
@@ -17,21 +18,13 @@ bool Number(std::wstring_view text,std::uint64_t& value,std::uint64_t maximum) {
 }
 bool Decode(std::wstring_view text,std::wstring& result) {
     std::string bytes;
-    auto hex=[](wchar_t c)->int {
-        if(c>=L'0'&&c<=L'9')return c-L'0';
-        if(c>=L'a'&&c<=L'f')return c-L'a'+10;
-        if(c>=L'A'&&c<=L'F')return c-L'A'+10;
-        return -1;
-    };
     if(text.size()>24576)return false;
     for(size_t i=0;i<text.size();++i) {
-        auto c=text[i];
-        if(c==L'%') {
-            if(i+2>=text.size()||hex(text[i+1])<0||hex(text[i+2])<0)return false;
-            c=wchar_t(hex(text[i+1])*16+hex(text[i+2]));i+=2;
-        } else if(c>127)return false;
-        if(!c)return false;
-        bytes+=char(c);
+        if(text[i]>127)return false;
+        auto byte=static_cast<char>(text[i]);
+        if(byte=='%'&&!text_encoding::ReadPercentByte(text,i,byte))return false;
+        if(!byte)return false;
+        bytes+=byte;
     }
     result.clear();
     return win32::AppendUtf8(result,bytes)&&result.size()<=4096;

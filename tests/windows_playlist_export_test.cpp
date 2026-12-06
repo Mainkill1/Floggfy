@@ -10,6 +10,17 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <new>
+
+static int allocations_before_failure=-1;
+void* operator new(std::size_t size) {
+    if(allocations_before_failure>=0&&allocations_before_failure--==0)throw std::bad_alloc();
+    if(auto memory=HeapAlloc(GetProcessHeap(),0,size?size:1))return memory;
+    throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept {if(memory)HeapFree(GetProcessHeap(),0,memory);}
+void operator delete(void* memory,std::size_t) noexcept {::operator delete(memory);}
+
 namespace fs=std::filesystem;
 static fs::path racing_path;
 static const std::string racing_text="#EXTM3U\r\n#USER-EDIT:after validation\r\n";
@@ -364,6 +375,28 @@ int wmain(int argc,wchar_t** argv) {
     PlaylistExportAssembly out_of_order(11);
     assert(out_of_order.Accept(L"11"+prefix.substr(1),error)==PlaylistMessage::Accepted);
     assert(out_of_order.Accept(L"11|item|1"+row.substr(row.find(L"|spotify:")),error)==PlaylistMessage::Rejected);
+    current_settings.root=(root/L"Dispatch retry").native();
+    const auto begin_empty_export=[&] {
+        assert(BeginPlaylistExport(current_settings));
+        const auto script=PlaylistExportPollScript();
+        const auto start=script.rfind(L'(')+1;
+        assert(start&&script.size()>start+2);
+        const auto id=script.substr(start,script.size()-start-2);
+        ConsumePlaylistExportMessage(id+L"|begin|spotify:playlist:"+std::wstring(22,L'P')+L"|Retry|0");
+        return id+L"|end";
+    };
+    const auto failed_export=begin_empty_export();
+    // The two parser allocations collect the request ID and "end". Fail the
+    // following allocation of the worker argument.
+    allocations_before_failure=2;
+    ConsumePlaylistExportMessage(failed_export);
+    assert(allocations_before_failure==-1&&pending_workers.empty());
+    const auto retry_export=begin_empty_export();
+    ConsumePlaylistExportMessage(retry_export);
+    assert(pending_workers.size()==1);
+    RunWorker();RunWorker();
+    assert(pending_workers.empty()&&notification.find(L"Playlist saved")!=std::wstring::npos);
+    assert(fs::exists(fs::path(current_settings.root)/L"PlayLists"));
     std::puts("PASS: complete playlist assembly, first-run export, Soggfy lookup, and concurrent rebuild protection");
     return 0;
 }

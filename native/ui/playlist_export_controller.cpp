@@ -113,16 +113,18 @@ std::wstring PlaylistExportPollScript() {
     return {};
 }
 void ConsumePlaylistExportMessage(std::wstring_view message) noexcept {
+    std::shared_ptr<Job> job;
     try {
-        auto& state=Shared();std::shared_ptr<Job> job;std::wstring error;
+        auto& state=Shared();std::wstring error;
         {
             std::lock_guard<std::mutex> guard(state.mutex);
             if(!state.job||state.job->running)return;
-            job=state.job;
-            const auto status=job->assembly.Accept(message,error);
+            const auto status=state.job->assembly.Accept(message,error);
             if(status==PlaylistMessage::Accepted||status==PlaylistMessage::Unrelated)return;
-            if(status==PlaylistMessage::Complete)job->running=true;
-            else {
+            if(status==PlaylistMessage::Complete) {
+                job=state.job;
+                job->running=true;
+            } else {
                 state.job.reset();
                 if(error.empty())error=L"The complete playlist could not be read. Try exporting again.";
             }
@@ -132,6 +134,8 @@ void ConsumePlaylistExportMessage(std::wstring_view message) noexcept {
         const auto thread=CreateThread(nullptr,0,ExportWorker,owner.get(),0,nullptr);
         if(thread){owner.release();CloseHandle(thread);}
         else {Finished(job);Notify(L"The playlist export worker could not be started.");}
-    }catch(...) {/* Console callbacks must never throw into Spotify. */}
+    }catch(...) {
+        if(job)Finished(job);
+    }
 }
 } // namespace history
