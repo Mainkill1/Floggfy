@@ -61,15 +61,22 @@ Catalogs stay separate for each music library. To share one between machines,
 use the same UNC Save Location and selected data folder on each machine. Close
 old instances, start one chosen instance holding the old database alone, and verify
 its Saved/playlists before starting the other clients. Existing destination databases are
-kept; prior databases are preserved when copying to another location. If both
-old locations contain a database, select the intended source before migrating.
+kept. When the destination is new, Floggfy copies the last catalog this instance
+opened for that library and preserves the source. If there is no recorded
+location and multiple older catalogs exist, select the intended source before
+migrating.
 After returning to an older destination, **Rebuild Saved DB** refreshes its index.
+
+Background playlist checks update local file counts and preserve stored track
+order when Spotify returns a different snapshot whose freshness cannot be
+verified. Use **Extract Playing Playlist** to save the current Spotify order.
 
 Choose mode 1 or an external custom folder to keep data outside Spotify's uninstall
 folder. Logs use their normal filenames directly in the selected folder. Writers
 lock each file while checking its size, trimming old lines and appending a batch,
 then release it. `[Debug] LogMaxMiB=5` controls the per-file cap (1–1024 MiB).
-Standard logs trim old lines at the limit; the optional telemetry log stops when full.
+At the limit, standard logs keep up to 8 MiB of recent complete lines before
+appending new entries. The optional telemetry log stops when full.
 Busy writers retry in the background without blocking capture.
 Update-permission recovery state and the normal-exit log stay beside Spotify.
 Network database sharing requires working filesystem locks and rollback journaling;

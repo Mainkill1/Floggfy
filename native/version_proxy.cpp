@@ -504,10 +504,9 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     // is configured and future Spotify helper launches will receive Floggfy.
     startup::SignalReady();
     const auto storage_root=history::FloggfyDataRoot(startup_settings,startup_settings.root).native();
-    const auto log_directory=history::LogDirectory(startup_settings);
-    history::StartLegacyDiagnosticsMigration(startup_settings.root,storage_root,log_directory);
+    history::StartLegacyDiagnosticsMigration(startup_settings.root,storage_root);
     if(storage_root!=startup_settings.data_root)
-        history::StartLegacyDiagnosticsMigration(startup_settings.data_root,storage_root,log_directory);
+        history::StartLegacyDiagnosticsMigration(startup_settings.data_root,storage_root);
     const bool network_patch_enabled=startup_settings.network_patch;
     const bool decoded_messages_enabled=startup_settings.debug_networking;
     bool privacy_started=false;

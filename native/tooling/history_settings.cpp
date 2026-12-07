@@ -337,6 +337,11 @@ static void InsertMissingRestartDefaults(std::wstring& text) {
         settings_file::Set(text,L"MetadataCacheReadMiB",L"256",L"[History]");
     if(!settings_file::Find(text,L"HookAllSubProcesses",L"[Misc]").present)
         settings_file::Set(text,L"HookAllSubProcesses",L"1",L"[Misc]");
+    // Storage is INI-only. Keep edits made after the process read its settings.
+    if(!settings_file::Find(text,L"FloggfyDataLocation",L"[Storage]").present)
+        settings_file::Set(text,L"FloggfyDataLocation",L"0",L"[Storage]");
+    if(!settings_file::Find(text,L"FloggfyLogDir",L"[Storage]").present)
+        settings_file::Set(text,L"FloggfyLogDir",L"\"{SpotDir}/Floggfy\"",L"[Storage]");
     const auto log=settings_file::Find(text,L"LogLevel",L"[Debug]");
     if(!log.present||log.duplicate||(log.raw_value!=L"0"&&log.raw_value!=L"1"&&log.raw_value!=L"2"&&log.raw_value!=L"4"))
         settings_file::Set(text,L"LogLevel",L"1",L"[Debug]");
@@ -396,10 +401,6 @@ static DWORD WINAPI PersistSettings(LPVOID) {
                 flag(L"TrackNumberInFilename",snapshot.track_number_in_filename);
                 flag(L"ConvertNumberedFilenames",snapshot.convert_numbered_filenames && !snapshot.track_number_in_filename);
                 settings_file::Set(text,L"Save Location",snapshot.save_location);
-                if(!snapshot.floggfy_data_location_invalid)
-                    settings_file::Set(text,L"FloggfyDataLocation",std::to_wstring(snapshot.floggfy_data_location),L"[Storage]");
-                if(!snapshot.floggfy_log_dir_invalid)
-                    settings_file::Set(text,L"FloggfyLogDir",L"\""+snapshot.floggfy_log_dir+L"\"",L"[Storage]");
                 ok=settings_file::Write(ini,text);
             }
         } catch(...) {
@@ -449,7 +450,7 @@ static bool ReadStorageOptions(Settings& target,std::wstring_view text) {
         target.floggfy_log_dir_invalid=directory.duplicate||raw.size()<2||raw.front()!=L'"'||raw.back()!=L'"';
         if(!target.floggfy_log_dir_invalid)target.floggfy_log_dir=raw.substr(1,raw.size()-2);
     }
-    return !valid||!directory.present;
+    return !location.present||!directory.present;
 }
 void InitSettings(HMODULE proxy) {
     ini=StartupSettingsPath(proxy);

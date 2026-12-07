@@ -9,6 +9,7 @@ struct PlaylistSnapshot {
     std::wstring name;
     std::vector<Catalog> tracks;
     std::unordered_set<size_t> unavailable;
+    std::wstring revision; // Opaque revision attached to the contents by Spotify.
 };
 struct PlaylistExportOptions {
     std::wstring root,extension=L".flac",path_template;

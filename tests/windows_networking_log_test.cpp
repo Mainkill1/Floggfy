@@ -10,6 +10,11 @@ static BOOL WINAPI CountedReadFile(HANDLE file,LPVOID data,DWORD size,LPDWORD do
     ++reads;const auto result=::ReadFile(file,data,size,done,overlap);if(result&&done)read_bytes+=*done;return result;
 }
 static BOOL WINAPI CountedSetEndOfFile(HANDLE file) {++compactions;return ::SetEndOfFile(file);}
+static thread_local unsigned formatted_records=0;
+static BOOL WINAPI CountedLocalTime(const TIME_ZONE_INFORMATION* zone,const SYSTEMTIME* utc,SYSTEMTIME* local) {
+    ++formatted_records;return ::SystemTimeToTzSpecificLocalTime(zone,utc,local);
+}
+#define SystemTimeToTzSpecificLocalTime CountedLocalTime
 #define WriteFile CountedWriteFile
 #define ReadFile CountedReadFile
 #define SetEndOfFile CountedSetEndOfFile
@@ -17,10 +22,22 @@ static BOOL WINAPI CountedSetEndOfFile(HANDLE file) {++compactions;return ::SetE
 #undef WriteFile
 #undef ReadFile
 #undef SetEndOfFile
+#undef SystemTimeToTzSpecificLocalTime
 #define main TestCappedLog
 #include "windows_log_test.cpp"
 #undef main
 #include <cassert>
+
+static std::string FormatFixtureRecord(const history::Record& record,bool diagnostics) {
+    char line[history::line_capacity];
+    const auto size=history::FormatLogRecord(record,diagnostics,line);
+    return std::string(line,size);
+}
+static void WriteFixtureBatch(const history::Record* records,size_t count,history::LogLane lane) {
+    std::string batch;
+    for(size_t i=0;i<count;++i)batch+=FormatFixtureRecord(records[i],lane!=history::LogLane::Activity);
+    assert(history::WriteBatch(batch,lane)==history::LogWrite::Written);
+}
 
 static void ClientPrivacy() {
     std::string summary;
@@ -113,7 +130,7 @@ static void LocalTimestamp() {
     std::snprintf(diagnostic_prefix,sizeof(diagnostic_prefix),"%04u-%02u-%02uT%02u:%02u:%02u.%03u%c%02lld:%02lld ",
         local.wYear,local.wMonth,local.wDay,local.wHour,local.wMinute,local.wSecond,local.wMilliseconds,
         offset_minutes<0?'-':'+',magnitude/60,magnitude%60);
-    const auto normal=FormatLogRecord(record,false),diagnostic=FormatLogRecord(record,true);
+    const auto normal=FormatFixtureRecord(record,false),diagnostic=FormatFixtureRecord(record,true);
     assert(normal.rfind(normal_prefix,0)==0&&normal.find("Z ")==std::string::npos);
     assert(normal.find(".321")==std::string::npos);
     assert(diagnostic.rfind(diagnostic_prefix,0)==0&&diagnostic.find("Z ")==std::string::npos);
@@ -131,9 +148,9 @@ static void IndependentLanes(const std::wstring& root) {
     QueueNetworkingDiagnostic("network lane marker");
     QueueHookDiagnostic("hook lane marker");
     assert(activity_queue.count==0&&diagnostic_queue.count==1&&networking_queue.count==1&&hook_queue.count==1);
-    Record record{};assert(TakeBatch(diagnostic_queue,&record,1)==1);WriteBatch(&record,1,LogLane::Diagnostic);
-    assert(TakeBatch(networking_queue,&record,1)==1);WriteBatch(&record,1,LogLane::Networking);
-    assert(TakeBatch(hook_queue,&record,1)==1);WriteBatch(&record,1,LogLane::Hook);
+    Record record{};assert(TakeBatch(diagnostic_queue,&record,1)==1);WriteFixtureBatch(&record,1,LogLane::Diagnostic);
+    assert(TakeBatch(networking_queue,&record,1)==1);WriteFixtureBatch(&record,1,LogLane::Networking);
+    assert(TakeBatch(hook_queue,&record,1)==1);WriteFixtureBatch(&record,1,LogLane::Hook);
     const auto debug=ReadLog(debug_path),network=ReadLog(network_path),hook=ReadLog(hook_path);
     assert(debug.find("debug lane marker")!=std::string::npos&&debug.find("network lane marker")==std::string::npos&&debug.find("hook lane marker")==std::string::npos);
     assert(network.find("network lane marker")!=std::string::npos&&network.find("debug lane marker")==std::string::npos&&network.find("hook lane marker")==std::string::npos);
@@ -157,6 +174,27 @@ static void IndependentLanes(const std::wstring& root) {
     activity_queue.sequence=0;diagnostic_queue.sequence=0;networking_queue.sequence=0;hook_queue.sequence=0;
     writes=0;
 }
+static void ReuseContendedBatch(const std::wstring& path) {
+    using namespace history;
+    LogQueue queue;RecordBatch records{};
+    Push(queue,"finished","serialize once during contention");
+    const auto previous=formatted_records;
+    {
+        win32::Handle holder{CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,
+            nullptr,CREATE_ALWAYS,0,nullptr)};
+        OVERLAPPED range{};
+        log_fixture::StartLock(holder.value,range);
+        assert(!Drain(queue,LogLane::Activity,records)&&formatted_records==previous+1);
+        queue.retry_at=0;
+        assert(!Drain(queue,LogLane::Activity,records)&&formatted_records==previous+1);
+        assert(UnlockFileEx(holder.value,0,MAXDWORD,0,&range));
+    }
+    queue.retry_at=0;
+    assert(Drain(queue,LogLane::Activity,records)&&formatted_records==previous+1);
+    assert(ReadLog(path).find("serialize once during contention")!=std::string::npos);
+    assert(DeleteFileW(path.c_str()));
+}
+
 static void QueueAndSettings() {
     using namespace history;
     assert(!Settings{}.debug_networking);
@@ -195,10 +233,10 @@ static void QueueAndSettings() {
     assert(diagnostic_queue.omitted.load()==2);
     Record record{};assert(TakeBatch(diagnostic_queue,&record,1)==1);assert(record.sequence==1&&record.observed_ms>0);
     assert(std::string(record.detail).find("request=pause")!=std::string::npos);
-    const auto formatted=FormatLogRecord(record,true);
+    const auto formatted=FormatFixtureRecord(record,true);
     assert(formatted.find("pid=")!=std::string::npos&&formatted.find("seq=1")!=std::string::npos);
     assert(formatted.find("mono_ms=")!=std::string::npos&&formatted.find("direction=local")!=std::string::npos);
-    assert(writes==0);WriteBatch(&record,1,LogLane::Diagnostic);
+    assert(writes==0);WriteFixtureBatch(&record,1,LogLane::Diagnostic);
     assert(ReadLog(diagnostic_path)==formatted&&ReadLog(normal_path).empty());
     assert(DeleteFileW(diagnostic_path.c_str()));
     ClearQueues();
@@ -209,7 +247,7 @@ static void QueueAndSettings() {
     LogEvent(LogKind::Activity,"finished","saved same title.ogg");LogEvent(LogKind::Activity,"finished","saved same title.ogg");
     assert(activity_queue.count==8&&diagnostic_queue.count==0);
     Record records[16]{};const auto count=TakeBatch(activity_queue,records,16);assert(count==8);
-    writes=0;WriteBatch(records,count,LogLane::Activity);assert(writes==1);
+    writes=0;WriteFixtureBatch(records,count,LogLane::Activity);assert(writes==1);
     auto normal=ReadLog(normal_path);for(const char* keyword:{"failed","discarded","rejected","overflow","unsupported","stopped after"})
         assert(normal.find(std::string("finished saved ")+keyword+".ogg")!=std::string::npos);
     const auto same=normal.find("finished saved same title.ogg");assert(same!=std::string::npos&&normal.find("finished saved same title.ogg",same+1)!=std::string::npos);
@@ -218,17 +256,17 @@ static void QueueAndSettings() {
         InterlockedExchange(&log_level_value,debug?4:1);settings.log_level=debug?4:1;
         LogEvent(LogKind::Failure,"ignored","destination inaccessible");
         assert(activity_queue.count==1&&diagnostic_queue.count==0);assert(TakeBatch(activity_queue,&record,1)==1);
-        WriteBatch(&record,1,LogLane::Activity);normal=ReadLog(normal_path);
+        WriteFixtureBatch(&record,1,LogLane::Activity);normal=ReadLog(normal_path);
         assert(normal.find(" failed destination inaccessible")!=std::string::npos);
         assert(normal.find("destination inaccessible",normal.find("destination inaccessible")+1)==std::string::npos);
         assert(ReadLog(diagnostic_path).empty());assert(DeleteFileW(normal_path.c_str()));
     }
     LogEvent(LogKind::Warning,"ignored","retaining prior file");assert(TakeBatch(activity_queue,&record,1)==1);
-    assert(FormatLogRecord(record,false).find(" warning retaining prior file")!=std::string::npos);
+    assert(FormatFixtureRecord(record,false).find(" warning retaining prior file")!=std::string::npos);
     // Ordinary diagnostics remain isolated from networking diagnostics.
     InterlockedExchange(&log_level_value,4);settings.log_level=4;QueueDiagnostic("basic observation");
     LogEvent(LogKind::Diagnostic,"playback","state observation");assert(activity_queue.count==0&&diagnostic_queue.count==2);
-    auto diagnostics=TakeBatch(diagnostic_queue,records,16);WriteBatch(records,diagnostics,LogLane::Diagnostic);
+    auto diagnostics=TakeBatch(diagnostic_queue,records,16);WriteFixtureBatch(records,diagnostics,LogLane::Diagnostic);
     assert(ReadLog(normal_path).empty());assert(ReadLog(diagnostic_path).find("basic observation")!=std::string::npos);
     assert(DeleteFileW(diagnostic_path.c_str()));
     InterlockedExchange(&networking_enabled,0);QueueNetworkingDiagnostic("network opt-out");assert(networking_queue.count==0);
@@ -237,10 +275,12 @@ static void QueueAndSettings() {
     QueueDiagnostic("FLOGGFY_STATUS:client obs paused=1 buf=0 active=? code=-7 status=503 inst=0 dev=?");assert(diagnostic_queue.count==1);
     InterlockedExchange(&connect_logging_enabled,1);ClearQueues();
     // Omission summaries bypass their saturated queue but are bounded in time.
+    RecordBatch batch{};
     diagnostic_queue.next_omission_report=0;diagnostic_queue.omitted.store(7);
-    assert(Drain(diagnostic_queue,LogLane::Diagnostic));assert(ReadLog(diagnostic_path).find("records omitted=7")!=std::string::npos);
-    diagnostic_queue.omitted.store(9);assert(!Drain(diagnostic_queue,LogLane::Diagnostic));assert(diagnostic_queue.omitted.load()==9);
+    assert(Drain(diagnostic_queue,LogLane::Diagnostic,batch));assert(ReadLog(diagnostic_path).find("records omitted=7")!=std::string::npos);
+    diagnostic_queue.omitted.store(9);assert(!Drain(diagnostic_queue,LogLane::Diagnostic,batch));assert(diagnostic_queue.omitted.load()==9);
     assert(ReadLog(normal_path).empty());assert(DeleteFileW(diagnostic_path.c_str()));
+    ReuseContendedBatch(normal_path);
     ClearQueues();CloseHandle(signal);signal=nullptr;
 
     const std::wstring path=root+L"\\SpotifyHistory.ini";

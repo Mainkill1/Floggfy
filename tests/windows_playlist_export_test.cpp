@@ -24,6 +24,8 @@ namespace fs=std::filesystem;
 static fs::path racing_path;
 static std::wstring root_without_attributes;
 static bool fail_details_read=false;
+static bool fail_count_read=false;
+static bool observed_playlist_index_row=false;
 extern "C" int __real_sqlite3_step(sqlite3_stmt*);
 extern "C" int __wrap_sqlite3_step(sqlite3_stmt* statement) {
     const std::string_view sql=sqlite3_sql(statement);
@@ -31,7 +33,14 @@ extern "C" int __wrap_sqlite3_step(sqlite3_stmt* statement) {
         fail_details_read=false;
         return SQLITE_IOERR;
     }
-    return __real_sqlite3_step(statement);
+    if(fail_count_read&&sql.rfind("SELECT position,media_uri,local_path FROM playlist_entries",0)==0) {
+        fail_count_read=false;
+        return SQLITE_IOERR;
+    }
+    const auto result=__real_sqlite3_step(statement);
+    if(result==SQLITE_ROW&&sql.rfind("SELECT path FROM marked_files WHERE uri=?",0)==0)
+        observed_playlist_index_row=true;
+    return result;
 }
 static DWORD WINAPI InterceptAttributes(LPCWSTR path) {
     if(!root_without_attributes.empty()&&path==root_without_attributes) {
@@ -399,14 +408,14 @@ int wmain(int argc,wchar_t** argv) {
     assert(assembly.Accept(row,error)==PlaylistMessage::Accepted);
     assert(assembly.Accept(L"7|end",error)==PlaylistMessage::Rejected);
     PlaylistExportAssembly good(8);
-    assert(good.Accept(L"8"+prefix.substr(1),error)==PlaylistMessage::Accepted);
+    assert(good.Accept(L"8"+prefix.substr(1)+L"|opaque%7C1",error)==PlaylistMessage::Accepted);
     for(unsigned i=0;i<3;++i) {
         auto next=L"8|item|"+std::to_wstring(i)+row.substr(row.find(L"|spotify:"));
         if(i==1)next.replace(next.find(std::wstring(22,L'A')),22,std::wstring(22,L'B'));
         assert(good.Accept(next,error)==PlaylistMessage::Accepted);
     }
     assert(good.Accept(L"8|end",error)==PlaylistMessage::Complete);
-    assert(good.snapshot.name==L"Night / caf\u00e9");
+    assert(good.snapshot.name==L"Night / caf\u00e9"&&good.snapshot.revision==L"opaque|1");
     PlaylistExportAssembly availability(13);
     assert(availability.Accept(L"13"+prefix.substr(1),error)==PlaylistMessage::Accepted);
     for(unsigned i=0;i<3;++i) {
@@ -457,13 +466,14 @@ int wmain(int argc,wchar_t** argv) {
     }
     assert(!fs::exists(root/L"PlayLists"/L"Playing only.m3u8"));
     assert(ReadPlaylistDetails(options.root,playing.uri,persisted,error)&&persisted.name==L"Playing only"&&persisted.unavailable==1);
-    // Cancel after SQLite writes its transaction journal: neither the name nor
-    // counts may leak into the reopened database.
-    playing.name=L"Cancelled snapshot";playing.tracks.clear();
+    // Cancel a matching snapshot's path refresh after its SQLite journal is written.
+    const auto cancellation_audio=root/L"Cancellation only.flac";
+    Flac(cancellation_audio,playing.tracks[1].spotify_uri);
     auto journal=fs::path(db_path.native()+L"-journal");
     assert(!UpdatePlaylistDetails(playing,options,persisted,error,[](void* value){
         return !fs::exists(*static_cast<fs::path*>(value));
     },&journal));
+    fs::remove(cancellation_audio);
     assert(ReadPlaylistDetails(options.root,playing.uri,persisted,error));
     assert(persisted.name==L"Playing only"&&persisted.total==3&&persisted.local==2);
     assert(ReadPlaylistDetails(options.root,good.snapshot.uri,persisted,error)&&persisted.saved_utc==initial_date);

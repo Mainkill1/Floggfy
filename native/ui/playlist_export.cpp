@@ -229,7 +229,9 @@ bool ReadPlaylistDetails(const std::wstring& library,const std::string& uri,Play
         if(!root.is_absolute()||!ValidSpotifyUri(uri,"spotify:playlist:"))return false;
         PlaylistDatabase db;
         if(!db.Open(root)){error=L"The Saved database could not be read.";return false;}
-        return db.Read(uri,details);
+        const auto status=db.Read(uri,details);
+        if(status==PlaylistReadResult::Error)error=L"The playlist details could not be read.";
+        return status==PlaylistReadResult::Found;
     }catch(...){error=L"The playlist details could not be read.";return false;}
 }
 bool UpdatePlaylistDetails(const PlaylistSnapshot& snapshot,const PlaylistExportOptions& options,
@@ -253,7 +255,7 @@ bool UpdatePlaylistDetails(const PlaylistSnapshot& snapshot,const PlaylistExport
             if(permit&&!permit(context))return false;
             paths.push_back(LocalPath(track,options,found));
         }
-        if(!db.Store(snapshot,paths)||(permit&&!permit(context))||!db.Commit()||!db.Read(snapshot.uri,details)) {
+        if(!db.Store(snapshot,paths)||(permit&&!permit(context))||!db.Commit()||db.Read(snapshot.uri,details)!=PlaylistReadResult::Found) {
             error=L"The playlist details could not be saved.";return false;
         }
         return true;
@@ -333,8 +335,7 @@ static bool UpdateSavedPlaylistTrack(const std::wstring& library,const std::stri
            !ValidSpotifyMediaUri(track.spotify_uri))throw std::runtime_error("invalid playlist update");
         PlaylistDatabase database;
         if(!database.Open(root)||!database.Begin())throw std::runtime_error("cannot open playlist details");
-        bool missing=false;
-        if(!database.Read(playlist_uri,details,false,&missing)&&!missing)throw std::runtime_error("cannot read playlist details");
+        if(database.Read(playlist_uri,details,false)==PlaylistReadResult::Error)throw std::runtime_error("cannot read playlist details");
         if(!details.saved){details={};return true;}
         const auto path=fs::path(details.path).lexically_normal();
         if(path.parent_path()!=root/L"PlayLists")throw std::runtime_error("invalid playlist path");
@@ -398,7 +399,7 @@ static bool UpdateSavedPlaylistTrack(const std::wstring& library,const std::stri
             if(!database.Commit())throw std::runtime_error("cannot commit playlist details");
             publication.Accept();
         }
-        if(!database.Read(playlist_uri,details))throw std::runtime_error("cannot read playlist details");
+        if(database.Read(playlist_uri,details)!=PlaylistReadResult::Found)throw std::runtime_error("cannot read playlist details");
         return true;
     }catch(...) {
         error=L"The saved playlist could not be updated. Check folder access or close the M3U8 file and try again.";
@@ -469,8 +470,19 @@ bool RefreshPlaylistExports(const std::wstring& library,PlaylistRefreshResult& r
         }
         if(files.empty())return true;
         std::unordered_map<std::string,fs::path> found;
-        if(!database.Begin()||!database.Lookup(root,wanted,found,permit,context)) {
-            error=L"The Saved database could not be read.";return false;
+        constexpr unsigned attempts=2;
+        for(unsigned attempt=0;attempt<attempts;++attempt) {
+            sqlite3_int64 version=0;
+            found.clear();
+            if(!database.DataVersion(version)||!database.Lookup(root,wanted,found,permit,context)||
+               (permit&&!permit(context))) {
+                error=L"The Saved database could not be read.";return false;
+            }
+            const auto batch=database.Begin(version);
+            if(batch==PlaylistWriteResult::Started)break;
+            if(batch==PlaylistWriteResult::Error||attempt+1==attempts) {
+                error=L"The Saved database could not be verified for rebuild.";return false;
+            }
         }
         // Older generated files carry enough ordered URI evidence to seed
         // their details when no persisted Spotify snapshot is available.
@@ -480,7 +492,11 @@ bool RefreshPlaylistExports(const std::wstring& library,PlaylistRefreshResult& r
             RefreshFile current;
             if(!ReadRefreshFile(file.path,current)||current.text!=file.text) {file.paths.clear();continue;}
             PlaylistDetails existing;
-            if(database.Read(file.uri,existing)&&existing.saved)continue;
+            const auto status=database.Read(file.uri,existing);
+            if(status==PlaylistReadResult::Error) {
+                error=L"The playlist details could not be read from the Saved database.";return false;
+            }
+            if(status==PlaylistReadResult::Found&&existing.saved)continue;
             PlaylistSnapshot snapshot;snapshot.uri=file.uri;
             snapshot.name=file.name.empty()?file.path.stem().native():file.name;
             std::vector<fs::path> paths;

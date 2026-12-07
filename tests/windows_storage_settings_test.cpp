@@ -75,6 +75,8 @@ int main(int argc,char** argv) {
     assert(configured.log_max_mib==1&&LogMaxBytes()==1024u*1024);
     assert(FlushSettings(5000));
     assert(WritePrivateProfileStringW(L"Debug",L"LogMaxMiB",L"8",ini.c_str()));
+    assert(WritePrivateProfileStringW(L"Storage",L"FloggfyDataLocation",L"1",ini.c_str()));
+    assert(WritePrivateProfileStringW(L"Storage",L"FloggfyLogDir",L"\"{SaveDir}/edited state\"",ini.c_str()));
     const auto selected=beside/L"state with spaces";
     assert(FloggfyDataRoot(configured,music.native())==selected);
     assert(CatalogDatabasePath(configured,music.native())==MarkedCatalogPath(selected.native(),music.native()));
@@ -87,7 +89,8 @@ int main(int argc,char** argv) {
     assert(CatalogDatabasePath(changed,changed.root)!=CatalogDatabasePath(configured,configured.root));
     assert(FlushSettings(5000));
     std::wstring text;bool unicode=false;assert(settings_file::Read(ini,text,unicode));
-    assert(settings_file::Find(text,L"FloggfyLogDir",L"[Storage]").value==L"\"%FLOGGFY_STORAGE_TEST%/state with spaces\"");
+    assert(settings_file::Find(text,L"FloggfyDataLocation",L"[Storage]").raw_value==L"1");
+    assert(settings_file::Find(text,L"FloggfyLogDir",L"[Storage]").raw_value==L"\"{SaveDir}/edited state\"");
     assert(settings_file::Find(text,L"LogMaxMiB",L"[Debug]").value==L"8");
     for(const auto& fixture:std::array<std::pair<std::wstring,unsigned>,7>{{
         {L"",5},{L"LogMaxMiB=1\n",1},{L"LogMaxMiB=1024\n",1024},{L"LogMaxMiB=0\n",5},

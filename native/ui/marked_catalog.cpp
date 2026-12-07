@@ -43,6 +43,30 @@ struct PendingFile {
     bool index_pending=true,playlist_pending=false;
 };
 
+enum class QueueSource { NewEvent, Retry };
+
+// A retry may meet a newer notification for the same path. Keep independent
+// index and playlist work, giving the newer playlist payload precedence.
+bool QueueFile(std::deque<PendingFile>& files, PendingFile file, QueueSource source) {
+    const auto existing = std::find_if(files.begin(), files.end(), [&](const auto& pending) {
+        return pending.path == file.path;
+    });
+    if (existing == files.end()) {
+        if (source == QueueSource::NewEvent && files.size() >= kFileQueueLimit) return false;
+        files.push_back(std::move(file));
+        return true;
+    }
+
+    existing->index_pending |= file.index_pending;
+    if (file.saved_track && (source == QueueSource::NewEvent || !existing->saved_track)) {
+        existing->saved_track = std::move(file.saved_track);
+        existing->playlist_pending = file.playlist_pending;
+    }
+    existing->retry_at = std::min(existing->retry_at, file.retry_at);
+    existing->warned |= file.warned;
+    return true;
+}
+
 struct State {
     std::mutex mutex;
     std::condition_variable wake;
@@ -269,7 +293,8 @@ const char* PrepareCatalog(const Settings& settings, const fs::path& root, const
         return nullptr;
     }
     if (CopyCatalog(sources.first, destination)) {
-        if (settings.floggfy_data_location == 0) ArchiveLegacyCatalog(sources.first, destination);
+        if (settings.floggfy_data_location == 0 && sources.first == root / L"Floggfy-marked.db")
+            ArchiveLegacyCatalog(sources.first, destination);
         return nullptr;
     }
     if (catalog_storage::Inspect(destination) == FileState::Present) return nullptr;
@@ -353,7 +378,11 @@ public:
                 return unavailable;
             }
         }
-        if (queries_->select && queries_->upsert && queries_->erase) return nullptr;
+        if (queries_->select && queries_->upsert && queries_->erase) {
+            if (!catalog_storage::RememberSelection(settings, root, path))
+                Warn("could not record the active catalog location for future migration");
+            return nullptr;
+        }
         Close();
         return unavailable;
     }
@@ -892,9 +921,7 @@ DWORD WINAPI Run(void*) {
             file.warned = true;
             file.retry_at = GetTickCount64() + 1000;
             std::lock_guard<std::mutex> lock(state.mutex);
-            if (state.epoch == epoch && std::none_of(state.files.begin(), state.files.end(), [&](const auto& pending) {
-                return pending.path == file.path;
-            })) state.files.push_back(std::move(file));
+            if (state.epoch == epoch) QueueFile(state.files, std::move(file), QueueSource::Retry);
         }
     }
 }
@@ -931,25 +958,13 @@ void QueueMarkedFile(const std::wstring& root, const std::wstring& path,const Ca
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         if (state.stopped || (!state.enabled&&!saved_track) || state.root != root || !Start(state)) return;
-        const auto existing=std::find_if(state.files.begin(),state.files.end(),[&](const auto& pending){return pending.path==path;});
-        if(existing!=state.files.end()) {
-            existing->index_pending=true;
-            if(saved_track) {
-                existing->saved_track=*saved_track;
-                existing->playlist_pending=ValidSpotifyMediaUri(saved_track->spotify_uri);
-            }
-            existing->retry_at=0;
-            state.wake.notify_one();
-            return;
+        PendingFile file;
+        file.path = path;
+        if (saved_track) {
+            file.saved_track = *saved_track;
+            file.playlist_pending = ValidSpotifyMediaUri(saved_track->spotify_uri);
         }
-        if (state.files.size() < kFileQueueLimit) {
-            PendingFile file;
-            file.path=path;
-            if(saved_track) {
-                file.saved_track=*saved_track;
-                file.playlist_pending=ValidSpotifyMediaUri(saved_track->spotify_uri);
-            }
-            state.files.push_back(std::move(file));
+        if (QueueFile(state.files, std::move(file), QueueSource::NewEvent)) {
             state.wake.notify_one();
             return;
         }

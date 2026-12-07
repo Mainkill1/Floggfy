@@ -89,7 +89,7 @@ Rule RequestRule(Request* request) noexcept {
  return Selected(rule)?rule:Rule::Allow;
 }
 // Dumping is an explicit, restart-only diagnostic. Callbacks only copy bounded
-// in-memory data; the existing startup worker drains the queue to one log.
+// in-memory data; a background worker drains the queue to one log.
 using Post=Object<7>;using Element=Object<8>;
 constexpr size_t kDumpBytes=256*1024,kDumpQueue=8,kDumpElements=64;
 struct DumpElement {int type=-1;size_t reported=0,offset=0,copied=0;};
@@ -108,6 +108,8 @@ struct DumpState {
  std::unique_ptr<DumpRecord> pending;
  std::atomic<unsigned> captured{0},queue_drops{0},limit_drops{0},busy_drops{0},allocation_drops{0};
  std::atomic<unsigned> truncated{0},unsupported{0},files{0},excluded{0},revision{0};
+ std::atomic<unsigned> settled_revision{0};
+ std::atomic<bool> draining{false};
  unsigned written=0,write_failed=0,log_full=0,last_summary=0,last_failure=0;
  unsigned pending_failure=0;
 };
@@ -364,7 +366,7 @@ void DrainDumps() noexcept {
    }
    auto result=DumpWrite::Failed;
    try{result=AppendDump([&]{return FormatDump(*dump.pending);});}catch(...){}
-   // The startup worker retries this record before taking another from the queue.
+   // Retry this record before taking another from the queue.
    if(result==DumpWrite::Busy)return;
    if(result==DumpWrite::Written)++dump.written;
    else if(result==DumpWrite::Full){++dump.log_full;dump.pending_failure=2;}
@@ -372,17 +374,37 @@ void DrainDumps() noexcept {
    dump.pending.reset();
    ++dump.revision;
   }
-  const auto revision=dump.revision.load();if(revision==dump.last_summary)return;
-  char summary[600];std::snprintf(summary,sizeof(summary),"Telemetry dump summary: captured=%u written=%u write_failed=%u log_full=%u queue_dropped=%u limit_dropped=%u busy_dropped=%u allocation_dropped=%u truncated=%u unsupported=%u file_requests=%u excluded_requests=%u\n",dump.captured.load(),dump.written,dump.write_failed,dump.log_full,dump.queue_drops.load(),dump.limit_drops.load(),dump.busy_drops.load(),dump.allocation_drops.load(),dump.truncated.load(),dump.unsupported.load(),dump.files.load(),dump.excluded.load());
-  const auto result=AppendDump([&]{return std::string(summary);});
-  if(result==DumpWrite::Busy)return;
-  dump.last_summary=revision;
-  if(result!=DumpWrite::Written)dump.pending_failure=result==DumpWrite::Full?2:1;
-  const auto failure=dump.pending_failure;dump.pending_failure=0;
-  if(failure&&failure!=dump.last_failure)history::LogEvent(history::LogKind::Warning,"privacy-dump",failure==2?"Telemetry dump log is full; capture/write/drop counters are available in diagnostic logging.":"Telemetry dump write failed; capture/write/drop counters are available in diagnostic logging.");
-  dump.last_failure=failure;
-  history::QueueDiagnostic(summary);
+  const auto revision=dump.revision.load();
+  if(revision!=dump.last_summary){
+   char summary[600];std::snprintf(summary,sizeof(summary),"Telemetry dump summary: captured=%u written=%u write_failed=%u log_full=%u queue_dropped=%u limit_dropped=%u busy_dropped=%u allocation_dropped=%u truncated=%u unsupported=%u file_requests=%u excluded_requests=%u\n",dump.captured.load(),dump.written,dump.write_failed,dump.log_full,dump.queue_drops.load(),dump.limit_drops.load(),dump.busy_drops.load(),dump.allocation_drops.load(),dump.truncated.load(),dump.unsupported.load(),dump.files.load(),dump.excluded.load());
+   const auto result=AppendDump([&]{return std::string(summary);});
+   if(result==DumpWrite::Busy)return;
+   dump.last_summary=revision;
+   if(result!=DumpWrite::Written)dump.pending_failure=result==DumpWrite::Full?2:1;
+   const auto failure=dump.pending_failure;dump.pending_failure=0;
+   if(failure&&failure!=dump.last_failure)history::LogEvent(history::LogKind::Warning,"privacy-dump",failure==2?"Telemetry dump log is full; capture/write/drop counters are available in diagnostic logging.":"Telemetry dump write failed; capture/write/drop counters are available in diagnostic logging.");
+   dump.last_failure=failure;
+   history::QueueDiagnostic(summary);
+  }
+  history::TryExclusiveSrw guard(dump.lock);
+  if(guard&&!dump.count)dump.settled_revision=revision;
  }catch(...){++dump.write_failed;}
+}
+void CALLBACK DrainDumpWork(PTP_CALLBACK_INSTANCE instance,void* module) noexcept {
+ FreeLibraryWhenCallbackReturns(instance,static_cast<HMODULE>(module));
+ CallbackMayRunLong(instance);
+ DrainDumps();
+ dump.draining=false;
+}
+void ScheduleDumpDrain() noexcept {
+ // Keep one queued or running job even when a configured share stalls.
+ if(!dump.enabled||dump.revision.load()==dump.settled_revision.load()||dump.draining.exchange(true))return;
+ HMODULE module=nullptr;
+ if(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,reinterpret_cast<LPCWSTR>(DrainDumpWork),&module)){
+  if(TrySubmitThreadpoolCallback(DrainDumpWork,module,nullptr))return;
+  FreeLibrary(module);
+ }
+ dump.draining=false;
 }
 
 struct CallbackHook {
@@ -633,7 +655,7 @@ void ObserveRendererDump(std::wstring_view message) noexcept {
 }
 void DrainStatus() noexcept {
  win32::LastError error;
- DrainDumps();
+ ScheduleDumpDrain();
  if(!dirty.exchange(false))return;
  char line[400];
  const auto producers=renderer.load(),renderer_hooks=renderer_capabilities.load();

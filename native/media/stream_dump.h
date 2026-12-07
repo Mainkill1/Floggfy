@@ -2,7 +2,6 @@
 #include "../tooling/srw_guard.h"
 #include "../tooling/windows_file_write.h"
 #include <windows.h>
-#include <shlobj.h>
 #include "../tooling/async_log.h"
 #include <algorithm>
 #include <array>
@@ -10,6 +9,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -39,14 +39,15 @@ struct DecisionRecord {
     std::array<unsigned char,kDecisionBytes> bytes{};
 };
 struct State {
-    std::wstring folder;std::unique_ptr<Record[]> records;
+    std::wstring root,folder;std::unique_ptr<Record[]> records;
+    uint64_t session_stamp=0;
     HANDLE signal=nullptr,thread=nullptr;size_t head=0,tail=0,count=0,identity_next=0;
     uint64_t sequence=0,total_omitted=0;std::array<Gap,64> gaps{};size_t gap_head=0,gap_tail=0,gap_count=0;
     std::array<Gap,64> capture_gaps{};size_t capture_gap_head=0,capture_gap_tail=0,capture_gap_count=0;
     uint64_t capture_omitted=0;
     std::array<DecisionRecord,kDecisionCapacity> decisions{};
     size_t decision_head=0,decision_tail=0,decision_count=0;Gap decision_gap{};
-    bool stopping=false;std::array<Identity,64> identities{};
+    bool started=false,stopping=false;std::array<Identity,64> identities{};
 };
 inline SRWLOCK lock=SRWLOCK_INIT;
 inline State* state=nullptr;
@@ -220,11 +221,17 @@ inline DWORD WINAPI Writer(void* parameter) {
     std::map<std::pair<uintptr_t,unsigned>,Stream> streams,captures;std::map<std::string,std::string> metadata;
     bool ok=true;
     try {
-        const auto result=SHCreateDirectoryExW(nullptr,s.folder.c_str(),nullptr);
-        if(result!=ERROR_SUCCESS&&result!=ERROR_ALREADY_EXISTS&&result!=ERROR_FILE_EXISTS)throw 1;
-        session=CreateFileW((s.folder+L"\\session.jsonl").c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        const auto folder=WindowsPath(s.folder);
+        session=CreateFileW((folder+L"\\session.jsonl").c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
         if(session==INVALID_HANDLE_VALUE)throw 1;
         if(!Line(session,"{\"kind\":\"session_start\",\"utc_ms\":"+std::to_string(Utc())+",\"schema\":1,\"input_order\":\"callback-completion\",\"capture_source\":\"flac-read-worker\",\"capture_order\":\"worker-accepted\",\"queue_bytes\":"+std::to_string(kCapacity*kChunk)))throw 1;
+        try {LogEvent(LogKind::Activity,"dump","DumpStreams started: "+std::filesystem::path(s.folder).u8string());}
+        catch(...){}
+        {
+            ExclusiveSrw guard(lock);
+            last_session=std::max(last_session,s.session_stamp);
+            s.started=true;
+        }
         bool global_incomplete=false,global_unknown_data=false,capture_incomplete=false;uint64_t global_identity_unknown_through=0;std::string latest_metadata;
         const auto obtain=[&](uintptr_t context,unsigned epoch,uint64_t utc,bool capture=false)->Stream& {
             auto& collection=capture?captures:streams;
@@ -233,8 +240,8 @@ inline DWORD WINAPI Writer(void* parameter) {
             Stream stream;stream.id=unsigned(collection.size()+1);stream.epoch=epoch;stream.incomplete=capture?capture_incomplete:global_incomplete;stream.logical_known=capture||!global_unknown_data;stream.identity_unknown_through=capture?0:global_identity_unknown_through;
             const auto stem=Stamp(utc)+(capture?L"-capture-":L"-stream-")+std::to_wstring(stream.id);
             stream.name=std::string(stem.begin(),stem.end())+".bin";
-            stream.input=CreateFileW((s.folder+L"\\"+stem+L".bin").c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
-            stream.log=CreateFileW((s.folder+L"\\"+stem+L".jsonl").c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+            stream.input=CreateFileW((folder+L"\\"+stem+L".bin").c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+            stream.log=CreateFileW((folder+L"\\"+stem+L".jsonl").c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
             it=collection.emplace(key,std::move(stream)).first;
             if(it->second.input==INVALID_HANDLE_VALUE||it->second.log==INVALID_HANDLE_VALUE)throw 1;
             if(!latest_metadata.empty()&&!Line(it->second.log,latest_metadata+",\"offset\":0,\"association\":\"unresolved\""))throw 1;
@@ -363,19 +370,58 @@ inline DWORD WINAPI Writer(void* parameter) {
     if(!ok)LogEvent(LogKind::Warning,"warning","DumpStreams write failed; diagnostic files may be incomplete");
     return ok?0:1;
 }
+inline DWORD WINAPI ReserveAndWriteSession(void* parameter) {
+    auto& s=*static_cast<State*>(parameter);
+    try {
+        const auto parent=(std::filesystem::path(s.root)/L"DumpStreams").wstring();
+        if(EnsureDirectory(parent)) {
+            // Each timestamp is a candidate. The filesystem grants the
+            // session directory to just one client, even across processes.
+            for(unsigned attempt=0;attempt<1024;++attempt) {
+                const auto stamp=s.session_stamp+attempt;
+                auto folder=parent+L"\\"+Stamp(stamp);
+                if(CreateDirectoryW(WindowsPath(folder).c_str(),nullptr)) {
+                    s.folder=std::move(folder);
+                    s.session_stamp=stamp;
+                    return Writer(parameter);
+                }
+                const auto error=GetLastError();
+                if(error!=ERROR_ALREADY_EXISTS&&error!=ERROR_FILE_EXISTS)break;
+            }
+        }
+    }catch(...){}
+    enabled.store(false,std::memory_order_release);
+    LogEvent(LogKind::Warning,"warning","DumpStreams could not create a session directory");
+    return 1;
+}
 inline bool Start(const std::wstring& root) {
     if(root.empty())return false;
-    AcquireSRWLockExclusive(&lock);if(state){ReleaseSRWLockExclusive(&lock);return false;}
+    ExclusiveSrw guard(lock);
+    if(state)return false;
+
     std::unique_ptr<State> next;
-    try {next=std::make_unique<State>();next->records=std::make_unique<Record[]>(kCapacity);const auto now=std::max(Utc(),last_session+1);last_session=now;next->folder=root+L"\\DumpStreams\\"+Stamp(now);}
-    catch(...){ReleaseSRWLockExclusive(&lock);return false;}
+    try {
+        next=std::make_unique<State>();
+        next->records=std::make_unique<Record[]>(kCapacity);
+        next->root=root;
+        next->session_stamp=std::max(Utc(),last_session+1);
+    } catch(...) {return false;}
     enabled.store(true,std::memory_order_release);
     next->signal=CreateEventW(nullptr,FALSE,FALSE,nullptr);
-    if(next->signal)next->thread=CreateThread(nullptr,0,Writer,next.get(),0,nullptr);
-    if(!next->thread){enabled.store(false,std::memory_order_release);if(next->signal)CloseHandle(next->signal);ReleaseSRWLockExclusive(&lock);return false;}
-    SetThreadPriority(next->thread,THREAD_PRIORITY_BELOW_NORMAL);state=next.release();ReleaseSRWLockExclusive(&lock);return true;
+    if(next->signal)next->thread=CreateThread(nullptr,0,ReserveAndWriteSession,next.get(),0,nullptr);
+    if(!next->thread) {
+        enabled.store(false,std::memory_order_release);
+        if(next->signal)CloseHandle(next->signal);
+        return false;
+    }
+    SetThreadPriority(next->thread,THREAD_PRIORITY_BELOW_NORMAL);
+    state=next.release();
+    return true;
 }
-inline std::wstring SessionFolder() {SharedSrw guard(lock);return state?state->folder:std::wstring{};}
+inline std::wstring SessionFolder() {
+    SharedSrw guard(lock);
+    return state&&state->started?state->folder:std::wstring{};
+}
 inline bool Stop(DWORD timeout=5000) {
     enabled.store(false,std::memory_order_release);AcquireSRWLockExclusive(&lock);auto* current=state;
     if(!current){ReleaseSRWLockExclusive(&lock);return true;}

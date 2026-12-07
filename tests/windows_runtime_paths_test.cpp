@@ -2,7 +2,7 @@
 #include "../native/tooling/legacy_diagnostics.h"
 #include "../native/tooling/async_log.h"
 #include "../native/tooling/runtime_paths.h"
-#include "../native/media/stream_dump.h"
+#include "stream_dump_fixture.h"
 #include <cassert>
 #include <filesystem>
 #include <fstream>
@@ -45,7 +45,7 @@ int main(int argc,char**) {
     assert(settings.root==music.wstring());
     assert(settings.data_root==(beside/L"Floggfy").wstring());
     const fs::path data=history::FloggfyDataRoot(settings,settings.root),logs=history::LogDirectory(settings);
-    history::StartLegacyDiagnosticsMigration(settings.root,data.native(),logs.native());
+    history::StartLegacyDiagnosticsMigration(settings.root,data.native());
     for(unsigned i=0;i<500&&fs::exists(session);++i)Sleep(10);
     assert(Read(logs/L"Floggfy.log")=="old log\n");
     assert(Read(data/L"DumpStreams"/session.filename()/L"2026-01-01_00-00-00.000Z-stream-1.bin")=="old diagnostics");
@@ -65,7 +65,7 @@ int main(int argc,char**) {
         assert(fs::exists(logs/log));assert(!fs::exists(music/log));
     }
     assert(history::stream_dump::Start(data.native()));
-    assert(fs::path(history::stream_dump::SessionFolder()).parent_path()==data/L"DumpStreams");
+    assert(fs::path(WaitForStreamDumpSessionFolder()).parent_path()==data/L"DumpStreams");
     assert(history::stream_dump::Stop());
     if(argc>1) {
         // An unusable configured folder keeps useful diagnostics locally.
@@ -84,13 +84,13 @@ int main(int argc,char**) {
     assert(history::GetSettings().data_root==settings.data_root);
     // Existing destinations are preserved and the old evidence stays recoverable.
     Write(music/L"Floggfy.log","collision evidence");
-    assert(!history::MigrateLegacyDiagnostics(music.wstring(),data.native(),logs.native()));
+    assert(!history::MigrateLegacyDiagnostics(music.wstring(),data.native()));
     assert(Read(music/L"Floggfy.log")=="collision evidence");
     // A user folder named like a log must not be moved into runtime storage.
     const auto unrelated=music/L"Floggfy-telemetry.log";
     fs::create_directory(unrelated);
     Write(unrelated/L"keep.txt","user data");
-    assert(!history::MigrateLegacyDiagnostics(music.wstring(),data.native(),logs.native()));
+    assert(!history::MigrateLegacyDiagnostics(music.wstring(),data.native()));
     assert(Read(unrelated/L"keep.txt")=="user data");
     assert(!fs::exists(logs/L"Floggfy-telemetry.log"));
     assert(history::FlushSettings(5000));

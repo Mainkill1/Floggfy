@@ -74,7 +74,7 @@ bool SavedPlaylistIdentity(const fs::path& path,const std::string& uri) {
 }
 }
 namespace fs=std::filesystem;
-PlaylistDatabase::~PlaylistDatabase() {if(transaction_)sqlite3_exec(db_.get(),"ROLLBACK",nullptr,nullptr,nullptr);}
+PlaylistDatabase::~PlaylistDatabase() {if(transaction_)Rollback();}
 
 bool PlaylistDatabase::Open(const fs::path& root) {
     const auto settings=GetSettings();
@@ -98,24 +98,30 @@ bool PlaylistDatabase::Open(const fs::path& root) {
     if(custom&&catalog_storage::CheckJournalMode(db_)!=catalog_storage::JournalMode::Rollback)return false;
     // Ordinary details reads remain readers while Saved holds a write
     // reservation. Only a missing schema needs the migration transaction.
-    constexpr auto ready="SELECT live.unavailable,frozen.unavailable,details.local,marked.path FROM "
+    constexpr auto ready="SELECT live.unavailable,frozen.unavailable,details.local,details.live_revision,marked.path FROM "
         "playlist_entries AS live,playlist_export_entries AS frozen,playlist_details AS details,marked_files AS marked LIMIT 0";
     if(sqlite::Prepare(db_,ready))return true;
     if(!Begin())return false;
-    const auto rollback=[&] {Exec("ROLLBACK");transaction_=false;return false;};
+    const auto rollback=[&] {Rollback();return false;};
     if(!Exec("CREATE TABLE IF NOT EXISTS marked_files("
                 "path TEXT PRIMARY KEY COLLATE NOCASE,uri TEXT NOT NULL,saved_utc TEXT NOT NULL,"
                 "bytes INTEGER NOT NULL,write_time INTEGER NOT NULL);"
                 "CREATE INDEX IF NOT EXISTS marked_files_uri_path ON marked_files(uri,path);"
                 "CREATE TABLE IF NOT EXISTS playlist_details("
                 "uri TEXT PRIMARY KEY,name TEXT NOT NULL,path TEXT NOT NULL DEFAULT '',"
-                "saved_utc TEXT NOT NULL DEFAULT '',total INTEGER NOT NULL,local INTEGER NOT NULL);"
+                "saved_utc TEXT NOT NULL DEFAULT '',total INTEGER NOT NULL,local INTEGER NOT NULL,live_revision TEXT);"
                 "CREATE TABLE IF NOT EXISTS playlist_entries("
                 "playlist_uri TEXT NOT NULL,position INTEGER NOT NULL,media_uri TEXT NOT NULL,"
                 "local_path TEXT NOT NULL,unavailable INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(playlist_uri,position));"
                 "CREATE INDEX IF NOT EXISTS playlist_entries_media ON playlist_entries(media_uri,playlist_uri);"))return rollback();
     if(!sqlite::Prepare(db_,"SELECT unavailable FROM playlist_entries LIMIT 0")&&
        !Exec("ALTER TABLE playlist_entries ADD COLUMN unavailable INTEGER NOT NULL DEFAULT 0"))return rollback();
+    // NULL means no full live snapshot has been registered. Existing rows
+    // with membership evidence remain protected after migration.
+    if(!sqlite::Prepare(db_,"SELECT live_revision FROM playlist_details LIMIT 0")&&
+       !Exec("ALTER TABLE playlist_details ADD COLUMN live_revision TEXT;"
+             "UPDATE playlist_details SET live_revision='' WHERE total>0 OR path<>'' OR "
+             "EXISTS(SELECT 1 FROM playlist_entries WHERE playlist_uri=playlist_details.uri);"))return rollback();
     // The table's creation and seed are one atomic migration. Its existence is
     // the migration marker: reopening must not refill removed export positions.
     bool migrated=false;
@@ -140,7 +146,30 @@ bool PlaylistDatabase::Exec(const char* sql) {return sqlite3_exec(db_.get(),sql,
 
 bool PlaylistDatabase::Begin() {if(!Exec("BEGIN IMMEDIATE"))return false;transaction_=true;return true;}
 
+bool PlaylistDatabase::DataVersion(sqlite3_int64& version) {
+    auto query=sqlite::Prepare(db_,"PRAGMA data_version");
+    if(!query)return false;
+    sqlite::Execution row(query);
+    if(row.Step()!=SQLITE_ROW)return false;
+    version=row.Integer(0);return true;
+}
+
+PlaylistWriteResult PlaylistDatabase::Begin(sqlite3_int64 version) {
+    if(!Begin())return PlaylistWriteResult::Error;
+    // No other connection can change the entries or marked index between
+    // this check and the commit while this writer holds BEGIN IMMEDIATE.
+    sqlite3_int64 current=0;
+    if(!DataVersion(current)){Rollback();return PlaylistWriteResult::Error;}
+    if(version==current)return PlaylistWriteResult::Started;
+    return Rollback()?PlaylistWriteResult::Changed:PlaylistWriteResult::Error;
+}
+
 bool PlaylistDatabase::Commit() {if(!Exec("COMMIT"))return false;transaction_=false;return true;}
+
+bool PlaylistDatabase::Rollback() {
+    if(!sqlite3_get_autocommit(db_.get())&&!Exec("ROLLBACK"))return false;
+    transaction_=false;return true;
+}
 
 bool PlaylistDatabase::Lookup(const fs::path& root,const std::unordered_set<std::string>& wanted,
             std::unordered_map<std::string,fs::path>& found,PlaylistExportPermit permit,void* context) {
@@ -148,9 +177,15 @@ bool PlaylistDatabase::Lookup(const fs::path& root,const std::unordered_set<std:
     if(!query)return false;
     for(const auto& uri:wanted) {
         if(permit&&!permit(context))return false;
-        sqlite::Execution rows(query);if(!rows.BindText(1,uri))return false;
-        int status;while((status=rows.Step())==SQLITE_ROW) {
-            const auto relative=fs::u8path(rows.Text(0));
+        std::vector<fs::path> candidates;
+        {
+            sqlite::Execution rows(query);if(!rows.BindText(1,uri))return false;
+            int status;
+            while((status=rows.Step())==SQLITE_ROW)candidates.push_back(fs::u8path(rows.Text(0)));
+            if(status!=SQLITE_DONE)return false;
+        }
+        for(const auto& relative:candidates) {
+            if(permit&&!permit(context))return false;
             if(relative.empty()||relative.has_root_path())continue;
             bool safe=true;
             for(const auto& part:relative)if(part==L".."||part==L"."||part.native().find(L':')!=std::wstring::npos){safe=false;break;}
@@ -167,26 +202,31 @@ bool PlaylistDatabase::Lookup(const fs::path& root,const std::unordered_set<std:
             else if(rank<FormatRank(current->second)||(rank==FormatRank(current->second)&&
                     _wcsicmp(path.c_str(),current->second.c_str())<0))current->second=path;
         }
-        if(status!=SQLITE_DONE)return false;
     }
     return true;
 }
 
-bool PlaylistDatabase::Read(const std::string& uri,PlaylistDetails& detail,bool validate_saved,bool* missing) {
-    if(missing)*missing=false;
-    auto query=sqlite::Prepare(db_,"SELECT name,path,saved_utc,total,local,(SELECT count(*) FROM playlist_entries WHERE playlist_uri=playlist_details.uri AND unavailable=1) FROM playlist_details WHERE uri=?");
-    if(!query)return false;
-    sqlite::Execution row(query);
-    if(!row.BindText(1,uri))return false;
-    const auto status=row.Step();
-    if(missing)*missing=status==SQLITE_DONE;
-    if(status!=SQLITE_ROW)return false;
-    detail.uri=uri;detail.name=WideText(row.Text(0));detail.path=WideText(row.Text(1));
-    detail.saved_utc=WideText(row.Text(2));detail.total=size_t(row.Integer(3));detail.local=size_t(row.Integer(4));
-    detail.unavailable=size_t(row.Integer(5));
-    detail.saved=!detail.path.empty()&&(!validate_saved||SavedPlaylistIdentity(detail.path,uri));
-    if(!detail.saved){detail.path.clear();detail.saved_utc.clear();}
-    return true;
+PlaylistReadResult PlaylistDatabase::Read(const std::string& uri,PlaylistDetails& detail,bool validate_saved) {
+    detail={};
+    PlaylistDetails found;
+    try {
+        {
+            auto query=sqlite::Prepare(db_,"SELECT name,path,saved_utc,total,local,(SELECT count(*) FROM playlist_entries WHERE playlist_uri=playlist_details.uri AND unavailable=1) FROM playlist_details WHERE uri=?");
+            if(!query)return PlaylistReadResult::Error;
+            sqlite::Execution row(query);
+            if(!row.BindText(1,uri))return PlaylistReadResult::Error;
+            const auto status=row.Step();
+            if(status==SQLITE_DONE)return PlaylistReadResult::Missing;
+            if(status!=SQLITE_ROW)return PlaylistReadResult::Error;
+            found.uri=uri;found.name=WideText(row.Text(0));found.path=WideText(row.Text(1));
+            found.saved_utc=WideText(row.Text(2));found.total=size_t(row.Integer(3));found.local=size_t(row.Integer(4));
+            found.unavailable=size_t(row.Integer(5));
+        }
+        found.saved=!found.path.empty()&&(!validate_saved||SavedPlaylistIdentity(found.path,uri));
+    }catch(const std::runtime_error&) {return PlaylistReadResult::Error;}
+    if(!found.saved){found.path.clear();found.saved_utc.clear();}
+    detail=std::move(found);
+    return PlaylistReadResult::Found;
 }
 
 bool PlaylistDatabase::HasMembership(const std::string& media_uri,bool& present) {
@@ -252,13 +292,39 @@ bool PlaylistDatabase::UpdateTrackPath(const std::string& playlist_uri,const std
 bool PlaylistDatabase::Store(const PlaylistSnapshot& snapshot,const std::vector<fs::path>& paths,
            const std::wstring& saved_path,const std::string& date,PlaylistStoreMode mode) {
     if(paths.size()!=snapshot.tracks.size())return false;
+    const bool legacy=mode==PlaylistStoreMode::LegacyImport;
+    const auto revision=Utf8Text(snapshot.revision);
     bool preserve_live=false;
-    if(mode==PlaylistStoreMode::LegacyImport) {
-        if(saved_path.empty())return false;
-        auto existing=sqlite::Prepare(db_,"SELECT 1 FROM playlist_details WHERE uri=?");if(!existing)return false;
+    bool refresh_paths=false;
+    if(legacy||saved_path.empty()) {
+        if(legacy&&saved_path.empty())return false;
+        auto existing=sqlite::Prepare(db_,"SELECT live_revision IS NOT NULL,live_revision FROM playlist_details WHERE uri=?");
+        if(!existing)return false;
         sqlite::Execution row(existing);if(!row.BindText(1,snapshot.uri))return false;
-        const auto status=row.Step();if(status!=SQLITE_ROW&&status!=SQLITE_DONE)return false;
-        preserve_live=status==SQLITE_ROW;
+        const auto status=row.Step();
+        if(status!=SQLITE_ROW&&status!=SQLITE_DONE)return false;
+        if(status==SQLITE_ROW) {
+            preserve_live=legacy;
+            refresh_paths=!legacy&&row.Integer(0)!=0;
+            const auto stored_revision=row.Text(1);
+            // Spotify may return offline cache data through either renderer
+            // API. Opaque revisions can establish equality, never freshness.
+            if(refresh_paths&&!revision.empty()&&!stored_revision.empty()&&revision!=stored_revision)return true;
+        }
+    }
+    if(refresh_paths) {
+        auto query=sqlite::Prepare(db_,"SELECT position,media_uri FROM playlist_entries WHERE playlist_uri=? ORDER BY position");
+        if(!query)return false;
+        sqlite::Execution rows(query);if(!rows.BindText(1,snapshot.uri))return false;
+        size_t position=0;
+        int status;
+        while((status=rows.Step())==SQLITE_ROW) {
+            if(position>=snapshot.tracks.size()||rows.Integer(0)!=sqlite3_int64(position)||
+               snapshot.tracks[position].spotify_uri!=rows.Text(1))return true;
+            ++position;
+        }
+        if(status!=SQLITE_DONE)return false;
+        if(position!=snapshot.tracks.size())return true;
     }
     auto effective_paths=paths;
     if(saved_path.empty()&&std::any_of(paths.begin(),paths.end(),[](const auto& path){return path.empty();})) {
@@ -290,16 +356,31 @@ bool PlaylistDatabase::Store(const PlaylistSnapshot& snapshot,const std::vector<
         }
     }
     size_t local=0;for(const auto& path:effective_paths)if(!path.empty())++local;
+    if(refresh_paths) {
+        auto update=sqlite::Prepare(db_,"UPDATE playlist_entries SET local_path=?1 WHERE playlist_uri=?2 AND position=?3 AND local_path<>?1");
+        auto count=sqlite::Prepare(db_,"UPDATE playlist_details SET local=?1,live_revision=CASE WHEN live_revision='' THEN ?2 ELSE live_revision END "
+            "WHERE uri=?3 AND (local<>?1 OR (live_revision='' AND ?2<>''))");
+        if(!update||!count)return false;
+        for(size_t position=0;position<effective_paths.size();++position) {
+            sqlite::Execution row(update);
+            if(!row.BindText(1,Utf8Text(effective_paths[position].native()))||!row.BindText(2,snapshot.uri)||
+               !row.BindInteger(3,position)||row.Step()!=SQLITE_DONE)return false;
+        }
+        sqlite::Execution row(count);
+        return row.BindInteger(1,local)&&row.BindText(2,revision)&&row.BindText(3,snapshot.uri)&&row.Step()==SQLITE_DONE;
+    }
     if(!saved_path.empty()) {
         auto invalidate=sqlite::Prepare(db_,"UPDATE playlist_details SET path='',saved_utc='' WHERE path=? COLLATE NOCASE AND uri<>?");
         if(!invalidate)return false;
         sqlite::Execution row(invalidate);
         if(!row.BindText(1,Utf8Text(saved_path))||!row.BindText(2,snapshot.uri)||row.Step()!=SQLITE_DONE)return false;
     }
-    auto upsert=sqlite::Prepare(db_,"INSERT INTO playlist_details(uri,name,path,saved_utc,total,local) VALUES(?,?,?,?,?,?) "
+    auto upsert=sqlite::Prepare(db_,"INSERT INTO playlist_details(uri,name,path,saved_utc,total,local,live_revision) "
+        "VALUES(?,?,?,?,?,?,CASE WHEN ?8 THEN NULL ELSE ?9 END) "
         "ON CONFLICT(uri) DO UPDATE SET name=CASE WHEN ?7 THEN playlist_details.name ELSE excluded.name END,"
         "total=CASE WHEN ?7 THEN playlist_details.total ELSE excluded.total END,"
         "local=CASE WHEN ?7 THEN playlist_details.local ELSE excluded.local END,"
+        "live_revision=CASE WHEN ?7 THEN playlist_details.live_revision ELSE excluded.live_revision END,"
         "path=CASE WHEN excluded.path<>'' THEN excluded.path ELSE playlist_details.path END,"
         "saved_utc=CASE WHEN excluded.path<>'' THEN excluded.saved_utc ELSE playlist_details.saved_utc END");
     if(!upsert)return false;
@@ -307,7 +388,7 @@ bool PlaylistDatabase::Store(const PlaylistSnapshot& snapshot,const std::vector<
         sqlite::Execution row(upsert);
         if(!row.BindText(1,snapshot.uri)||!row.BindText(2,Utf8Text(snapshot.name))||!row.BindText(3,Utf8Text(saved_path))||
            !row.BindText(4,date)||!row.BindInteger(5,snapshot.tracks.size())||!row.BindInteger(6,local)||
-           !row.BindInteger(7,preserve_live)||row.Step()!=SQLITE_DONE)return false;
+           !row.BindInteger(7,preserve_live)||!row.BindInteger(8,legacy)||!row.BindText(9,revision)||row.Step()!=SQLITE_DONE)return false;
     }
     for(const auto table:{"playlist_entries","playlist_export_entries"}) {
         if(preserve_live&&std::string_view(table)=="playlist_entries")continue;
@@ -327,47 +408,80 @@ bool PlaylistDatabase::Store(const PlaylistSnapshot& snapshot,const std::vector<
 }
 
 bool PlaylistDatabase::RefreshCounts(const fs::path& root,PlaylistExportPermit permit,void* context) {
-    auto playlists=sqlite::Prepare(db_,"SELECT uri FROM playlist_details ORDER BY uri");
-    auto update=sqlite::Prepare(db_,"UPDATE playlist_details SET local=(SELECT count(*) FROM playlist_entries "
-        "WHERE playlist_uri=playlist_details.uri AND local_path<>'')");
-    if(!playlists||!update||!Begin())return false;
-    sqlite::Execution names(playlists);int status;
-    while((status=names.Step())==SQLITE_ROW) {
-        if(permit&&!permit(context))return false;
-        const auto uri=names.Text(0);
-        for(const auto table:{"playlist_entries","playlist_export_entries"}) {
-            const auto select_sql=std::string("SELECT position,media_uri,local_path FROM ")+table+" WHERE playlist_uri=? ORDER BY position";
-            const auto update_sql=std::string("UPDATE ")+table+" SET local_path=? WHERE playlist_uri=? AND position=?";
-            auto select=sqlite::Prepare(db_,select_sql.c_str());auto path_update=sqlite::Prepare(db_,update_sql.c_str());
-            if(!select||!path_update)return false;
-            struct Entry{sqlite3_int64 position;std::string uri;fs::path path;};std::vector<Entry> entries;
+    if(transaction_)return false;
+    std::vector<std::string> playlists;
+    {
+        auto query=sqlite::Prepare(db_,"SELECT uri FROM playlist_details ORDER BY uri");
+        if(!query)return false;
+        sqlite::Execution rows(query);int status;
+        while((status=rows.Step())==SQLITE_ROW)playlists.push_back(rows.Text(0));
+        if(status!=SQLITE_DONE)return false;
+    }
+    auto update=sqlite::Prepare(db_,"UPDATE playlist_details SET local=?1 WHERE uri=?2 AND local<>?1");
+    if(!update)return false;
+    struct Entry {sqlite3_int64 position;std::string uri,path,verified;};
+    const char* tables[]={"playlist_entries","playlist_export_entries"};
+    sqlite::Statement selects[2],updates[2];
+    for(size_t i=0;i<2;++i) {
+        const auto select_sql=std::string("SELECT position,media_uri,local_path FROM ")+tables[i]+" WHERE playlist_uri=? ORDER BY position";
+        const auto update_sql=std::string("UPDATE ")+tables[i]+" SET local_path=? WHERE playlist_uri=? AND position=?";
+        selects[i]=sqlite::Prepare(db_,select_sql.c_str());updates[i]=sqlite::Prepare(db_,update_sql.c_str());
+        if(!selects[i]||!updates[i])return false;
+    }
+    for(const auto& uri:playlists) {
+        // Another connection may replace membership or register paths while a
+        // storage share is slow. Retry changed inputs with no write lock held.
+        constexpr unsigned attempts=2;
+        for(unsigned attempt=0;attempt<attempts;++attempt) {
+            if(permit&&!permit(context))return false;
+            sqlite3_int64 version=0;
+            if(!DataVersion(version))return false;
+            std::vector<Entry> entries[2];
             std::unordered_set<std::string> wanted;
-            {sqlite::Execution rows(select);if(!rows.BindText(1,uri))return false;int entry_status;
-                while((entry_status=rows.Step())==SQLITE_ROW) {
-                    if(entries.size()>=10000)return false;
-                    entries.push_back({rows.Integer(0),rows.Text(1),fs::u8path(rows.Text(2))});wanted.insert(entries.back().uri);
+            for(size_t i=0;i<2;++i) {
+                sqlite::Execution rows(selects[i]);if(!rows.BindText(1,uri))return false;
+                int status;
+                while((status=rows.Step())==SQLITE_ROW) {
+                    if(entries[i].size()>=10000)return false;
+                    entries[i].push_back({rows.Integer(0),rows.Text(1),rows.Text(2),{}});
+                    wanted.insert(entries[i].back().uri);
                 }
-                if(entry_status!=SQLITE_DONE)return false;
+                if(status!=SQLITE_DONE)return false;
             }
             std::unordered_map<std::string,fs::path> found;
             if(!Lookup(root,wanted,found,permit,context))return false;
-            for(const auto& entry:entries) {
+            size_t local=0;
+            for(size_t i=0;i<2;++i)for(auto& entry:entries[i]) {
                 if(permit&&!permit(context))return false;
-                Catalog track;track.spotify_uri=entry.uri;
-                fs::path verified;
                 const auto match=found.find(entry.uri);
-                if(match!=found.end())verified=match->second;
-                else if(!entry.path.empty()&&RetainPlaylistFile(entry.path,track))verified=entry.path;
-                // Counts and subsequent arrivals derive from the same durable
-                // paths, including last-known paths during transient failures.
-                sqlite::Execution path(path_update);
-                if(!path.BindText(1,Utf8Text(verified.native()))||!path.BindText(2,uri)||
-                   !path.BindInteger(3,entry.position)||path.Step()!=SQLITE_DONE)return false;
+                if(match!=found.end())entry.verified=Utf8Text(match->second.native());
+                else if(!entry.path.empty()) {
+                    Catalog track;track.spotify_uri=entry.uri;
+                    if(RetainPlaylistFile(fs::u8path(entry.path),track))entry.verified=entry.path;
+                }
+                if(i==0&&!entry.verified.empty())++local;
             }
+            if(permit&&!permit(context))return false;
+            const auto batch=Begin(version);
+            if(batch==PlaylistWriteResult::Error)return false;
+            if(batch==PlaylistWriteResult::Changed) {
+                if(attempt+1==attempts)return false;
+                continue;
+            }
+            const auto write=[&] {
+                for(size_t i=0;i<2;++i)for(const auto& entry:entries[i]) {
+                    if(entry.verified==entry.path)continue;
+                    sqlite::Execution path(updates[i]);
+                    if(!path.BindText(1,entry.verified)||!path.BindText(2,uri)||
+                       !path.BindInteger(3,entry.position)||path.Step()!=SQLITE_DONE)return false;
+                }
+                sqlite::Execution row(update);
+                return row.BindInteger(1,local)&&row.BindText(2,uri)&&row.Step()==SQLITE_DONE;
+            };
+            if(!write()||(permit&&!permit(context))||!Commit()){Rollback();return false;}
+            break;
         }
     }
-    if(status!=SQLITE_DONE||(permit&&!permit(context)))return false;
-    {sqlite::Execution row(update);if(row.Step()!=SQLITE_DONE)return false;}
-    return Commit();
+    return !permit||permit(context);
 }
 }

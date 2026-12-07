@@ -20,19 +20,24 @@ std::string ReadText(const std::wstring& path) {
     return text;
 }
 void FlushAndCheck() {
+    const auto write=[](const history::Record& record,history::LogLane lane){
+        char line[history::line_capacity];
+        const auto size=history::FormatLogRecord(record,lane!=history::LogLane::Activity,line);
+        assert(history::WriteBatch({line,size},lane)==history::LogWrite::Written);
+    };
     history::Record record;
     while(history::TakeBatch(history::activity_queue,&record,1)==1) {
         assert(std::string(record.detail).find(marker)==std::string::npos);
         assert(std::string(record.detail).find("FLOGGFY_")==std::string::npos);
-        history::WriteBatch(&record,1,history::LogLane::Activity);
+        write(record,history::LogLane::Activity);
     }
     while(history::TakeBatch(history::diagnostic_queue,&record,1)==1) {
         assert(std::string(record.detail).find(marker)==std::string::npos);
         assert(std::string(record.detail).find("FLOGGFY_")==std::string::npos);
-        history::WriteBatch(&record,1,history::LogLane::Diagnostic);
+        write(record,history::LogLane::Diagnostic);
     }
-    while(history::TakeBatch(history::networking_queue,&record,1)==1)history::WriteBatch(&record,1,history::LogLane::Networking);
-    while(history::TakeBatch(history::hook_queue,&record,1)==1)history::WriteBatch(&record,1,history::LogLane::Hook);
+    while(history::TakeBatch(history::networking_queue,&record,1)==1)write(record,history::LogLane::Networking);
+    while(history::TakeBatch(history::hook_queue,&record,1)==1)write(record,history::LogLane::Hook);
     for(const auto name:{L"Floggfy.log",L"Floggfy-diagnostics.log",L"Floggfy-networking.log",L"Floggfy-hook-diagnostics.log"}) {
         const auto text=ReadText(test_root+L"\\"+name);
         assert(text.find(marker)==std::string::npos&&text.find("FLOGGFY_")==std::string::npos);

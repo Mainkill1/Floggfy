@@ -128,6 +128,20 @@ test("reuses the complete Saved-sort snapshot instead of reading visible rows or
     assert.match(f.messages.join("\n"),/9\|begin\|.*\|Complete%20native%20list\|3/);
     assert.match(f.messages.join("\n"),/9\|item\|2\|spotify:track:A{22}/);
 });
+test("sends only the opaque revision attached to the rows being exported", async () => {
+    const f=fixture([track("A")]), read=f.api.getContents.bind(f.api);
+    f.api.getMetadata=async()=>({name:"Playlist",snapshotId:"new-metadata"});
+    f.api.getContents=async(...args)=>({...await read(...args),snapshotId:"page|revision"});
+    await f.window.__floggfyPlaylistDetailsPoll(90);
+    const begin=f.messages.find(line=>line.includes("90|begin|"));
+    assert.equal(decodeURIComponent(begin.split("|").at(-1)), '["snapshotId","page|revision"]');
+
+    f.window.__floggfyReadMarkedPlaylistSnapshot=async()=>({uri,items:[track("B")]});
+    await f.window.__floggfyPlaylistDetailsPoll(91);
+    const cached=f.messages.find(line=>line.includes("91|begin|"));
+    assert.equal(cached.split("|").at(-1),"1");
+    assert.match(f.messages.join("\n"),/91\|item\|0\|spotify:track:B{22}/);
+});
 test("a complete filtered Saved view cannot truncate the exported playlist",async()=>{
     const f=fixture();
     f.api.getMetadata=async()=>({name:"Unfiltered playlist",totalLength:3,unfilteredTotalLength:3});

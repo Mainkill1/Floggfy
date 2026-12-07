@@ -22,12 +22,27 @@ static PayloadDecode CountingDecode(std::string_view body,std::string_view type,
 namespace history {
 Settings dump_settings;
 Settings GetSettings(){return dump_settings;}
-size_t LogMaxBytes() noexcept{return size_t(dump_settings.log_max_mib)*1024*1024;}
+HANDLE dump_write_entered=nullptr,release_dump_write=nullptr,dump_summary_written=nullptr;
+size_t LogMaxBytes() noexcept{
+ if(dump_write_entered){
+  assert(SetEvent(dump_write_entered));
+  assert(WaitForSingleObject(release_dump_write,10000)==WAIT_OBJECT_0);
+ }
+ return size_t(dump_settings.log_max_mib)*1024*1024;
+}
 std::vector<std::string> telemetry_messages;
 int privacy_warnings=0;
 int dump_warnings=0;
 void LogEvent(LogKind kind,const char* event,const std::string& detail){assert(kind==LogKind::Warning);if(!std::strcmp(event,"privacy-partial")){assert(detail.find("partial")!=std::string::npos);++privacy_warnings;}else{assert(!std::strcmp(event,"privacy-dump")&&detail.find("secret")==std::string::npos);++dump_warnings;}}
-void QueueDiagnostic(const char* text){telemetry_messages.emplace_back(text);}
+void QueueDiagnostic(const char* text){
+ static SRWLOCK lock=SRWLOCK_INIT;
+ {
+  ExclusiveSrw guard(lock);
+  telemetry_messages.emplace_back(text);
+ }
+ if(dump_summary_written&&std::strstr(text,"Telemetry dump summary:"))
+  assert(SetEvent(dump_summary_written));
+}
 }
 namespace fixture {
 struct Base {size_t size;void(*add)(Base*);int(*release)(Base*);int(*one)(Base*);int(*any)(Base*);};
@@ -89,12 +104,12 @@ template<class Capture> void TestContendedDump(const std::filesystem::path& path
   const auto before_decode=decode_attempts;
   capture();
   Sleep(750);
-  privacy::DrainStatus();
+  privacy::DrainDumps();
   assert(decode_attempts==before_decode);
   assert(UnlockFileEx(file.value,0,MAXDWORD,0,&range));
  }
- privacy::DrainStatus();
- privacy::DrainStatus();
+ privacy::DrainDumps();
+ privacy::DrainDumps();
  assert(privacy::dump.written==written+1&&privacy::dump.write_failed==failed);
  const auto after=ReadLog(path);
  assert(after.compare(0,before.size(),before)==0);
@@ -103,6 +118,28 @@ template<class Capture> void TestContendedDump(const std::filesystem::path& path
  const auto end=appended.find("=== End request");
  assert(begin!=appended.npos&&end!=appended.npos&&begin<end);
  assert(appended.find("=== Blocked request",begin+1)==appended.npos);
+}
+
+DWORD WINAPI PollDumpStatus(LPVOID){
+ privacy::DrainStatus();return 0;
+}
+
+void TestDumpDoesNotBlockStatus(const std::filesystem::path& log) {
+ win32::Handle entered{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+ win32::Handle release{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+ win32::Handle written{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+ assert(entered.value&&release.value&&written.value);
+ history::dump_write_entered=entered.value;
+ history::release_dump_write=release.value;
+ history::dump_summary_written=written.value;
+ win32::Handle monitor{CreateThread(nullptr,0,PollDumpStatus,nullptr,0,nullptr)};
+ assert(monitor.value&&WaitForSingleObject(entered.value,5000)==WAIT_OBJECT_0);
+ const auto completed=WaitForSingleObject(monitor.value,1000);
+ assert(SetEvent(release.value));
+ assert(completed==WAIT_OBJECT_0&&"startup status waited for telemetry disk work");
+ assert(WaitForSingleObject(written.value,5000)==WAIT_OBJECT_0);
+ assert(ReadLog(log).find("=== End request 1 ===")!=std::string::npos);
+ std::puts("PASS: blocked telemetry disk work does not block startup status");
 }
 
 std::wstring url;
@@ -163,7 +200,7 @@ int main(int argc,char** argv){
   };
   const auto good=packet("https://user:secret@spclient.wg.spotify.com/melody/v1/msg/batch?secret=token");
   privacy::ObserveRendererDump(good);assert(privacy::dump.captured==1);
-  privacy::DrainStatus();
+  privacy::DrainDumps();
   std::ifstream input(folder/L"Floggfy-telemetry.log",std::ios::binary);std::string log{std::istreambuf_iterator<char>(input),{}};
   assert(log.find("jssdk_playback_start")!=log.npos&&log.find("Hook: renderer-fetch")!=log.npos);
   assert(log.find("Rule: playback")!=log.npos&&log.find("secret")==log.npos&&log.find("token")==log.npos);
@@ -176,7 +213,7 @@ int main(int argc,char** argv){
   privacy::ConfigureCategories(history::Settings{});privacy::dump.enabled=false;privacy::ObserveRendererDump(good);assert(privacy::dump.captured==1);
   privacy::dump.enabled=true;
   privacy::ObserveRendererDump(packet("https://spclient.wg.spotify.com/melody/v1/msg/batch",L"9"));
-  assert(privacy::dump.captured==2);privacy::DrainStatus();
+  assert(privacy::dump.captured==2);privacy::DrainDumps();
   std::ifstream second(folder/L"Floggfy-telemetry.log",std::ios::binary);std::string combined{std::istreambuf_iterator<char>(second),{}};
   const auto formatted=combined.find("Payload (JSON, formatted):");
   assert(formatted!=combined.npos&&combined.find("Payload (JSON, formatted):",formatted+1)!=combined.npos);
@@ -185,16 +222,25 @@ int main(int argc,char** argv){
   std::puts("PASS: renderer playback JSON reaches shared dump; opt-outs, sanitization and malformed messages respected");return 0;
  }
  const bool dump_failure=argc==2&&!std::strcmp(argv[1],"--dump-write-failure");
- const bool dumping=dump_failure||(argc==2&&!std::strcmp(argv[1],"--dump"));
+ const bool dump_stall=argc==2&&!std::strcmp(argv[1],"--dump-write-stall");
+ const bool dumping=dump_failure||dump_stall||(argc==2&&!std::strcmp(argv[1],"--dump"));
  if(dumping){
   wchar_t temp[MAX_PATH];assert(GetTempPathW(MAX_PATH,temp));
   const auto folder=std::filesystem::path(temp)/(L"Floggfy-dump-test-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
   assert(std::filesystem::create_directories(folder));
   history::dump_settings.dump_telemetry=true;history::dump_settings.data_root=folder.wstring();SetupBody();
   assert(privacy::Prepare(GetModuleHandleW(nullptr),true)&&MH_ApplyQueued()==MH_OK);privacy::Finalize(true);
+  if(dump_stall){
+   url=L"sp://logging/v3";SetLastError(42);
+   assert(create(&request.api,&url_client.api,&context.api)==nullptr&&GetLastError()==42);
+   TestDumpDoesNotBlockStatus(folder/L"Floggfy-telemetry.log");
+   assert(MH_Uninitialize()==MH_OK);
+   std::filesystem::remove_all(folder);
+   return 0;
+  }
   if(dump_failure){
    const auto log=folder/L"Floggfy-telemetry.log";assert(std::filesystem::create_directory(log));
-   auto capture=[&](){Reset();url=L"sp://logging/v3";SetLastError(42);assert(create(&request.api,&url_client.api,&context.api)==nullptr&&GetLastError()==42);privacy::DrainStatus();};
+   auto capture=[&](){Reset();url=L"sp://logging/v3";SetLastError(42);assert(create(&request.api,&url_client.api,&context.api)==nullptr&&GetLastError()==42);privacy::DrainDumps();};
    capture();capture();assert(history::dump_warnings==1&&"persistent write errors must not repeat default warnings");
    assert(std::filesystem::remove(log));
    HANDLE file=CreateFileW(log.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);assert(file!=INVALID_HANDLE_VALUE);
@@ -214,7 +260,7 @@ int main(int argc,char** argv){
   assert(create(&request.api,&url_client.api,&context.api)==nullptr&&GetLastError()==42);
   assert(body_reads==1&&post_reads==1&&post.refs==1&&element.refs==1&&file_reads==0);
   const auto log=folder/L"Floggfy-telemetry.log";assert(!std::filesystem::exists(log)&&"callback performed disk writing");
-  privacy::DrainStatus();const auto text=ReadLog(log);
+  privacy::DrainDumps();const auto text=ReadLog(log);
   assert(text.find("POST")!=text.npos&&text.find("https://spclient.wg.spotify.com/gabo-receiver-service/v3/events")!=text.npos);
   assert(text.find("secret")==text.npos&&text.find("name:")==text.npos&&text.find("\"a\": [")!=text.npos);
   assert(text.find("application/json")!=text.npos&&text.find("standalone")!=text.npos);
@@ -229,21 +275,21 @@ int main(int argc,char** argv){
   const auto compressed=telemetry_fixture::Bytes(telemetry_fixture::gzip_protobuf);payload.assign(compressed.begin(),compressed.end());
   content_type=L"application/x-protobuf";content_encoding=L"gzip";capture();
   assert(ReadLog(log).find("ui.page_view")==std::string::npos&&"callback performed worker-only decoding/writing");
-  privacy::DrainStatus();const auto decoded_log=ReadLog(log);
+  privacy::DrainDumps();const auto decoded_log=ReadLog(log);
   assert(decoded_log.find("ui.page_view")!=std::string::npos&&decoded_log.find("\"unsigned\": \"42\"")!=std::string::npos&&"gzip protobuf event fields must be decoded in the native log");
   assert(decoded_log.find("gzip+protobuf-wire-fields")!=std::string::npos&&decoded_log.find("schema unknown")!=std::string::npos);
   content_type=L"application/json";content_encoding=L"identity";
   // One binary byte stream survives exactly in the full base64 representation.
-  payload={0,1,2,0xff,'x'};capture();privacy::DrainStatus();
+  payload={0,1,2,0xff,'x'};capture();privacy::DrainDumps();
   assert(ReadLog(log).find("AAEC/3g=")!=std::string::npos);
   // Text that is not one JSON value (Sentry envelopes) stays readable.
-  const std::string ndjson="{\"envelope\":1}\n{\"event\":2}\n";payload.assign(ndjson.begin(),ndjson.end());capture();privacy::DrainStatus();
+  const std::string ndjson="{\"envelope\":1}\n{\"event\":2}\n";payload.assign(ndjson.begin(),ndjson.end());capture();privacy::DrainDumps();
   assert(ReadLog(log).find(ndjson)!=std::string::npos);
   // Content encoding is explicit and never misrepresented as decoded JSON.
-  content_encoding=L"gzip";payload={'{','}'};capture();privacy::DrainStatus();content_encoding=L"identity";
+  content_encoding=L"gzip";payload={'{','}'};capture();privacy::DrainDumps();content_encoding=L"identity";
   assert(ReadLog(log).find("content encoding not decoded")!=std::string::npos&&ReadLog(log).find("e30=")!=std::string::npos);
   // The body cap, file omission and excluded multipart data remain explicit.
-  payload.assign(256*1024+20,'x');with_file=true;excluded=true;capture();privacy::DrainStatus();with_file=false;excluded=false;
+  payload.assign(256*1024+20,'x');with_file=true;excluded=true;capture();privacy::DrainDumps();with_file=false;excluded=false;
   auto limited=ReadLog(log);assert(limited.find("Size: 262,144 B captured")!=limited.npos&&limited.find("body truncated (limit 262,144 B)")!=limited.npos);
   assert(limited.find("1 file element(s) omitted")!=limited.npos&&limited.find("CEF excluded body elements")!=limited.npos&&file_reads==0);
   assert(post.refs==1&&element.refs==1&&file_element.refs==1);
@@ -253,34 +299,34 @@ int main(int argc,char** argv){
   Reset();url=L"sp://logging/v3";int disable=7;SetLastError(42);const auto resource_reads=post_reads;
   auto blocked=get_resource(h,&browser.api,&frame.api,&request.api,1,0,nullptr,&disable);assert(blocked&&post_reads==resource_reads+1);
   Reset();SetLastError(42);assert(reinterpret_cast<Before>(blocked->methods[1])(blocked,&browser.api,&frame.api,&request.api,&callback.api)==0);
-  assert(post_reads==resource_reads+1);Drop(blocked);privacy::DrainStatus();
+  assert(post_reads==resource_reads+1);Drop(blocked);privacy::DrainDumps();
   Reset();url=L"https://spclient.wg.spotify.com/metadata/4/track/1";disable=7;SetLastError(42);
   auto allowed=get_resource(h,&browser.api,&frame.api,&request.api,1,0,nullptr,&disable);
-  Reset();url=L"sp://logging/v3";SetLastError(42);assert(reinterpret_cast<Before>(allowed->methods[1])(allowed,&browser.api,&frame.api,&request.api,&callback.api)==0);privacy::DrainStatus();
+  Reset();url=L"sp://logging/v3";SetLastError(42);assert(reinterpret_cast<Before>(allowed->methods[1])(allowed,&browser.api,&frame.api,&request.api,&callback.api)==0);privacy::DrainDumps();
   null_handler=true;h=reinterpret_cast<GetHandler>(client.api.methods[17])(&client.api);get_resource=reinterpret_cast<GetResource>(h->methods[2]);
-  Reset();disable=7;SetLastError(42);blocked=get_resource(h,&browser.api,&frame.api,&request.api,1,0,nullptr,&disable);assert(blocked);Drop(blocked);Drop(h);null_handler=false;privacy::DrainStatus();
+  Reset();disable=7;SetLastError(42);blocked=get_resource(h,&browser.api,&frame.api,&request.api,1,0,nullptr,&disable);assert(blocked);Drop(blocked);Drop(h);null_handler=false;privacy::DrainDumps();
   const auto hooks=ReadLog(log);assert(hooks.find("Hook: resource\n")!=hooks.npos&&hooks.find("Hook: preload\n")!=hooks.npos&&hooks.find("Hook: resource-default\n")!=hooks.npos);
   // Capability loss records unsupported capture rather than reading invalid callbacks.
-  payload={'{','}'};element.api.methods[7]=nullptr;const auto prior_reads=body_reads;capture();privacy::DrainStatus();
+  payload={'{','}'};element.api.methods[7]=nullptr;const auto prior_reads=body_reads;capture();privacy::DrainDumps();
   assert(body_reads==prior_reads&&ReadLog(log).find("unsupported fields/elements")!=std::string::npos);
   element.api.methods[7]=reinterpret_cast<void*>(Bytes);
   // A valid JSON prefix plus an unsupported element is not a complete JSON body.
-  with_file=true;with_unknown=true;payload={'{','}'};capture();privacy::DrainStatus();with_file=false;with_unknown=false;
+  with_file=true;with_unknown=true;payload={'{','}'};capture();privacy::DrainDumps();with_file=false;with_unknown=false;
   const auto incomplete=ReadLog(log);const auto last_entry=incomplete.substr(incomplete.rfind("=== Blocked request"));
   assert(last_entry.find("Payload (JSON, formatted)")==std::string::npos&&last_entry.find("not validated as a complete JSON value")!=std::string::npos);
   // CEF GetElements builds a full temporary vector; skip it if count exceeds our cap.
-  declared_elements=65;const auto lists_before=element_lists;const auto reads_before=body_reads;capture();privacy::DrainStatus();declared_elements=0;
+  declared_elements=65;const auto lists_before=element_lists;const auto reads_before=body_reads;capture();privacy::DrainDumps();declared_elements=0;
   assert(element_lists==lists_before&&body_reads==reads_before&&post.refs==1);
   assert(ReadLog(log).find("Parts: 0/65 inspected")!=std::string::npos);
   // A full queue drops before reading another body; draining is bounded to two.
   const auto before_queue=body_reads;
   for(unsigned i=0;i<9;++i)capture();
-  assert(body_reads==before_queue+8);privacy::DrainStatus();
+  assert(body_reads==before_queue+8);privacy::DrainDumps();
   assert(ReadLog(log).find("queue_dropped=1")!=std::string::npos);
-  for(unsigned i=0;i<4;++i)privacy::DrainStatus();
+  for(unsigned i=0;i<4;++i)privacy::DrainDumps();
   // Reach the process capture limit with small valid JSON then verify no more reads.
-  for(unsigned i=0;i<24;++i){capture();privacy::DrainStatus();}
-  const auto after_limit=body_reads;capture();privacy::DrainStatus();assert(body_reads==after_limit);
+  for(unsigned i=0;i<24;++i){capture();privacy::DrainDumps();}
+  const auto after_limit=body_reads;capture();privacy::DrainDumps();assert(body_reads==after_limit);
   const auto all=ReadLog(log);assert(all.find("captured=32")!=std::string::npos);
   assert(all.find("limit_dropped=1")!=std::string::npos&&post.refs==1&&element.refs==1&&file_element.refs==1);
   for(const auto& line:history::telemetry_messages){assert(line.find("sp://")==std::string::npos&&line.find("https://")==std::string::npos&&line.find("envelope")==std::string::npos);}

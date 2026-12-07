@@ -31,11 +31,11 @@ std::atomic<unsigned> deferred_playlist_updates{0};
 std::atomic<unsigned> playlist_invalidations{0},playlist_update_attempts{0},index_write_failures{0};
 std::atomic<bool> playlist_writer{false};
 std::atomic<unsigned> playlist_writer_waits{0};
-std::atomic<unsigned> migration_conflicts{0},wal_rejections{0};
+std::atomic<unsigned> migration_conflicts{0},migration_unavailable{0},wal_rejections{0};
 int PlaylistWriterBusy(void*,int attempt) {
     ++playlist_writer_waits;Sleep(10);return attempt<500;
 }
-std::atomic<bool> defer_playlist_update{false};
+std::atomic<bool> defer_playlist_update{false}, pause_playlist_update{false}, playlist_update_entered{false};
 void Configure(const std::wstring& root,bool enabled,const fs::path& storage={}) {
     {
         std::lock_guard<std::mutex> guard(test_settings_mutex);
@@ -167,6 +167,11 @@ bool RefreshSavedPlaylistsForTrack(const std::wstring& root,const std::wstring& 
     if(!permit||!permit(context)||!ValidSpotifyMediaUri(track.spotify_uri))return false;
     assert(fs::equivalent(fs::path(root),fs::path(TestLibraryRoot()))&&!path.empty()&&
            (track.spotify_uri==uri||track.spotify_uri==episode_uri));
+    if(pause_playlist_update) {
+        playlist_update_entered=true;
+        WaitFor([] { return !pause_playlist_update.load(); },"release in-flight playlist update");
+        return false;
+    }
     if(defer_playlist_update)return false;
     // Preserve the production updater's recording identity check. The worker's
     // date index accepts only tracks, while saved playlist membership includes episodes.
@@ -187,6 +192,7 @@ bool RefreshSavedPlaylistsForTrack(const std::wstring& root,const std::wstring& 
 void InvalidatePlaylistDetails(){++playlist_invalidations;}
 void LogEvent(LogKind kind, const char*, const std::string& detail) {
     if (kind == LogKind::Warning && detail.find("multiple catalog migration sources") != std::string::npos) ++migration_conflicts;
+    if (kind == LogKind::Warning && detail == "catalog migration source is unavailable") ++migration_unavailable;
     if (kind == LogKind::Warning && detail.find("rollback journal mode") != std::string::npos) ++wal_rejections;
     if (kind == LogKind::Warning && detail.find("could not change file evidence") != std::string::npos) ++index_write_failures;
     if (kind == LogKind::Warning && detail == "saved playlist update deferred; will retry") ++deferred_playlist_updates;
@@ -462,6 +468,15 @@ int main() {
     WaitFor([] { return episode_updates.load()==2&&playlist_invalidations.load()==3; },"enabled Saved episode update");
     assert(Query()==early);
 
+    // An index-only event queued while the original playlist update is in
+    // flight must keep the original notification when that update retries.
+    const auto pending_playlist_updates=saved_playlist_updates.load();
+    pause_playlist_update=true;
+    history::QueueMarkedFile(disabled_library.native(),saved_file.native(),&saved_track);
+    WaitFor([] {return playlist_update_entered.load();},"in-flight playlist update");
+    history::QueueMarkedFile(disabled_library.native(),saved_file.native());
+    pause_playlist_update=false;
+    WaitFor([&] {return saved_playlist_updates>pending_playlist_updates;},"merged playlist update retried");
     // A temporary metadata read failure must retain the publication in the
     // existing queue, so the update completes when the recording can be read.
     const auto deferred_before_read_failure=deferred_playlist_updates.load();
@@ -480,6 +495,11 @@ int main() {
     // Empty publication URIs and recordings deleted before queue processing
     // must leave no playlist or index work retrying forever.
     const auto no_uri_file=disabled_library/L"fallback-no-uri.ogg";
+    Write(no_uri_file,early);
+    playlist_update_entered=false;
+    pause_playlist_update=true;
+    history::QueueMarkedFile(disabled_library.native(),no_uri_file.native(),&saved_track);
+    WaitFor([] {return playlist_update_entered.load();},"playlist update before replacement");
     Write(no_uri_file,early+"\n");
     history::MarkedRecording no_uri_record;std::string no_uri_error;
     assert(history::ReadMarkedRecording(no_uri_file.wstring(),no_uri_record,no_uri_error)&&no_uri_record.uri.empty());
@@ -491,6 +511,7 @@ int main() {
     const auto reads_before_no_uri=reads.load();
     history::QueueMarkedFile(disabled_library.wstring(),deleted_file.wstring(),&saved_track);
     history::QueueMarkedFile(disabled_library.wstring(),no_uri_file.wstring(),&no_uri_track);
+    pause_playlist_update=false;
     WaitFor([&] { return reads.load()>reads_before_no_uri; },"empty-URI metadata read");
     std::this_thread::sleep_for(2200ms); // Observe more than two worker retry intervals.
     assert(playlist_update_attempts==attempts_before_no_uri&&reads==reads_before_no_uri+1);
@@ -673,8 +694,7 @@ int main() {
         assert(!checks_before_publication&&Indexed(custom_db,"racing-file.ogg",late.c_str()));
     }
 
-    // An already populated destination wins even if both older locations
-    // exist. A different missing destination must leave both sources alone.
+    // A known previous custom catalog wins over both older candidate locations.
     const auto legacy_custom=custom_library/L"Floggfy-marked.db";
     fs::copy_file(migrated_db,legacy_custom);
     Configure(other.wstring(),true);
@@ -683,12 +703,64 @@ int main() {
     assert(Query()==late);
     Configure(other.wstring(),true);
     assert(Query().empty());
-    const auto other_storage=base/L"ambiguous storage";
-    const auto missing_db=history::MarkedCatalogPath(other_storage.native(),custom_library.native());
-    const auto conflicts_before=migration_conflicts.load();
+    const auto other_storage=base/L"new custom storage";
+    const auto moved_db=history::MarkedCatalogPath(other_storage.native(),custom_library.native());
     Configure(custom_library.wstring(),true,other_storage);
+    assert(Query()==late);
+    assert(fs::exists(moved_db)&&fs::exists(custom_db)&&fs::exists(current_db)&&fs::exists(legacy_custom));
+
+    // If the newest catalog disappears temporarily, copying a known older
+    // database would silently lose Saved and frozen playlist evidence.
+    Configure(other.native(),true);
+    assert(Query().empty());
+    auto hidden_db=moved_db;hidden_db+=L".offline";
+    fs::rename(moved_db,hidden_db);
+    const auto retry_storage=base/L"retry custom storage";
+    const auto retry_db=history::MarkedCatalogPath(retry_storage.native(),custom_library.native());
+    const auto missing_before=migration_unavailable.load();
+    Configure(custom_library.native(),true,retry_storage);
+    WaitFor([&] {return migration_unavailable>missing_before;},"known recent catalog unavailable");
+    assert(!fs::exists(retry_db));
+    fs::rename(hidden_db,moved_db);
+    WaitFor([&] {return fs::exists(retry_db);},"catalog migration after source returns");
+    assert(Query()==late);
+
+    // Reopening the same configured location must also wait for its database.
+    Configure(other.native(),true);
+    assert(Query().empty());
+    hidden_db=retry_db;hidden_db+=L".offline";
+    fs::rename(retry_db,hidden_db);
+    const auto selected_missing_before=migration_unavailable.load();
+    Configure(custom_library.native(),true,retry_storage);
+    WaitFor([&] {return migration_unavailable>selected_missing_before;},"active catalog temporarily unavailable");
+    assert(!fs::exists(retry_db));
+    fs::rename(hidden_db,retry_db);
+    assert(Query()==late);
+
+    // A pre-upgrade mode-1 library can be discovered without a local history marker.
+    const auto music_storage_library=base/L"library with mode 1 history";
+    const auto mode_one=history::MarkedCatalogPath((music_storage_library/L"Floggfy").native(),music_storage_library.native());
+    fs::create_directories(mode_one.parent_path());
+    fs::copy_file(migrated_db,mode_one);
+    fs::copy_file(a,music_storage_library/a.filename());
+    const auto mode_one_destination=history::MarkedCatalogPath(other_storage.native(),music_storage_library.native());
+    Configure(music_storage_library.native(),true,other_storage);
+    assert(Query()==early);
+    assert(fs::exists(mode_one)&&fs::exists(mode_one_destination));
+
+    // Multiple unknown candidates are ambiguous. Preserve every original.
+    const auto ambiguous_library=base/L"library with unknown prior locations";
+    fs::create_directories(ambiguous_library);
+    const auto local_candidate=history::MarkedCatalogPath(test_data_root,ambiguous_library.native());
+    const auto legacy_candidate=ambiguous_library/L"Floggfy-marked.db";
+    fs::create_directories(local_candidate.parent_path());
+    fs::copy_file(migrated_db,local_candidate);
+    fs::copy_file(migrated_db,legacy_candidate);
+    const auto missing_db=history::MarkedCatalogPath(other_storage.native(),ambiguous_library.native());
+    const auto conflicts_before=migration_conflicts.load();
+    Configure(ambiguous_library.native(),true,other_storage);
     WaitFor([&] { return migration_conflicts>conflicts_before; },"conflicting catalog sources");
-    assert(!fs::exists(missing_db)&&fs::exists(current_db)&&fs::exists(legacy_custom));
+    assert(!fs::exists(missing_db)&&fs::exists(local_candidate)&&fs::exists(legacy_candidate));
 
     // A catalog published during the SQLite backup survives intact.
     const auto race_library=base/L"competing catalog initializers";

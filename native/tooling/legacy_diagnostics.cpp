@@ -98,20 +98,16 @@ bool MigrateDumpSessions(const std::filesystem::path& source, const std::filesys
 
 // Run on the post-startup worker. Only known log files and verified dump
 // sessions are relocated. Unrelated files and directories stay in the library.
-bool MigrateLegacyDiagnostics(const std::wstring& library_root,const std::wstring& data_root,
-                             const std::wstring& log_directory) {
+bool MigrateLegacyDiagnostics(const std::wstring& library_root,const std::wstring& data_root) {
     if(library_root.empty()||data_root.empty())return false;
     std::error_code error;
     std::filesystem::create_directories(data_root,error);
-    if(error)return false;
-    const auto logs=log_directory.empty()?data_root:log_directory;
-    std::filesystem::create_directories(logs,error);
     if(error)return false;
     bool complete=true;
     for(const auto* name:{L"Floggfy.log",L"Floggfy-diagnostics.log",L"Floggfy-networking.log",
                          L"Floggfy-hook-diagnostics.log",L"Floggfy-telemetry.log"}) {
         const auto source=std::filesystem::path(library_root)/name;
-        const auto destination=std::filesystem::path(logs)/name;
+        const auto destination=std::filesystem::path(data_root)/name;
         if(source==destination)continue;
         const auto attributes=GetFileAttributesW(WindowsPath(source.wstring()).c_str());
         if(attributes==INVALID_FILE_ATTRIBUTES){if(!win32::PathMissing(GetLastError()))complete=false;continue;}
@@ -129,24 +125,22 @@ bool MigrateLegacyDiagnostics(const std::wstring& library_root,const std::wstrin
 }
 
 struct LegacyDiagnosticsJob {
-    std::wstring root, destination,logs;
+    std::wstring root, destination;
 };
 static DWORD WINAPI RunLegacyDiagnosticsMigration(void* context) {
     const std::unique_ptr<LegacyDiagnosticsJob> job(static_cast<LegacyDiagnosticsJob*>(context));
     try {
-        if(!MigrateLegacyDiagnostics(job->root,job->destination,job->logs))
+        if(!MigrateLegacyDiagnostics(job->root,job->destination))
             LogEvent(LogKind::Warning,"warning","some legacy diagnostics could not be relocated; original files retained in Save Location");
     }catch(...) {/* Migration is best effort and must not interrupt Spotify. */}
     return 0;
 }
-void StartLegacyDiagnosticsMigration(const std::wstring& root,const std::wstring& destination,
-                                    const std::wstring& logs) noexcept {
+void StartLegacyDiagnosticsMigration(const std::wstring& root,const std::wstring& destination) noexcept {
     if(root.empty()||destination.empty())return;
     try {
         auto job=std::make_unique<LegacyDiagnosticsJob>();
         job->root=root;
         job->destination=destination;
-        job->logs=logs;
         if(const auto thread=CreateThread(nullptr,0,RunLegacyDiagnosticsMigration,job.get(),0,nullptr)) {
             job.release();
             CloseHandle(thread);

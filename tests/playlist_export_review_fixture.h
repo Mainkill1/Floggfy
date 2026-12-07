@@ -152,27 +152,64 @@ static void RunPlaylistRebuildOwnershipTest(const fs::path& parent) {
     auto next=old;next.uri="spotify:playlist:"+std::string(22,'B');next.tracks={second};
     PlaylistExportResult initial;PlaylistDetails details;std::wstring error;
     assert(WritePlaylistExport(old,options,initial,error));
-    struct ConcurrentExport {PlaylistSnapshot snapshot;PlaylistExportOptions options;bool saved=false;std::string bytes;};
-    ConcurrentExport update{next,options,false,{}};
+    struct ConcurrentExport {
+        PlaylistSnapshot snapshot;PlaylistExportOptions options;
+        bool count_refresh_finished=false,attempted=false,saved=false;
+        std::string bytes;
+    } update{next,options,false,false,false,{}};
     playlist_commit_context=&update;
     playlist_commit_hook=[](void* value) {
+        static_cast<ConcurrentExport*>(value)->count_refresh_finished=true;
+        observed_playlist_index_row=false;
+    };
+    const auto permit=[](void* value) {
         auto& update=*static_cast<ConcurrentExport*>(value);
+        if(!update.count_refresh_finished||!observed_playlist_index_row||update.attempted)return true;
+        update.attempted=true;
         PlaylistExportResult result;std::wstring error;
         update.saved=WritePlaylistExport(update.snapshot,update.options,result,error);
         if(update.saved)update.bytes=Read(result.path);
+        return true;
     };
-    // The profile callback runs after a DB commit releases its write lock,
-    // between the rebuild's cached file read and its registration transaction.
+    // Let another export replace the cached file while the rebuild verifies
+    // audio for legacy registration, after the count refresh has finished.
     const auto extension=PlaylistReviewExtension;
     void (*entry)()=nullptr;
     static_assert(sizeof(entry)==sizeof(extension));std::memcpy(&entry,&extension,sizeof(entry));
     assert(sqlite3_auto_extension(entry)==SQLITE_OK);
     PlaylistRefreshResult result;
-    const bool rebuilt=RefreshPlaylistExports(options.root,result,error);
+    const bool rebuilt=RefreshPlaylistExports(options.root,result,error,permit,&update);
     assert(sqlite3_cancel_auto_extension(entry));
     assert(update.saved&&!playlist_commit_hook&&rebuilt&&Read(initial.path)==update.bytes);
     assert(ReadPlaylistDetails(options.root,next.uri,details,error)&&details.saved&&details.path==initial.path);
     assert(ReadPlaylistDetails(options.root,old.uri,details,error)&&!details.saved);
+    indexed_root=before;
+}
+
+static void RunPlaylistRebuildReadFailureTest(const fs::path& parent) {
+    const auto before=indexed_root;
+    const auto root=parent/L"Playlist rebuild read failure";fs::create_directories(root);indexed_root=root;
+    PlaylistExportOptions options;options.root=root.native();options.missing_tracks=PlaylistMissingTracks::LocalOnly;
+    Catalog local;local.spotify_uri="spotify:track:"+std::string(22,'D');local.title=L"Local";
+    Catalog missing;missing.spotify_uri="spotify:track:"+std::string(22,'E');missing.title=L"Missing";
+    Flac(root/L"Local.flac",local.spotify_uri);
+    PlaylistSnapshot snapshot;snapshot.uri="spotify:playlist:"+std::string(22,'D');snapshot.name=L"Complete";
+    snapshot.tracks={local,missing,local};snapshot.unavailable={1};
+    PlaylistExportResult saved;std::wstring error;
+    assert(WritePlaylistExport(snapshot,options,saved,error));
+    const auto bytes=Read(saved.path);
+    assert(Occurrences(bytes,"#FLOGGFY-URI:")==2);
+
+    fail_details_read=true;
+    PlaylistRefreshResult result;
+    const auto rebuilt=RefreshPlaylistExports(options.root,result,error);
+    assert(!fail_details_read&&Read(saved.path)==bytes);
+    PlaylistDatabase database;std::vector<PlaylistStoredEntry> entries;
+    assert(database.Open(root)&&database.ReadEntries(snapshot.uri,entries));
+    assert(entries.size()==3&&entries[0].uri==local.spotify_uri&&entries[1].uri==missing.spotify_uri&&
+           entries[1].unavailable&&entries[2].uri==local.spotify_uri);
+    assert(!rebuilt&&!error.empty());
+    assert(RefreshPlaylistExports(options.root,result,error));
     indexed_root=before;
 }
 
@@ -257,7 +294,18 @@ static void RunPlaylistExportReviewTests(const fs::path& parent) {
            details.saved_utc==L"2021-02-03T04:05:06Z");
     {PlaylistDatabase database;std::vector<PlaylistStoredEntry> entries;
         assert(database.Open(root)&&database.ReadEntries(legacy.uri,entries)&&entries.size()==1&&entries[0].uri==a);}
+    // A file-only legacy import carries incomplete live evidence. The first
+    // complete playback observation can seed its live membership and counts.
+    auto legacy_only=legacy;legacy_only.uri="spotify:playlist:"+std::string(22,'O');
+    const auto legacy_only_path=root/L"PlayLists"/L"Legacy-only.m3u8";
+    Write(legacy_only_path,"#EXTM3U\n#FLOGGFY-PLAYLIST:"+legacy_only.uri+"\n#FLOGGFY-URI:"+a+"\nold.flac\n");
+    assert(RefreshPlaylistExports(options.root,refresh,error));
+    assert(ReadPlaylistDetails(options.root,legacy_only.uri,details,error)&&details.saved&&details.total==1);
+    assert(UpdatePlaylistDetails(legacy_only,options,details,error)&&details.saved&&details.total==2&&details.unavailable==1);
+    {PlaylistDatabase database;std::vector<PlaylistStoredEntry> entries;
+        assert(database.Open(root)&&database.ReadEntries(legacy_only.uri,entries)&&entries.size()==1&&entries[0].uri==a);}
     RunPlaylistRebuildOwnershipTest(parent);
+    RunPlaylistRebuildReadFailureTest(parent);
     RunPlaylistLiveSaveTest(parent);
     RunPlaylistLiveRegistrationTest(parent);
     RunPlaylistCorruptPathTest(parent);

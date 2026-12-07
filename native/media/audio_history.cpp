@@ -49,6 +49,7 @@
 #include "recording_formats.h"
 #include "recording_file.h"
 #include "../vendor/minhook/include/MinHook.h"
+#include <objbase.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1385,15 +1386,20 @@ static bool ReserveConstruction(Capture& capture,size_t incremental_peak) {
     }
     return true;
 }
-struct PublicationSourceError {Publication status;const char* detail;};
-static std::optional<PublicationSourceError> PreparePublicationSource(Capture& capture) {
+struct PublicationPreparationError {Publication status;std::string detail;};
+static constexpr char aac_extraction_limit[]="AAC extraction exceeds the 512 MiB codec construction limit; no file published";
+static std::optional<PublicationPreparationError> PreparePublicationSource(Capture& capture) {
     if(capture.publication_source_validated)return {};
     auto& source=capture.publication_source;
     if(source.empty()) {
         if(CachedFinalValidation(capture)!=FinalCaptureValidation::Valid)
-            return PublicationSourceError{Publication::Rejected,"final cached capture validation failed; no file published"};
-        if(!ReserveConstruction(capture,capture.data.size()))
-            return PublicationSourceError{Publication::Blocked,"flatten construction memory unavailable; source retained"};
+            return PublicationPreparationError{Publication::Rejected,"final cached capture validation failed; no file published"};
+        const auto source_size=capture.data.size();
+        size_t extraction;
+        if(capture.aac&&!PlanAacExtraction(capture.spac.info,source_size,source_size,extraction))
+            return PublicationPreparationError{Publication::Rejected,aac_extraction_limit};
+        if(!ReserveConstruction(capture,source_size))
+            return PublicationPreparationError{Publication::Blocked,"flatten construction memory unavailable; source retained"};
         source=capture.data.Flatten();
     }
     if(!capture.aac&&!capture.mp3) {
@@ -1403,27 +1409,42 @@ static std::optional<PublicationSourceError> PreparePublicationSource(Capture& c
            recording.quality.codec!=expected.codec||recording.quality.rate!=expected.rate||
            recording.quality.channels!=expected.channels||recording.quality.bits!=expected.bits) {
             if(recording.inspection_resource_failure)
-                return PublicationSourceError{Publication::Blocked,"capture inspection resources unavailable; source retained"};
-            return PublicationSourceError{Publication::Rejected,"flattened capture integrity validation failed; no file published"};
+                return PublicationPreparationError{Publication::Blocked,"capture inspection resources unavailable; source retained"};
+            return PublicationPreparationError{Publication::Rejected,"flattened capture integrity validation failed; no file published"};
         }
     }
     capture.publication_source_validated=true;
     return {};
 }
-enum class AacPreparation { Ready,ExtractionMemory,InvalidSource,MuxMemory,MuxFailed };
-static AacPreparation PreparePublicationAac(Capture& capture,const Tags& tags,
-                                            std::vector<uint8_t>& output,std::string& error) {
+static std::optional<PublicationPreparationError> PreparePublicationAac(Capture& capture,const Tags& tags,
+                                                                         std::vector<uint8_t>& output) {
     const auto& source=capture.publication_source;
+    size_t extraction;
+    if(!PlanAacExtraction(capture.spac.info,source.capacity(),source.size(),extraction))
+        return PublicationPreparationError{Publication::Rejected,aac_extraction_limit};
+    if(!ReserveConstruction(capture,extraction))
+        return PublicationPreparationError{Publication::Blocked,"AAC extraction memory unavailable; source retained"};
     AacInfo info;
     std::vector<std::vector<uint8_t>> packets;
-    const auto extraction=source.size()+size_t(capture.SourceUnits())*(sizeof(std::vector<uint8_t>)+16);
-    if(!ReserveConstruction(capture,extraction))return AacPreparation::ExtractionMemory;
-    if(!ReadSpac(source,info,packets,error))return AacPreparation::InvalidSource;
+    std::string error;
+    if(!ReadSpac(source,info,packets,error))
+        return PublicationPreparationError{Publication::Rejected,"AAC extraction failed: "+error};
     AacMemoryPlan plan;
+    AacWriteFailure failure;
     const auto external=source.capacity()+capture.publication_artifact.bytes.capacity();
-    if(!PlanAacM4a(info,packets,tags,plan,external)||plan.peak_bytes<external||
-       !ReserveConstruction(capture,size_t(plan.peak_bytes-external)))return AacPreparation::MuxMemory;
-    return MakeAacM4a(info,packets,tags,output,error,nullptr,external)?AacPreparation::Ready:AacPreparation::MuxFailed;
+    if(!PlanAacM4a(info,packets,tags,plan,external,&failure)) {
+        const auto detail=failure==AacWriteFailure::ResourceLimit
+            ?"AAC mux exceeds the 512 MiB codec construction limit; no file published"
+            :"AAC mux inputs are unsupported; no file published";
+        return PublicationPreparationError{Publication::Rejected,detail};
+    }
+    if(!ReserveConstruction(capture,size_t(plan.peak_bytes-external)))
+        return PublicationPreparationError{Publication::Blocked,"AAC mux construction memory unavailable; source retained"};
+    if(!MakeAacM4a(info,packets,tags,output,error,&failure,external)) {
+        const auto status=failure==AacWriteFailure::InvalidOrUnsupported?Publication::Rejected:Publication::RetryIO;
+        return PublicationPreparationError{status,"AAC mux failed: "+error};
+    }
+    return {};
 }
 static bool VerifiedExistingPublication(const std::wstring& path,const Catalog& catalog,RecordingFile* inspected=nullptr,
     bool allow_external=false) {
@@ -1597,37 +1618,33 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
     // object is locked. Do not take a separate stale preservation snapshot here.
     const bool had_artwork=inspected.has_artwork || superseded_vorbis.recording.has_artwork;
     resolved.recording={}; // No planning metadata retained across construction.
-    std::vector<uint8_t> tagged; std::string error;
+    std::vector<uint8_t> tagged;
     auto artifact_key=PublicationArtifactKey(catalog,tags);
     if(c.publication_artifact.bytes.empty()||!(c.publication_artifact.key==artifact_key)) {
         if(!inspection_budget.Reset())return finish(Publication::Blocked,"deferred","publication construction memory unavailable; source retained");
-        if(c.aac&&c.publication_source.empty()&&
-           !AacExtractionFitsBudget(c.data.capacity(),c.data.size(),size_t(c.SourceUnits())))
-            return finish(Publication::RetryIO,"failed","AAC extraction memory budget exceeded; no file published");
         if(const auto error=PreparePublicationSource(c))
             return finish(error->status,error->status==Publication::Blocked?"deferred":"failed",error->detail);
-        const auto& source=c.publication_source;
-        bool tagged_ok=false;
         if(c.aac) {
-            const auto prepared=PreparePublicationAac(c,tags,tagged,error);
-            if(prepared==AacPreparation::ExtractionMemory)
-                return finish(Publication::Blocked,"deferred","AAC extraction memory unavailable; source retained");
-            if(prepared==AacPreparation::MuxMemory)
-                return finish(Publication::Blocked,"deferred","AAC mux construction memory unavailable; source retained");
-            tagged_ok=prepared==AacPreparation::Ready;
+            if(const auto error=PreparePublicationAac(c,tags,tagged))
+                return finish(error->status,error->status==Publication::Blocked?"deferred":"failed",error->detail);
         } else {
+            const auto& source=c.publication_source;
             size_t metadata_bytes=0,largest_packet=0;
-            if(c.lossless) {FlacInfo info;if(ParseFlacMetadata(source,info,metadata_bytes)!=FlacParse::Valid)return finish(Publication::Blocked,"failed","invalid source metadata; source retained");}
-            else if(!c.mp3&&!LargestOggPacket(source.data(),source.size(),largest_packet))
+            if(c.lossless) {
+                FlacInfo info;size_t audio;
+                if(ParseFlacMetadata(source,info,audio,&metadata_bytes)!=FlacParse::Valid)
+                    return finish(Publication::Blocked,"failed","invalid source metadata; source retained");
+            } else if(!c.mp3&&!LargestOggPacket(source.data(),source.size(),largest_packet))
                 return finish(Publication::Blocked,"failed","invalid source packet boundaries; source retained");
             TagMemoryPlan plan;
             if(!PlanTagConstructionMemory(quality.codec,source.size(),metadata_bytes,largest_packet,tags,plan)||
                !ReserveConstruction(c,plan.incremental_peak))
                 return finish(Publication::Blocked,"deferred","tag construction memory unavailable; source retained");
-            if(c.mp3)tagged_ok=MakeOwnedMp3(source.data(),source.size(),tags,tagged,error);
-            else tagged_ok=c.lossless ? TagFlac(source,tags,tagged,error) : TagOgg(source,tags,tagged,error);
+            std::string error;
+            const bool tagged_ok=c.mp3?MakeOwnedMp3(source.data(),source.size(),tags,tagged,error):
+                c.lossless?TagFlac(source,tags,tagged,error):TagOgg(source,tags,tagged,error);
+            if(!tagged_ok)return finish(Publication::RetryIO,"failed","tagging failed: "+error);
         }
-        if(!tagged_ok)return finish(Publication::RetryIO,"failed","tagging failed: "+error);
         RecordingFile prepared;
         if(!InspectCaptureRecording(c,tagged,prepared,tagged.capacity())||!prepared.complete||!MatchesRecording(prepared,catalog)) {
             if(prepared.inspection_resource_failure)
@@ -1893,7 +1910,7 @@ static Publication PublishUnmatched(SaveJob& job) {
         return outcome(Publication::Cancelled,"downloads-disabled-capture-epoch-changed-or-save-unmatched-disabled");
     if(const auto error=PreparePublicationSource(capture)) {
         if(error->status==Publication::Rejected)LogEvent(LogKind::Failure,"failed",error->detail);
-        return outcome(error->status,error->detail);
+        return outcome(error->status,error->detail.c_str());
     }
     const auto fail=[&](const char* reason) {
         if(capture.publication_error!=reason) {
@@ -1911,14 +1928,11 @@ static Publication PublishUnmatched(SaveJob& job) {
         capture.unmatched_name=std::wstring(stamp)+guid;
     }
     if(capture.aac&&capture.publication_artifact.bytes.empty()) {
-        std::string error;
         std::vector<uint8_t> packaged;
-        switch(PreparePublicationAac(capture,{},packaged,error)) {
-            case AacPreparation::Ready:break;
-            case AacPreparation::ExtractionMemory:return outcome(Publication::Blocked,"aac-extraction-memory-unavailable");
-            case AacPreparation::InvalidSource:return fail("could not extract unmatched AAC");
-            case AacPreparation::MuxMemory:return outcome(Publication::Blocked,"aac-packaging-plan-or-memory-unavailable");
-            case AacPreparation::MuxFailed:return fail("could not package unmatched AAC");
+        if(const auto error=PreparePublicationAac(capture,{},packaged)) {
+            if(error->status==Publication::RetryIO)return fail(error->detail.c_str());
+            if(error->status==Publication::Rejected)LogEvent(LogKind::Failure,"failed",error->detail);
+            return outcome(error->status,error->detail.c_str());
         }
         capture.publication_artifact.bytes=std::move(packaged);
     }
@@ -4018,11 +4032,8 @@ static DWORD WINAPI Worker(LPVOID) {
     };
     try {
         const auto dump_preferences=GetSettings();
-        if(dump_preferences.dump_streams) {
-            const bool started=stream_dump::Start(FloggfyDataRoot(dump_preferences,dump_preferences.root).native());
-            if(started)LogEvent(LogKind::Activity,"dump","DumpStreams started: "+Utf8(stream_dump::SessionFolder()));
-            else LogEvent(LogKind::Warning,"warning","DumpStreams could not start");
-        }
+        if(dump_preferences.dump_streams&&!stream_dump::Start(FloggfyDataRoot(dump_preferences,dump_preferences.root).native()))
+            LogEvent(LogKind::Warning,"warning","DumpStreams could not start");
         while(workers_running.load(std::memory_order_acquire)) {
             NoteCaptureProgress();
             double now=Now();

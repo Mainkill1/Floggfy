@@ -211,6 +211,20 @@ int RunHelperCap(){
  return 0;
 }
 
+void TestLargeCapCompaction(const std::wstring& path) {
+ constexpr size_t large_cap=16*1024*1024,retained_limit=8*1024*1024;
+ std::string seed;
+ seed.reserve(large_cap);
+ for(size_t i=0;i<large_cap/utf8_line.size();++i)seed+=utf8_line;
+ SeedLog(path,seed);
+ const std::string append="after compaction α\r\n";
+ assert(WriteCappedLog(path,append,large_cap));
+ const auto compacted=ReadLog(path,large_cap);
+ assert(compacted.size()==retained_limit+append.size());
+ assert(std::string_view(compacted).substr(0,retained_limit)==std::string_view(seed).substr(large_cap-retained_limit));
+ assert(compacted.compare(retained_limit,append.size(),append)==0);
+}
+
 void TestHelperCap(const std::wstring& directory){
  const auto executable=directory+L"\\log-helper-test.exe";
  assert(CopyFileW(ExecutablePath().c_str(),executable.c_str(),TRUE));
@@ -246,6 +260,7 @@ void Run(bool cross_process){
   TestWriterWaits(path,parent,start.value,true);
   TestAbandonedLock(path,parent,start.value);
   TestHelperCap(directory);
+  TestLargeCapCompaction(path);
  }
  assert(DeleteFileW(path.c_str()));
  assert(RemoveDirectoryW(directory.c_str()));

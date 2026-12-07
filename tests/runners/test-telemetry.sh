@@ -23,6 +23,7 @@ x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" \
 "$floggfy_privacy_root/filter.exe" --dump
 "$floggfy_privacy_root/filter.exe" --renderer-dump
 "$floggfy_privacy_root/filter.exe" --dump-write-failure
+"$floggfy_privacy_root/filter.exe" --dump-write-stall
 "$floggfy_privacy_root/filter.exe" --disabled
 "$floggfy_privacy_root/filter.exe" --missing-exports
 "$floggfy_privacy_root/filter.exe" --rollback-before-apply
