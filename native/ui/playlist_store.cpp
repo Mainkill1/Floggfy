@@ -78,8 +78,8 @@ PlaylistDatabase::~PlaylistDatabase() {if(transaction_)Rollback();}
 
 bool PlaylistDatabase::Open(const fs::path& root) {
     const auto settings=GetSettings();
-    const bool custom=settings.floggfy_data_location!=0;
-    if(custom&&!settings.root.empty()&&LibraryIdentity(settings.root)!=LibraryIdentity(root.native()))return false;
+    shared_storage_=settings.floggfy_data_location!=0;
+    if(shared_storage_&&!settings.root.empty()&&LibraryIdentity(settings.root)!=LibraryIdentity(root.native()))return false;
     const auto path=CatalogDatabasePath(settings,root.native());
     if(path.empty())return false;
     const auto state=catalog_storage::Inspect(path);
@@ -95,7 +95,7 @@ bool PlaylistDatabase::Open(const fs::path& root) {
     }
     db_=sqlite::Open(path.u8string(),flags,"win32-longpath");
     if(!db_||sqlite3_busy_timeout(db_.get(),1000)!=SQLITE_OK)return false;
-    if(custom&&catalog_storage::CheckJournalMode(db_)!=catalog_storage::JournalMode::Rollback)return false;
+    if(shared_storage_&&catalog_storage::CheckJournalMode(db_)!=catalog_storage::JournalMode::Rollback)return false;
     // Ordinary details reads remain readers while Saved holds a write
     // reservation. Only a missing schema needs the migration transaction.
     constexpr auto ready="SELECT live.unavailable,frozen.unavailable,details.local,details.live_revision,marked.path FROM "
@@ -296,7 +296,7 @@ bool PlaylistDatabase::Store(const PlaylistSnapshot& snapshot,const std::vector<
     const auto revision=Utf8Text(snapshot.revision);
     bool preserve_live=false;
     bool refresh_paths=false;
-    if(legacy||saved_path.empty()) {
+    if(legacy||(shared_storage_&&saved_path.empty())) {
         if(legacy&&saved_path.empty())return false;
         auto existing=sqlite::Prepare(db_,"SELECT live_revision IS NOT NULL,live_revision FROM playlist_details WHERE uri=?");
         if(!existing)return false;

@@ -31,7 +31,7 @@ static void RunPlaylistDetailsControllerTests() {
     history::ConsumePlaylistExportMessage(request+L"|begin|"+uri+L"|Background%20details|0");
     history::ConsumePlaylistExportMessage(request+L"|end");
     assert(pending_workers.size()==1);RunWorker();
-    assert(history::ReadPlayingPlaylistDetails(details)&&details.name==L"Retry");
+    assert(history::ReadPlayingPlaylistDetails(details)&&details.name==L"Background details");
     assert(Read(saved_path)==saved_bytes); // Inspecting must never rewrite M3U8.
     for(unsigned i=0;i<20;++i)history::PlaylistExportPollScript();
     assert(!state.job&&pending_workers.empty()); // No repeated full snapshots.

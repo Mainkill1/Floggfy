@@ -13,9 +13,9 @@ static void RunPlaylistStoreOrderReviewTest(const fs::path& parent) {
     PlaylistExportOptions options;options.root=root.native();options.missing_tracks=PlaylistMissingTracks::LocalOnly;
     PlaylistExportResult result;PlaylistDetails detail;std::wstring error;
     assert(WritePlaylistExport(saved,options,result,error));const auto bytes=Read(result.path);
-    auto live=saved;live.name=L"Live name";live.tracks={last,first};
+    auto live=saved;live.name=L"Live name";live.tracks={last,first};live.unavailable={0};
     assert(UpdatePlaylistDetails(live,options,detail,error));
-    assert(detail.saved&&detail.name==saved.name&&detail.total==4&&detail.local==2);
+    assert(detail.saved&&detail.name==live.name&&detail.total==2&&detail.local==2&&detail.unavailable==1);
     assert(Read(result.path)==bytes);
     {
         PlaylistDatabase database;std::vector<PlaylistStoredEntry> entries;
@@ -126,9 +126,13 @@ static void RunPlaylistStoreCountRaceTest(const fs::path& parent) {
     indexed_root=before;
 }
 
-static void RunPlaylistStoreConflictingSnapshotTest(const fs::path& parent) {
+static void RunPlaylistStoreConflictingSnapshotTest(const fs::path& parent,int storage_mode) {
     const auto before=indexed_root;
-    const auto root=parent/L"Playlist snapshot provenance";fs::create_directories(root);indexed_root=root;
+    const auto settings_before=current_settings;
+    const auto root=parent/(L"Playlist snapshot provenance "+std::to_wstring(storage_mode));
+    fs::create_directories(root);indexed_root=root;
+    current_settings.root=root.native();current_settings.floggfy_data_location=storage_mode;
+    current_settings.floggfy_log_dir=(parent/L"Shared snapshot catalog").native();
     Catalog a;a.spotify_uri="spotify:track:"+std::string(22,'A');a.title=L"A";
     Catalog b;b.spotify_uri="spotify:track:"+std::string(22,'B');b.title=L"B";
     PlaylistSnapshot old;old.uri="spotify:playlist:"+std::string(22,'M');old.name=L"Offline cache";old.tracks={a};
@@ -172,6 +176,7 @@ static void RunPlaylistStoreConflictingSnapshotTest(const fs::path& parent) {
     assert(WritePlaylistExport(old,options,result,error));
     assert(offline.Read(old.uri,details)==PlaylistReadResult::Found&&details.total==1);
     entries.clear();assert(offline.ReadEntries(old.uri,entries)&&entries.size()==1&&entries[0].uri==a.spotify_uri);
+    current_settings=settings_before;
     indexed_root=before;
 }
 
@@ -186,7 +191,7 @@ static void RunPlaylistStoreLiveMembershipReviewTest(const fs::path& parent) {
     assert(database.Store(snapshot,{{},{},{},{}},(root/L"frozen.m3u8").native(),"2020-01-02T03:04:05Z")&&database.Commit());
     snapshot.tracks={second,first};snapshot.unavailable={1};
     assert(database.Begin()&&database.Store(snapshot,{{},{}})&&database.Commit());
-    assert(database.Read(snapshot.uri,detail,false)==PlaylistReadResult::Found&&detail.total==4&&detail.local==0&&detail.unavailable==1);
+    assert(database.Read(snapshot.uri,detail,false)==PlaylistReadResult::Found&&detail.total==2&&detail.local==0&&detail.unavailable==1);
     std::vector<PlaylistStoredEntry> entries;assert(database.ReadEntries(snapshot.uri,entries));
     assert(entries.size()==4&&entries[0].uri==a&&entries[1].uri==b&&entries[2].unavailable&&entries[3].uri==b);
     auto cached=snapshot;cached.uri="spotify:playlist:"+std::string(22,'H');cached.tracks={second};cached.unavailable.clear();
@@ -197,7 +202,7 @@ static void RunPlaylistStoreLiveMembershipReviewTest(const fs::path& parent) {
     assert(database.Begin()&&database.UpdateLiveTrackPath(b,root/L"arrived.ogg")&&database.Commit());
     assert(database.Read(cached.uri,detail)==PlaylistReadResult::Found&&!detail.saved&&detail.total==1&&detail.local==1);
     assert(database.Begin()&&database.UpdateTrackPath(snapshot.uri,b,root/L"arrived.ogg")&&database.Commit());
-    assert(database.Read(snapshot.uri,detail,false)==PlaylistReadResult::Found&&detail.total==4&&detail.local==2&&detail.unavailable==1);
+    assert(database.Read(snapshot.uri,detail,false)==PlaylistReadResult::Found&&detail.total==2&&detail.local==1&&detail.unavailable==1);
 }
 
 // A real sharing violation must not discard the only path to unindexed media.
@@ -277,9 +282,9 @@ static void RunPlaylistStoreMigrationReviewTest(const fs::path& parent) {
         assert(database.Read("saved",detail,false)==PlaylistReadResult::Found&&detail.total==3&&detail.local==1&&detail.unavailable==1&&detail.saved_utc==L"2020-01-02T03:04:05Z");
         std::vector<PlaylistStoredEntry> cached_entries;assert(database.ReadEntries("cached",cached_entries)&&cached_entries.empty());
         assert(database.Read("cached",detail,false)==PlaylistReadResult::Found&&detail.total==1&&detail.local==0&&detail.unavailable==1&&!detail.saved);
-        PlaylistSnapshot stale;stale.uri="cached";stale.name=L"Stale";
-        assert(database.Begin()&&database.Store(stale,{})&&database.Commit());
-        assert(database.Read("cached",detail,false)==PlaylistReadResult::Found&&detail.name==L"Cached"&&detail.total==1);
+        PlaylistSnapshot refreshed;refreshed.uri="cached";refreshed.name=L"Empty cached playlist";
+        assert(database.Begin()&&database.Store(refreshed,{})&&database.Commit());
+        assert(database.Read("cached",detail,false)==PlaylistReadResult::Found&&detail.name==refreshed.name&&detail.total==0&&detail.unavailable==0);
         assert(database.Exec("DELETE FROM playlist_export_entries WHERE playlist_uri='saved' AND position=1"));
     }
     {
@@ -317,34 +322,33 @@ static void RunPlaylistStoreBackgroundPathReviewTest(const fs::path& parent) {
     PlaylistExportOptions options;options.root=root.native();PlaylistDetails detail;std::wstring error;
     const auto lock=CreateFileW(WindowsPath(audio.native()).c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
     assert(lock!=INVALID_HANDLE_VALUE);
-    auto live=snapshot;
-    assert(UpdatePlaylistDetails(live,options,detail,error)&&detail.total==2&&detail.local==1);
-    // Clear the live path after recording the frozen path, then recover it
-    // from the frozen membership even while the file is locked.
+    auto live=snapshot;live.tracks={first};
+    assert(UpdatePlaylistDetails(live,options,detail,error)&&detail.total==1&&detail.local==1);
     seed(true);
-    {PlaylistDatabase database;assert(database.Open(root)&&database.Begin());
-        assert(database.UpdateLiveTrackPath(a,{})&&database.Commit());}
-    assert(UpdatePlaylistDetails(live,options,detail,error)&&detail.total==2&&detail.local==1);
+    // Removing a URI updates live membership even while its old path is locked.
+    live.tracks.clear();assert(UpdatePlaylistDetails(live,options,detail,error)&&detail.total==0&&detail.local==0);
+    // Frozen membership is also a recovery source if this URI reappears live.
+    live.tracks={first};assert(UpdatePlaylistDetails(live,options,detail,error)&&detail.total==1&&detail.local==1);
     CloseHandle(lock);
     {PlaylistDatabase database;assert(database.Open(root)&&database.RefreshCounts(root,nullptr,nullptr));
-        assert(database.Read(live.uri,detail,false)==PlaylistReadResult::Found&&detail.total==2&&detail.local==1);}
+        assert(database.Read(live.uri,detail,false)==PlaylistReadResult::Found&&detail.total==1&&detail.local==1);}
     const auto live_membership=[&] {
         const auto db_path=MarkedCatalogPath(current_settings.data_root,root.native());
         auto database=sqlite::Open(db_path.u8string(),SQLITE_OPEN_READONLY,"win32-longpath");assert(database);
         auto query=sqlite::Prepare(database,"SELECT media_uri FROM playlist_entries ORDER BY position");assert(query);
         sqlite::Execution row(query);
-        assert(row.Step()==SQLITE_ROW&&row.Text(0)==a&&row.Step()==SQLITE_ROW&&row.Text(0)==b&&row.Step()==SQLITE_DONE);
+        assert(row.Step()==SQLITE_ROW&&row.Text(0)==a&&row.Step()==SQLITE_DONE);
     };
     live_membership();
     // Readable conflicting identity and confirmed deletion clear the cache.
     Ogg(audio,"spotify:episode:"+std::string(22,'Y'));
     assert(UpdatePlaylistDetails(live,options,detail,error)&&detail.local==0);
     Ogg(audio,a);seed(false);fs::remove(audio);
-    assert(UpdatePlaylistDetails(live,options,detail,error)&&detail.total==2&&detail.local==0);
+    assert(UpdatePlaylistDetails(live,options,detail,error)&&detail.total==1&&detail.local==0);
     // Explicit extraction must keep precisely the caller's rendered paths.
     Ogg(audio,a);seed(false);
     {PlaylistDatabase database;assert(database.Open(root)&&database.Begin());
-        assert(database.Store(live,{{},{}},(root/L"new.m3u8").native())&&database.Commit());
+        assert(database.Store(live,{{}},(root/L"new.m3u8").native())&&database.Commit());
         assert(database.Read(live.uri,detail,false)==PlaylistReadResult::Found&&detail.local==0);}
     indexed_root=before;
 }
@@ -354,7 +358,7 @@ static void RunPlaylistStoreReviewTests(const fs::path& root) {
     RunPlaylistStorePathReviewTest(root);
     RunPlaylistStoreCacheReviewTest(root);
     RunPlaylistStoreCountRaceTest(root);
-    RunPlaylistStoreConflictingSnapshotTest(root);
+    for(int storage_mode:{1,2})RunPlaylistStoreConflictingSnapshotTest(root,storage_mode);
     RunPlaylistStoreLiveMembershipReviewTest(root);
     RunPlaylistStoreLockedPathReviewTest(root);
     RunPlaylistStoreMigrationReviewTest(root);

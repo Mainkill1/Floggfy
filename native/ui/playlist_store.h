@@ -13,6 +13,7 @@ enum class PlaylistWriteResult { Started, Changed, Error };
 class PlaylistDatabase {
     sqlite::Connection db_;
     bool transaction_=false;
+    bool shared_storage_=false;
     bool Rollback();
 public:
     ~PlaylistDatabase();
@@ -34,8 +35,9 @@ public:
     bool UpdateLiveTrackPath(const std::string& media_uri,const std::filesystem::path& audio_path);
     bool UpdateTrackPath(const std::string& playlist_uri,const std::string& media_uri,
                          const std::filesystem::path& audio_path);
-    // A passive observation can seed live membership and refresh matching
-    // paths. Only an explicit extraction can replace conflicting membership.
+    // Passive observations refresh local playlists. Shared catalogs can seed
+    // membership and refresh matching paths, and require explicit extraction
+    // to replace conflicting membership.
     // Legacy imports attach export data and preserve a complete live snapshot.
     bool Store(const PlaylistSnapshot& snapshot,const std::vector<std::filesystem::path>& paths,
                const std::wstring& saved_path={},const std::string& date={},

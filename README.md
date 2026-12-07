@@ -67,9 +67,10 @@ location and multiple older catalogs exist, select the intended source before
 migrating.
 After returning to an older destination, **Rebuild Saved DB** refreshes its index.
 
-Background playlist checks update local file counts and preserve stored track
-order when Spotify returns a different snapshot whose freshness cannot be
-verified. Use **Extract Playing Playlist** to save the current Spotify order.
+Playlist details refresh automatically in mode **0**. In modes **1** and **2**,
+background checks update verified local counts and preserve stored membership
+when Spotify returns a conflicting snapshot of uncertain freshness. Use
+**Extract Playing Playlist** to update the stored order in a shared catalog.
 
 Choose mode 1 or an external custom folder to keep data outside Spotify's uninstall
 folder. Logs use their normal filenames directly in the selected folder. Writers
