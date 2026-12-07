@@ -1,5 +1,6 @@
 #include "marked_catalog.h"
 #include "playlist_export.h"
+#include "playlist_export_controller.h"
 #include "../media/marked_recording.h"
 #include "../tooling/async_log.h"
 #include "../tooling/history_settings.h"
@@ -554,7 +555,8 @@ void AnswerQuery(Database& db, bool available, CatalogPath& path, const Query& q
 struct RefreshPermit {std::uint64_t epoch,scan;std::wstring root;};
 bool CanRefresh(void* value) {
     const auto& permit=*static_cast<RefreshPermit*>(value);
-    return Current(permit.epoch,permit.scan)&&GetSettings().root==permit.root;
+    const auto settings_root=Normalize(GetSettings().root),permitted_root=Normalize(permit.root);
+    return Current(permit.epoch,permit.scan)&&Equal(settings_root.c_str(),permitted_root.c_str());
 }
 void FinishScan(std::uint64_t epoch, std::uint64_t sequence, const ScanStats& stats) {
     auto& state = Shared();
@@ -637,12 +639,14 @@ DWORD WINAPI Run(void*) {
                 AnswerQuery(db, available, path, *query, epoch);
             } else if (!file.path.empty()) {
                 const auto relative = RelativeTo(root, Normalize(file.path));
-                std::optional<Row> row;
-                if(available&&!relative.empty())row=Refresh(db,path,relative,epoch,0);
+                if(available&&!relative.empty())Refresh(db,path,relative,epoch,0);
                 if(file.saved_track) {
                     RefreshPermit permit{epoch,0,root.wstring()};std::wstring error;
-                    bool refreshed=available;
-                    if(row)refreshed=RefreshSavedPlaylistsForTrack(permit.root,file.path,*file.saved_track,error,CanRefresh,&permit);
+                    // Publication carries its own Catalog, including episodes.
+                    // The updater verifies the recording independently of the track-only date index.
+                    const bool refreshed=available&&!relative.empty()&&RefreshSavedPlaylistsForTrack(
+                        permit.root,file.path,*file.saved_track,error,CanRefresh,&permit);
+                    if(refreshed)InvalidatePlaylistDetails();
                     if(!refreshed&&CanRefresh(&permit)) {
                         if(!file.warned)Warn("saved playlist update deferred; will retry");
                         file.warned=true;file.retry_at=GetTickCount64()+1000;

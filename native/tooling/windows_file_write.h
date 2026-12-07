@@ -63,5 +63,11 @@ public:
         published_=RenameWithoutReplacing(file_.value,path);
         return published_;
     }
+    // Withdraw this exact publication before rolling back its associated data.
+    bool Retract(const std::wstring& temporary) {
+        if(!published_||!RenameWithoutReplacing(file_.value,temporary))return false;
+        published_=false;
+        return true;
+    }
 };
 }

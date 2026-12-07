@@ -190,6 +190,21 @@ bool PlaylistDatabase::UpdateTrackPath(const std::string& playlist_uri,const std
 
 bool PlaylistDatabase::Store(const PlaylistSnapshot& snapshot,const std::vector<fs::path>& paths,
            const std::wstring& saved_path,const std::string& date) {
+    if(saved_path.empty()) {
+        auto existing=sqlite::Prepare(db_,"SELECT path FROM playlist_details WHERE uri=?");
+        if(!existing)return false;
+        sqlite::Execution row(existing);if(!row.BindText(1,snapshot.uri))return false;
+        const auto status=row.Step();
+        if(status!=SQLITE_ROW&&status!=SQLITE_DONE)return false;
+        if(status==SQLITE_ROW&&!row.Text(0).empty()) {
+            // Live Spotify changes do not rewrite the saved M3U8. Keep its
+            // full membership and order until the next explicit extraction.
+            auto update=sqlite::Prepare(db_,"UPDATE playlist_details SET name=? WHERE uri=?");
+            if(!update)return false;
+            sqlite::Execution name(update);
+            return name.BindText(1,Utf8Text(snapshot.name))&&name.BindText(2,snapshot.uri)&&name.Step()==SQLITE_DONE;
+        }
+    }
     size_t local=0;for(const auto& path:paths)if(!path.empty())++local;
     if(!saved_path.empty()) {
         auto invalidate=sqlite::Prepare(db_,"UPDATE playlist_details SET path='',saved_utc='' WHERE path=? COLLATE NOCASE AND uri<>?");
@@ -222,19 +237,20 @@ bool PlaylistDatabase::Store(const PlaylistSnapshot& snapshot,const std::vector<
 
 bool PlaylistDatabase::RefreshCounts(const fs::path& root,PlaylistExportPermit permit,void* context) {
     auto playlists=sqlite::Prepare(db_,"SELECT uri FROM playlist_details ORDER BY uri");
-    auto select=sqlite::Prepare(db_,"SELECT media_uri,local_path FROM playlist_entries WHERE playlist_uri=? ORDER BY position");
+    auto select=sqlite::Prepare(db_,"SELECT position,media_uri,local_path FROM playlist_entries WHERE playlist_uri=? ORDER BY position");
+    auto path_update=sqlite::Prepare(db_,"UPDATE playlist_entries SET local_path=? WHERE playlist_uri=? AND position=?");
     auto update=sqlite::Prepare(db_,"UPDATE playlist_details SET local=? WHERE uri=?");
-    if(!playlists||!select||!update||!Begin())return false;
-    sqlite::Execution names(playlists);int status;size_t playlist_count=0;
+    if(!playlists||!select||!path_update||!update||!Begin())return false;
+    sqlite::Execution names(playlists);int status;
     while((status=names.Step())==SQLITE_ROW) {
-        if(++playlist_count>1000||(permit&&!permit(context)))return false;
+        if(permit&&!permit(context))return false;
         const auto uri=names.Text(0);
-        struct Entry{std::string uri;fs::path path;};std::vector<Entry> entries;
+        struct Entry{sqlite3_int64 position;std::string uri;fs::path path;};std::vector<Entry> entries;
         std::unordered_set<std::string> wanted;
         {sqlite::Execution rows(select);if(!rows.BindText(1,uri))return false;int entry_status;
             while((entry_status=rows.Step())==SQLITE_ROW) {
                 if(entries.size()>=10000)return false;
-                entries.push_back({rows.Text(0),fs::u8path(rows.Text(1))});wanted.insert(entries.back().uri);
+                entries.push_back({rows.Integer(0),rows.Text(1),fs::u8path(rows.Text(2))});wanted.insert(entries.back().uri);
             }
             if(entry_status!=SQLITE_DONE)return false;
         }
@@ -244,7 +260,16 @@ bool PlaylistDatabase::RefreshCounts(const fs::path& root,PlaylistExportPermit p
         for(const auto& entry:entries) {
             if(permit&&!permit(context))return false;
             Catalog track;track.spotify_uri=entry.uri;
-            if(found.count(entry.uri)||(!entry.path.empty()&&MatchesPlaylistFile(entry.path,track,false)))++local;
+            fs::path verified;
+            const auto match=found.find(entry.uri);
+            if(match!=found.end())verified=match->second;
+            else if(!entry.path.empty()&&MatchesPlaylistFile(entry.path,track,false))verified=entry.path;
+            if(!verified.empty())++local;
+            // Later song arrivals derive the count from these same paths.
+            // Persist relocations and deletions with the verified summary.
+            sqlite::Execution path(path_update);
+            if(!path.BindText(1,Utf8Text(verified.native()))||!path.BindText(2,uri)||
+               !path.BindInteger(3,entry.position)||path.Step()!=SQLITE_DONE)return false;
         }
         sqlite::Execution row(update);
         if(!row.BindInteger(1,local)||!row.BindText(2,uri)||row.Step()!=SQLITE_DONE)return false;

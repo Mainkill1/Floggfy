@@ -9,7 +9,7 @@ static void RunPlaylistDetailsControllerTests() {
         std::lock_guard<std::mutex> guard(state.mutex);
         assert(!state.job&&pending_workers.empty());
         state.root.clear();state.context_uri.clear();state.details={};
-        state.ready=false;state.read_pending=false;state.retries=0;state.next_refresh=0;
+        state.ready=false;state.read_pending=false;state.snapshot_pending=false;state.retries=0;state.next_refresh=0;
     };
     reset_view();
     history::ConsumePlaylistExportMessage(L"0|context|"+uri);
@@ -36,9 +36,25 @@ static void RunPlaylistDetailsControllerTests() {
     for(unsigned i=0;i<20;++i)history::PlaylistExportPollScript();
     assert(!state.job&&pending_workers.empty()); // No repeated full snapshots.
 
-    // A pending disk update yields immediately to explicit export/rebuild work.
-    history::InvalidatePlaylistDetails();history::PlaylistExportPollScript();RunWorker();
+    // Even after the interval expires, unchanged playlists only reread counts.
+    state.next_refresh=0;history::PlaylistExportPollScript();
+    assert(state.job&&state.job->work==history::Work::ReadDetails&&pending_workers.size()==1);
+    RunWorker();history::PlaylistExportPollScript();
+    assert(!state.job&&pending_workers.empty());
+    {
+        history::PlaylistDatabase database;assert(database.Open(current_settings.root));
+        assert(database.Exec("UPDATE playlist_details SET total=2,local=1"));
+    }
+    history::InvalidatePlaylistDetails();history::PlaylistExportPollScript();
+    assert(state.job&&state.job->work==history::Work::ReadDetails);
+    RunWorker();history::PlaylistExportPollScript();
+    assert(!state.job&&pending_workers.empty());
+    assert(history::ReadPlayingPlaylistDetails(details)&&details.total==2&&details.local==1);
+
+    // A changed playlist refreshes once; its pending disk update yields to export.
+    history::ConsumePlaylistExportMessage(L"0|changed|"+uri);
     history::PlaylistExportPollScript();
+    assert(state.job&&state.job->work==history::Work::UpdateDetails);
     const auto canceled=state.job;
     const auto canceled_request=std::to_wstring(canceled->id);
     history::ConsumePlaylistExportMessage(canceled_request+L"|begin|"+uri+L"|Canceled|0");
@@ -53,6 +69,18 @@ static void RunPlaylistDetailsControllerTests() {
     assert(!history::ReadPlayingPlaylistDetails(details)&&details.uri.empty());
     assert(history::PlaylistExportPollScript().find(L"__floggfyPlaylistDetailsPoll(0)")!=std::wstring::npos);
     assert(!state.job&&pending_workers.empty());
+
+    // The same playing URI must refresh against a newly selected save root.
+    history::ConsumePlaylistExportMessage(L"0|context|"+uri);
+    history::PlaylistExportPollScript();RunWorker();
+    current_settings.root+=L"-details-root";
+    history::PlaylistExportPollScript();
+    assert(!history::ReadPlayingPlaylistDetails(details));
+    assert(state.job&&state.job->work==history::Work::ReadDetails);RunWorker();
+    history::PlaylistExportPollScript();
+    assert(state.job&&state.job->work==history::Work::UpdateDetails);
+    current_settings=settings_before;
+    history::ConsumePlaylistExportMessage(L"0|context|");
 
     // Context switches invalidate RAM immediately and discard late URI replies.
     history::ConsumePlaylistExportMessage(L"0|context|"+uri);

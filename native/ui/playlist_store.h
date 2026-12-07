@@ -23,6 +23,8 @@ public:
     bool ReadEntries(const std::string& uri,std::vector<PlaylistStoredEntry>& entries);
     bool UpdateTrackPath(const std::string& playlist_uri,const std::string& media_uri,
                          const std::filesystem::path& audio_path);
+    // A live snapshot updates the name of an exported playlist; replacing its
+    // saved membership/order requires the path from an explicit extraction.
     bool Store(const PlaylistSnapshot& snapshot,const std::vector<std::filesystem::path>& paths,
                const std::wstring& saved_path={},const std::string& date={});
     bool RefreshCounts(const std::filesystem::path& root,PlaylistExportPermit permit,void* context);

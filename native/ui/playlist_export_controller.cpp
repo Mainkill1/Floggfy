@@ -24,7 +24,8 @@ struct Job {
 struct State {
     std::mutex mutex;std::uint64_t sequence=0;std::shared_ptr<Job> job;
     std::wstring root;std::string context_uri;PlaylistDetails details;
-    bool ready=false,read_pending=false;unsigned retries=0;ULONGLONG next_refresh=0;
+    // Retain Spotify membership until context/metadata changes; saves only reread SQLite.
+    bool ready=false,read_pending=false,snapshot_pending=false;unsigned retries=0;ULONGLONG next_refresh=0;
 };
 State& Shared() {static State* state=new State;return *state;}
 void Finished(const std::shared_ptr<Job>& job) {
@@ -63,7 +64,7 @@ void RetryDetails(State& state) {
 void Root(State& state,const std::wstring& root) {
     if(state.root==root)return;
     CancelBackground(state);state.root=root;state.details={};state.ready=false;
-    state.read_pending=!state.context_uri.empty();state.retries=0;state.next_refresh=0;
+    state.read_pending=state.snapshot_pending=!state.context_uri.empty();state.retries=0;state.next_refresh=0;
 }
 void Publish(const std::shared_ptr<Job>& job,const PlaylistDetails& details) {
     auto& state=Shared();std::lock_guard<std::mutex> guard(state.mutex);
@@ -86,10 +87,11 @@ DWORD WINAPI DetailsWorker(void* value) {
     auto& state=Shared();std::lock_guard<std::mutex> guard(state.mutex);
     if(state.job==job) {
         state.job.reset();
-        if(job->work==Work::UpdateDetails) {
-            if(updated){state.retries=0;state.next_refresh=GetTickCount64()+60000;}
-            else RetryDetails(state);
-        }
+        if(updated) {
+            state.retries=0;
+            if(job->work==Work::UpdateDetails)state.snapshot_pending=false;
+            state.next_refresh=state.snapshot_pending?0:GetTickCount64()+60000;
+        }else if(job->work==Work::UpdateDetails||!state.snapshot_pending)RetryDetails(state);
     }
     return 0;
 }
@@ -205,7 +207,10 @@ std::wstring PlaylistExportPollScript() {
                 read->work=Work::ReadDetails;read->context_uri=state.context_uri;read->running=true;state.job=read;
             }else if(state.retries<3&&GetTickCount64()>=state.next_refresh) {
                 auto job=std::make_shared<Job>(++state.sequence);Options(*job,settings);
-                job->work=Work::UpdateDetails;job->context_uri=state.context_uri;state.job=std::move(job);
+                job->context_uri=state.context_uri;
+                if(state.snapshot_pending)job->work=Work::UpdateDetails;
+                else {job->work=Work::ReadDetails;job->running=true;read=job;}
+                state.job=std::move(job);
             }
         }
         const auto& job=state.job;
@@ -222,9 +227,10 @@ void ConsumePlaylistExportMessage(std::wstring_view message) noexcept {
     std::shared_ptr<Job> job;bool background=false;
     try {
         auto& state=Shared();std::wstring error;
-        constexpr std::wstring_view context_prefix=L"0|context|";
-        if(message.substr(0,context_prefix.size())==context_prefix) {
-            const auto uri=message.substr(context_prefix.size());
+        constexpr std::wstring_view context_prefix=L"0|context|",changed_prefix=L"0|changed|";
+        const bool changed=message.substr(0,changed_prefix.size())==changed_prefix;
+        if(changed||message.substr(0,context_prefix.size())==context_prefix) {
+            const auto uri=message.substr(changed?changed_prefix.size():context_prefix.size());
             constexpr std::wstring_view prefix=L"spotify:playlist:";
             if(!uri.empty()&&(uri.size()!=prefix.size()+22||uri.substr(0,prefix.size())!=prefix))return;
             for(size_t i=prefix.size();i<uri.size();++i)if(!((uri[i]>=L'A'&&uri[i]<=L'Z')||
@@ -232,9 +238,12 @@ void ConsumePlaylistExportMessage(std::wstring_view message) noexcept {
             std::string ascii(uri.begin(),uri.end());
             std::lock_guard<std::mutex> guard(state.mutex);
             Root(state,GetSettings().root);
-            if(state.context_uri!=ascii) {
+            if(changed) {
+                if(ascii.empty()||state.context_uri!=ascii)return;
+                CancelBackground(state);state.snapshot_pending=true;state.retries=0;state.next_refresh=0;
+            }else if(state.context_uri!=ascii) {
                 CancelBackground(state);state.context_uri=std::move(ascii);state.details={};state.ready=false;
-                state.read_pending=!state.context_uri.empty();state.retries=0;state.next_refresh=0;
+                state.read_pending=state.snapshot_pending=!state.context_uri.empty();state.retries=0;state.next_refresh=0;
             }
             return;
         }

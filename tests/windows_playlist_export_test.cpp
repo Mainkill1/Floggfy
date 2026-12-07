@@ -26,14 +26,17 @@ namespace fs=std::filesystem;
 static fs::path racing_path;
 static const std::string racing_text="#EXTM3U\r\n#USER-EDIT:after validation\r\n";
 static bool racing_write=false;
+static void (*playlist_stage_hook)(void*)=nullptr;
+static void* playlist_stage_context=nullptr;
 static void Write(const fs::path& path,const std::string& text);
-static BOOL WINAPI InterceptMove(LPCWSTR source,LPCWSTR target,DWORD flags) {
-    if(!racing_path.empty()&&target==history::WindowsPath(racing_path.native())&&
-       std::wstring_view(source).find(L".refresh-")!=std::wstring::npos) {
-        Write(racing_path,racing_text);
-        racing_write=true;
+static HANDLE WINAPI InterceptCreate(LPCWSTR path,DWORD access,DWORD sharing,LPSECURITY_ATTRIBUTES security,
+                                     DWORD creation,DWORD attributes,HANDLE template_file) {
+    const auto file=CreateFileW(path,access,sharing,security,creation,attributes,template_file);
+    if(file!=INVALID_HANDLE_VALUE&&creation==CREATE_NEW&&playlist_stage_hook&&
+       std::wstring_view(path).find(L".floggfy-playlist")!=std::wstring_view::npos) {
+        const auto hook=playlist_stage_hook;playlist_stage_hook=nullptr;hook(playlist_stage_context);
     }
-    return MoveFileExW(source,target,flags);
+    return file;
 }
 static BOOL WINAPI InterceptFileInfo(HANDLE file,FILE_INFO_BY_HANDLE_CLASS kind,LPVOID info,DWORD bytes) {
     const auto ok=SetFileInformationByHandle(file,kind,info,bytes);
@@ -51,12 +54,12 @@ static void WINAPI FixedPlaylistTime(LPSYSTEMTIME now) {
     *now=SYSTEMTIME{2026,12,0,6,12,34,56,0};
 }
 #define GetSystemTime FixedPlaylistTime
-#define MoveFileExW InterceptMove
 #define SetFileInformationByHandle InterceptFileInfo
+#define CreateFileW InterceptCreate
 #include "../native/ui/playlist_export.cpp"
 #undef GetSystemTime
-#undef MoveFileExW
 #undef SetFileInformationByHandle
+#undef CreateFileW
 using namespace history;
 static Settings current_settings;
 static bool fail_worker=false;
@@ -140,6 +143,8 @@ static size_t Occurrences(const std::string& text,const std::string& needle) {
     while((position=text.find(needle,position))!=std::string::npos){++count;position+=needle.size();}
     return count;
 }
+#include "playlist_export_review_fixture.h"
+#include "playlist_store_review_fixture.h"
 static void RunTargetedPlaylistTrackTests(const fs::path& parent) {
     const auto previous_root=indexed_root;
     const auto root=parent/L"Targeted playlist";fs::create_directories(root);indexed_root=root;
@@ -289,6 +294,7 @@ static void RunTargetedPlaylistTrackTests(const fs::path& parent) {
 }
 #include "playlist_details_controller_fixture.h"
 int wmain(int argc,wchar_t** argv) {
+    _set_error_mode(_OUT_TO_STDERR);
     assert(argc==2);const fs::path root=argv[1];fs::create_directories(root);
     indexed_root=root;current_settings.data_root=(root.parent_path()/L"Floggfy").native();
     std::wstring error;
@@ -666,6 +672,8 @@ int wmain(int argc,wchar_t** argv) {
     assert(ReadPlaylistDetails(options.root,legacy_uri,persisted,error)&&!persisted.saved);
     Write(legacy_export,legacy_bytes);fs::remove(legacy_export);
     RunTargetedPlaylistTrackTests(root);
+    RunPlaylistExportReviewTests(root);
+    RunPlaylistStoreReviewTests(root);
     RunPlaylistDetailsControllerTests();
     std::puts("PASS: complete playlist assembly, first-run export, Soggfy lookup, and concurrent rebuild protection");
     return 0;
