@@ -15,7 +15,7 @@ static void RunPlaylistStoreOrderReviewTest(const fs::path& parent) {
     assert(WritePlaylistExport(saved,options,result,error));const auto bytes=Read(result.path);
     auto live=saved;live.name=L"Live name";live.tracks={last,first};
     assert(UpdatePlaylistDetails(live,options,detail,error));
-    assert(detail.saved&&detail.name==L"Live name"&&detail.total==4&&detail.local==2);
+    assert(detail.saved&&detail.name==L"Live name"&&detail.total==2&&detail.local==2);
     assert(Read(result.path)==bytes);
     {
         PlaylistDatabase database;std::vector<PlaylistStoredEntry> entries;
@@ -79,9 +79,182 @@ static void RunPlaylistStoreCacheReviewTest(const fs::path& parent) {
     assert(database.RefreshCounts(root,nullptr,nullptr));
 }
 
+// Live details change independently of the explicit export's frozen order.
+static void RunPlaylistStoreLiveMembershipReviewTest(const fs::path& parent) {
+    const auto root=parent/L"Live versus frozen membership";fs::create_directories(root);
+    const auto a="spotify:track:"+std::string(22,'G'),b="spotify:track:"+std::string(22,'H');
+    Catalog first;first.spotify_uri=a;Catalog second;second.spotify_uri=b;
+    PlaylistSnapshot snapshot;snapshot.uri="spotify:playlist:"+std::string(22,'G');snapshot.name=L"Live";
+    snapshot.tracks={first,second,first,second};snapshot.unavailable.insert(2);
+    PlaylistDatabase database;PlaylistDetails detail;assert(database.Open(root)&&database.Begin());
+    assert(database.Store(snapshot,{{},{},{},{}},(root/L"frozen.m3u8").native(),"2020-01-02T03:04:05Z")&&database.Commit());
+    snapshot.tracks={second,first};snapshot.unavailable={1};
+    assert(database.Begin()&&database.Store(snapshot,{{},{}})&&database.Commit());
+    assert(database.Read(snapshot.uri,detail,false)&&detail.total==2&&detail.local==0&&detail.unavailable==1);
+    std::vector<PlaylistStoredEntry> entries;assert(database.ReadEntries(snapshot.uri,entries));
+    assert(entries.size()==4&&entries[0].uri==a&&entries[1].uri==b&&entries[2].unavailable&&entries[3].uri==b);
+    auto cached=snapshot;cached.uri="spotify:playlist:"+std::string(22,'H');cached.tracks={second};cached.unavailable.clear();
+    assert(database.Begin()&&database.Store(cached,{{}})&&database.Commit());
+    std::vector<std::string> memberships;assert(database.PlaylistsContaining(b,memberships));
+    assert(memberships.size()==2);
+    assert(database.Begin()&&database.UpdateLiveTrackPath(b,root/L"arrived.ogg")&&database.Commit());
+    assert(database.Read(cached.uri,detail)&&!detail.saved&&detail.total==1&&detail.local==1);
+    assert(database.Begin()&&database.UpdateTrackPath(snapshot.uri,b,root/L"arrived.ogg")&&database.Commit());
+    assert(database.Read(snapshot.uri,detail,false)&&detail.total==2&&detail.local==1&&detail.unavailable==1);
+}
+
+// A real sharing violation must not discard the only path to unindexed media.
+static void RunPlaylistStoreLockedPathReviewTest(const fs::path& parent) {
+    const auto before=indexed_root;
+    const auto root=parent/L"Locked unindexed episode";fs::create_directories(root);indexed_root=root;
+    const auto uri="spotify:episode:"+std::string(22,'K');const auto audio=root/L"episode.ogg";
+    Ogg(audio,uri);
+    Catalog track;track.spotify_uri=uri;
+    PlaylistSnapshot snapshot;snapshot.uri="spotify:playlist:"+std::string(22,'K');snapshot.name=L"Locked";snapshot.tracks={track};
+    {
+        PlaylistDatabase database;assert(database.Open(root)&&database.Begin());
+        assert(database.Store(snapshot,{audio},(root/L"frozen.m3u8").native(),"2020-01-02T03:04:05Z")&&database.Commit());
+        assert(database.Exec("DELETE FROM marked_files"));
+    }
+    const auto lock=CreateFileW(WindowsPath(audio.native()).c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    assert(lock!=INVALID_HANDLE_VALUE);
+    {PlaylistDatabase database;PlaylistDetails detail;assert(database.Open(root)&&database.RefreshCounts(root,nullptr,nullptr));
+        assert(database.Read(snapshot.uri,detail,false)&&detail.local==1);}
+    CloseHandle(lock);
+    {
+        PlaylistDatabase database;PlaylistDetails detail;
+        assert(database.Open(root)&&database.RefreshCounts(root,nullptr,nullptr));
+        assert(database.Read(snapshot.uri,detail,false)&&detail.local==1);
+        const auto db_path=MarkedCatalogPath(current_settings.data_root,root.native());
+        auto raw=sqlite::Open(db_path.u8string(),SQLITE_OPEN_READONLY,"win32-longpath");assert(raw);
+        auto query=sqlite::Prepare(raw,"SELECT local_path FROM playlist_export_entries WHERE playlist_uri=?");assert(query);
+        sqlite::Execution row(query);assert(row.BindText(1,snapshot.uri)&&row.Step()==SQLITE_ROW&&fs::u8path(row.Text(0))==audio);
+    }
+    // A readable identity mismatch is confirmed absence for this membership.
+    Ogg(audio,"spotify:episode:"+std::string(22,'M'));
+    {PlaylistDatabase database;PlaylistDetails detail;assert(database.Open(root)&&database.RefreshCounts(root,nullptr,nullptr));
+        assert(database.Read(snapshot.uri,detail,false)&&detail.local==0);}
+    const auto paths_empty=[&] {
+        const auto db_path=MarkedCatalogPath(current_settings.data_root,root.native());
+        auto raw=sqlite::Open(db_path.u8string(),SQLITE_OPEN_READONLY,"win32-longpath");assert(raw);
+        auto query=sqlite::Prepare(raw,"SELECT local_path FROM playlist_entries UNION ALL SELECT local_path FROM playlist_export_entries");assert(query);
+        sqlite::Execution rows(query);assert(rows.Step()==SQLITE_ROW&&rows.Text(0).empty());
+        assert(rows.Step()==SQLITE_ROW&&rows.Text(0).empty());assert(rows.Step()==SQLITE_DONE);
+    };
+    paths_empty();
+    Ogg(audio,uri);
+    {PlaylistDatabase database;assert(database.Open(root)&&database.Begin());
+        assert(database.UpdateTrackPath(snapshot.uri,uri,audio)&&database.Commit());}
+    fs::remove(audio);
+    {PlaylistDatabase database;PlaylistDetails detail;assert(database.Open(root)&&database.RefreshCounts(root,nullptr,nullptr));
+        assert(database.Read(snapshot.uri,detail,false)&&detail.local==0);}
+    paths_empty();
+    indexed_root=before;
+}
+
+// Upgrade a 75a87ad database once; reopening must never backfill deleted exports.
+static void RunPlaylistStoreMigrationReviewTest(const fs::path& parent) {
+    const auto root=parent/L"Existing playlist schema";fs::create_directories(root);
+    const auto db_path=MarkedCatalogPath(current_settings.data_root,root.native());fs::create_directories(db_path.parent_path());
+    {
+        auto raw=sqlite::Open(db_path.u8string(),SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE,"win32-longpath");assert(raw);
+        assert(sqlite3_exec(raw.get(),"CREATE TABLE playlist_details(uri TEXT PRIMARY KEY,name TEXT NOT NULL,path TEXT NOT NULL DEFAULT '',saved_utc TEXT NOT NULL DEFAULT '',total INTEGER NOT NULL,local INTEGER NOT NULL);"
+            "CREATE TABLE playlist_entries(playlist_uri TEXT NOT NULL,position INTEGER NOT NULL,media_uri TEXT NOT NULL,local_path TEXT NOT NULL,unavailable INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(playlist_uri,position));"
+            "INSERT INTO playlist_details VALUES('saved','Saved','frozen.m3u8','2020-01-02T03:04:05Z',3,1),('cached','Cached','','',1,0);"
+            "INSERT INTO playlist_entries VALUES('saved',0,'first','first.ogg',0),('saved',1,'last','',1),('saved',2,'first','',0),('cached',0,'cached-track','',1);"
+            "CREATE INDEX playlist_export_entries_media ON playlist_entries(media_uri);",nullptr,nullptr,nullptr)==SQLITE_OK);
+    }
+    // Fail after CREATE TABLE but before copying; the transaction must remove
+    // its migration marker so the next successful open can seed every row.
+    {PlaylistDatabase database;assert(!database.Open(root));}
+    {
+        auto raw=sqlite::Open(db_path.u8string(),SQLITE_OPEN_READWRITE,"win32-longpath");assert(raw);
+        auto query=sqlite::Prepare(raw,"SELECT count(*) FROM sqlite_master WHERE name='playlist_export_entries'");assert(query);
+        {sqlite::Execution row(query);assert(row.Step()==SQLITE_ROW&&row.Integer(0)==0);}
+        assert(sqlite3_exec(raw.get(),"DROP INDEX playlist_export_entries_media",nullptr,nullptr,nullptr)==SQLITE_OK);
+    }
+    {
+        PlaylistDatabase database;PlaylistDetails detail;std::vector<PlaylistStoredEntry> entries;
+        assert(database.Open(root)&&database.ReadEntries("saved",entries));
+        assert(entries.size()==3&&entries[0].uri=="first"&&entries[1].uri=="last"&&entries[1].unavailable&&entries[2].uri=="first");
+        assert(database.Read("saved",detail,false)&&detail.total==3&&detail.local==1&&detail.unavailable==1&&detail.saved_utc==L"2020-01-02T03:04:05Z");
+        std::vector<PlaylistStoredEntry> cached_entries;assert(database.ReadEntries("cached",cached_entries)&&cached_entries.empty());
+        assert(database.Read("cached",detail,false)&&detail.total==1&&detail.local==0&&detail.unavailable==1&&!detail.saved);
+        assert(database.Exec("DELETE FROM playlist_export_entries WHERE playlist_uri='saved' AND position=1"));
+    }
+    {
+        PlaylistDatabase database;std::vector<PlaylistStoredEntry> entries;assert(database.Open(root)&&database.ReadEntries("saved",entries));
+        assert(entries.size()==2&&entries[0].uri=="first"&&entries[1].uri=="first");
+    }
+}
+
+// A normal details read must not take the Saved worker's write reservation.
+static void RunPlaylistStoreConcurrentOpenReviewTest(const fs::path& parent) {
+    const auto root=parent/L"Read while Saved writes";fs::create_directories(root);
+    PlaylistDatabase writer;assert(writer.Open(root));
+    PlaylistSnapshot snapshot;snapshot.uri="spotify:playlist:"+std::string(22,'R');snapshot.name=L"Committed";
+    assert(writer.Begin()&&writer.Store(snapshot,{})&&writer.Commit()&&writer.Begin());
+    PlaylistDatabase reader;PlaylistDetails detail;assert(reader.Open(root)&&reader.Read(snapshot.uri,detail));
+    assert(detail.name==L"Committed");
+}
+
+// Background playback refreshes must preserve the only known noncanonical
+// path when a real exclusive audio handle prevents metadata lookup.
+static void RunPlaylistStoreBackgroundPathReviewTest(const fs::path& parent) {
+    const auto before=indexed_root;
+    const auto root=parent/L"Background locked episode";fs::create_directories(root);indexed_root=root;
+    const auto a="spotify:episode:"+std::string(22,'U'),b="spotify:episode:"+std::string(22,'W');
+    const auto audio=root/L"Archive"/L"noncanonical.ogg";Ogg(audio,a);
+    Catalog first;first.spotify_uri=a;first.title=L"Expected episode";
+    Catalog removed;removed.spotify_uri=b;removed.title=L"Removed episode";
+    PlaylistSnapshot snapshot;snapshot.uri="spotify:playlist:"+std::string(22,'U');snapshot.name=L"Background";snapshot.tracks={first,removed};
+    const auto seed=[&](bool frozen) {
+        PlaylistDatabase database;assert(database.Open(root)&&database.Begin());
+        assert(database.Store(snapshot,{audio,{}},frozen?(root/L"frozen.m3u8").native():std::wstring{})&&database.Commit());
+        assert(database.Exec("DELETE FROM marked_files"));
+    };
+    seed(false);
+    PlaylistExportOptions options;options.root=root.native();PlaylistDetails detail;std::wstring error;
+    const auto lock=CreateFileW(WindowsPath(audio.native()).c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    assert(lock!=INVALID_HANDLE_VALUE);
+    auto live=snapshot;live.tracks={first};
+    assert(UpdatePlaylistDetails(live,options,detail,error)&&detail.total==1&&detail.local==1);
+    // Register an export snapshot too, then remove the live membership.
+    seed(true);
+    // Removing a URI updates live membership even while its old path is locked.
+    live.tracks.clear();assert(UpdatePlaylistDetails(live,options,detail,error)&&detail.total==0&&detail.local==0);
+    // Frozen membership is also a recovery source if this URI reappears live.
+    live.tracks={first};assert(UpdatePlaylistDetails(live,options,detail,error)&&detail.total==1&&detail.local==1);
+    CloseHandle(lock);
+    {PlaylistDatabase database;assert(database.Open(root)&&database.RefreshCounts(root,nullptr,nullptr));
+        assert(database.Read(live.uri,detail,false)&&detail.total==1&&detail.local==1);}
+    const auto live_membership=[&] {
+        const auto db_path=MarkedCatalogPath(current_settings.data_root,root.native());
+        auto database=sqlite::Open(db_path.u8string(),SQLITE_OPEN_READONLY,"win32-longpath");assert(database);
+        auto query=sqlite::Prepare(database,"SELECT media_uri FROM playlist_entries ORDER BY position");assert(query);
+        sqlite::Execution row(query);assert(row.Step()==SQLITE_ROW&&row.Text(0)==a&&row.Step()==SQLITE_DONE);
+    };
+    live_membership();
+    // Readable conflicting identity and confirmed deletion clear the cache.
+    Ogg(audio,b);assert(UpdatePlaylistDetails(live,options,detail,error)&&detail.local==0);
+    Ogg(audio,a);seed(false);fs::remove(audio);
+    assert(UpdatePlaylistDetails(live,options,detail,error)&&detail.total==1&&detail.local==0);
+    // Explicit extraction must keep precisely the caller's rendered paths.
+    Ogg(audio,a);seed(false);
+    {PlaylistDatabase database;assert(database.Open(root)&&database.Begin());
+        assert(database.Store(live,{{}},(root/L"new.m3u8").native())&&database.Commit());
+        assert(database.Read(live.uri,detail,false)&&detail.local==0);}
+    indexed_root=before;
+}
+
 static void RunPlaylistStoreReviewTests(const fs::path& root) {
     RunPlaylistStoreOrderReviewTest(root);
     RunPlaylistStorePathReviewTest(root);
     RunPlaylistStoreCacheReviewTest(root);
+    RunPlaylistStoreLiveMembershipReviewTest(root);
+    RunPlaylistStoreLockedPathReviewTest(root);
+    RunPlaylistStoreMigrationReviewTest(root);
+    RunPlaylistStoreConcurrentOpenReviewTest(root);
+    RunPlaylistStoreBackgroundPathReviewTest(root);
     std::puts("PASS: exported playlist order survives live changes, verified paths persist with counts, and large played caches refresh");
 }

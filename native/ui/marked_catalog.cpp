@@ -39,6 +39,7 @@ struct PendingFile {
     std::optional<Catalog> saved_track;
     ULONGLONG retry_at=0;
     bool warned=false;
+    bool index_pending=true,playlist_pending=false;
 };
 
 struct State {
@@ -368,71 +369,82 @@ void Changed(std::uint64_t epoch, Mutation result) {
     if (state.epoch == epoch) ++state.revision;
 }
 
-std::optional<Row> Refresh(Database& db, CatalogPath& path, const fs::path& relative,
+// Complete without a row includes legitimate exclusions, such as episodes or missing dates.
+enum class RefreshStatus { Complete, Retry, Cancelled };
+struct RefreshResult {
+    RefreshStatus status;
+    std::optional<Row> row;
+};
+
+RefreshResult Refresh(Database& db, CatalogPath& path, const fs::path& relative,
                            std::uint64_t epoch, std::uint64_t scan, Row* cached = nullptr,
                            ScanStats* stats = nullptr) {
-    if (!Current(epoch, scan)) return {};
+    if (!Current(epoch, scan)) return {RefreshStatus::Cancelled,{}};
     if (stats) ++stats->scanned;
     Stamp stamp;
     const auto status = path.Check(relative, &stamp);
     if (cached && status == FileStatus::Available && stamp == cached->stamp && ValidMarkedDate(cached->date))
-        return std::move(*cached);
+        return {RefreshStatus::Complete,std::move(*cached)};
 
     auto key = cached ? std::move(cached->path) : relative.u8string();
     const auto record_change = [&](Mutation result, bool removed) {
         Changed(epoch, result);
-        if (!stats) return;
-        if (result == Mutation::Failed) ++stats->errors;
-        else if (removed) ++stats->missing;
-        else ++stats->indexed;
+        if (stats) {
+            if (result == Mutation::Failed) ++stats->errors;
+            else if (removed) ++stats->missing;
+            else ++stats->indexed;
+        }
+        return result==Mutation::Failed ? RefreshStatus::Retry : RefreshStatus::Complete;
     };
     // Prune when a path is observed missing or excluded. Access failures retain its evidence.
-    if (status == FileStatus::Missing && Current(epoch, scan)) record_change(db.Erase(key), true);
+    if (status == FileStatus::Missing) {
+        if (!Current(epoch, scan)) return {RefreshStatus::Cancelled,{}};
+        return {record_change(db.Erase(key),true),{}};
+    }
     if (status == FileStatus::Unavailable && stats) {
         ++stats->errors;
         WarnFile("could not access recording", key);
     }
-    if (status != FileStatus::Available) return {};
+    if (status != FileStatus::Available) return {RefreshStatus::Retry,{}};
 
     MarkedRecording record;
     std::string error;
     if (!ReadMarkedRecording(path.Native(), record, error)) {
         if (stats) ++stats->errors;
         WarnFile("could not read recording metadata", key, error);
-        return {};
+        return {RefreshStatus::Retry,{}};
     }
     if (scan && record.complete && record.owned && ValidSpotifyTrackUri(record.uri) &&
         record.saved_utc.empty() && Current(epoch, scan)) {
         const auto settings = GetSettings();
         if (settings.downloads && settings.metadata && settings.update_existing_metadata) {
-            if (!Current(epoch, scan)) return {};
+            if (!Current(epoch, scan)) return {RefreshStatus::Cancelled,{}};
             const bool backfilled = BackfillMarkedDate(path.Native(), settings.generation);
-            if (!Current(epoch, scan)) return {};
+            if (!Current(epoch, scan)) return {RefreshStatus::Cancelled,{}};
             if (!backfilled || path.Check(relative, &stamp) != FileStatus::Available ||
                 !ReadMarkedRecording(path.Native(), record, error)) {
                 if (stats) ++stats->errors;
                 WarnFile("could not backfill recording date", key, error);
-                return {};
+                return {RefreshStatus::Retry,{}};
             }
         } else {
             WarnFile("recording date is missing and metadata updates are disabled", key);
         }
     }
     Stamp after;
-    if (!Current(epoch, scan)) return {};
+    if (!Current(epoch, scan)) return {RefreshStatus::Cancelled,{}};
     if (path.Check(relative, &after) != FileStatus::Available || !(stamp == after)) {
         if (stats) ++stats->errors;
         WarnFile("recording changed during catalog read", key);
-        return {};
+        return {RefreshStatus::Retry,{}};
     }
     if (!record.complete || !record.owned || !ValidSpotifyTrackUri(record.uri) ||
         !ValidMarkedDate(record.saved_utc)) {
-        record_change(db.Erase(key), true);
-        return {};
+        return {record_change(db.Erase(key),true),{}};
     }
     Row row{std::move(key), std::move(record.uri), std::move(record.saved_utc), stamp};
-    record_change(db.Upsert(row), false);
-    return row;
+    const auto refreshed=record_change(db.Upsert(row),false);
+    return {refreshed,std::move(row)};
 }
 
 struct Scan {
@@ -531,7 +543,8 @@ void AnswerQuery(Database& db, bool available, CatalogPath& path, const Query& q
         }
         for (auto& cached : rows) {
             if (!QueryCurrent(epoch, query.sequence)) return;
-            auto row = Refresh(db, path, fs::u8path(cached.path), epoch, 0, &cached);
+            auto refreshed = Refresh(db, path, fs::u8path(cached.path), epoch, 0, &cached);
+            auto& row=refreshed.row;
             if (!row) continue;
             const auto slot = static_cast<std::size_t>(
                 std::find(query.uris.begin(), query.uris.end(), row->uri) - query.uris.begin());
@@ -639,22 +652,35 @@ DWORD WINAPI Run(void*) {
                 AnswerQuery(db, available, path, *query, epoch);
             } else if (!file.path.empty()) {
                 const auto relative = RelativeTo(root, Normalize(file.path));
-                if(available&&!relative.empty())Refresh(db,path,relative,epoch,0);
-                if(file.saved_track) {
-                    RefreshPermit permit{epoch,0,root.wstring()};std::wstring error;
+                if(relative.empty())continue;
+                if(file.index_pending&&available)
+                    file.index_pending=Refresh(db,path,relative,epoch,0).status==RefreshStatus::Retry;
+                RefreshPermit permit{epoch,0,root.wstring()};
+                Stamp playlist_stamp;
+                // A replaced/deleted publication cannot update a playlist. Access
+                // failures remain pending until the recording can be checked.
+                if(file.playlist_pending&&available&&path.Check(relative,&playlist_stamp)==FileStatus::Missing)
+                    file.playlist_pending=false;
+                if(file.playlist_pending&&available) {
+                    std::wstring error;
                     // Publication carries its own Catalog, including episodes.
-                    // The updater verifies the recording independently of the track-only date index.
-                    const bool refreshed=available&&!relative.empty()&&RefreshSavedPlaylistsForTrack(
+                    // Each operation retains its own retry state: a playlist write
+                    // can succeed after the date index's shorter SQLite timeout.
+                    const bool refreshed=RefreshSavedPlaylistsForTrack(
                         permit.root,file.path,*file.saved_track,error,CanRefresh,&permit);
-                    if(refreshed)InvalidatePlaylistDetails();
-                    if(!refreshed&&CanRefresh(&permit)) {
-                        if(!file.warned)Warn("saved playlist update deferred; will retry");
-                        file.warned=true;file.retry_at=GetTickCount64()+1000;
-                        std::lock_guard<std::mutex> lock(state.mutex);
-                        if(state.epoch==epoch&&std::none_of(state.files.begin(),state.files.end(),[&](const auto& pending){
-                            return pending.path==file.path;
-                        }))state.files.push_back(std::move(file));
+                    if(refreshed) {
+                        file.playlist_pending=false;
+                        InvalidatePlaylistDetails();
                     }
+                }
+                if((file.index_pending||file.playlist_pending)&&CanRefresh(&permit)) {
+                    if(!file.warned)Warn(file.playlist_pending ? "saved playlist update deferred; will retry" :
+                                                               "saved date index update deferred; will retry");
+                    file.warned=true;file.retry_at=GetTickCount64()+1000;
+                    std::lock_guard<std::mutex> lock(state.mutex);
+                    if(state.epoch==epoch&&std::none_of(state.files.begin(),state.files.end(),[&](const auto& pending){
+                        return pending.path==file.path;
+                    }))state.files.push_back(std::move(file));
                 }
             } else if (next_scan && (!available || !scan.Step(db, path, epoch))) {
                 if (!available) ++scan.stats.errors;
@@ -705,11 +731,23 @@ void QueueMarkedFile(const std::wstring& root, const std::wstring& path,const Ca
         if (state.stopped || (!state.enabled&&!saved_track) || state.root != root || !Start(state)) return;
         const auto existing=std::find_if(state.files.begin(),state.files.end(),[&](const auto& pending){return pending.path==path;});
         if(existing!=state.files.end()) {
-            if(saved_track)existing->saved_track=*saved_track;
+            existing->index_pending=true;
+            if(saved_track) {
+                existing->saved_track=*saved_track;
+                existing->playlist_pending=ValidSpotifyMediaUri(saved_track->spotify_uri);
+            }
+            existing->retry_at=0;
+            state.wake.notify_one();
             return;
         }
         if (state.files.size() < kFileQueueLimit) {
-            state.files.push_back({path,saved_track?std::optional<Catalog>(*saved_track):std::nullopt});
+            PendingFile file;
+            file.path=path;
+            if(saved_track) {
+                file.saved_track=*saved_track;
+                file.playlist_pending=ValidSpotifyMediaUri(saved_track->spotify_uri);
+            }
+            state.files.push_back(std::move(file));
             state.wake.notify_one();
             return;
         }

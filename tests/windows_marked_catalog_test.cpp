@@ -28,7 +28,12 @@ std::mutex test_settings_mutex;
 std::wstring TestLibraryRoot(){std::lock_guard<std::mutex> guard(test_settings_mutex);return test_library_root;}
 std::atomic<unsigned> playlist_refreshes{0},saved_playlist_updates{0},episode_updates{0};
 std::atomic<unsigned> deferred_playlist_updates{0};
-std::atomic<unsigned> playlist_invalidations{0};
+std::atomic<unsigned> playlist_invalidations{0},playlist_update_attempts{0},index_write_failures{0};
+std::atomic<bool> playlist_writer{false};
+std::atomic<unsigned> playlist_writer_waits{0};
+int PlaylistWriterBusy(void*,int attempt) {
+    ++playlist_writer_waits;Sleep(10);return attempt<500;
+}
 std::atomic<bool> defer_playlist_update{false};
 void Configure(const std::wstring& root,bool enabled) {
     {std::lock_guard<std::mutex> guard(test_settings_mutex);test_library_root=root;}
@@ -94,7 +99,8 @@ bool RefreshPlaylistExports(const std::wstring& root,PlaylistRefreshResult& resu
 }
 bool RefreshSavedPlaylistsForTrack(const std::wstring& root,const std::wstring& path,const Catalog& track,
                                   std::wstring&,PlaylistExportPermit permit,void* context) {
-    if(!permit||!permit(context))return false;
+    ++playlist_update_attempts;
+    if(!permit||!permit(context)||!ValidSpotifyMediaUri(track.spotify_uri))return false;
     assert(fs::equivalent(fs::path(root),fs::path(TestLibraryRoot()))&&!path.empty()&&
            (track.spotify_uri==uri||track.spotify_uri==episode_uri));
     if(defer_playlist_update)return false;
@@ -102,11 +108,21 @@ bool RefreshSavedPlaylistsForTrack(const std::wstring& root,const std::wstring& 
     // date index accepts only tracks, while saved playlist membership includes episodes.
     MarkedRecording recording;std::string error;
     if(!ReadMarkedRecording(path,recording,error)||!recording.complete||recording.uri!=track.spotify_uri)return false;
+    if(playlist_writer) {
+        sqlite3* writer=nullptr;
+        const auto database=MarkedCatalogPath(test_data_root,root);
+        assert(sqlite3_open(database.u8string().c_str(),&writer)==SQLITE_OK);
+        assert(sqlite3_busy_handler(writer,PlaylistWriterBusy,nullptr)==SQLITE_OK);
+        assert(sqlite3_exec(writer,"BEGIN IMMEDIATE; INSERT INTO playlist_writer_evidence VALUES('updated'); COMMIT",
+                            nullptr,nullptr,nullptr)==SQLITE_OK);
+        assert(sqlite3_close(writer)==SQLITE_OK);
+    }
     if(track.spotify_uri==episode_uri)++episode_updates;
     ++saved_playlist_updates;return true;
 }
 void InvalidatePlaylistDetails(){++playlist_invalidations;}
 void LogEvent(LogKind kind, const char*, const std::string& detail) {
+    if (kind == LogKind::Warning && detail.find("could not change file evidence") != std::string::npos) ++index_write_failures;
     if (kind == LogKind::Warning && detail == "saved playlist update deferred; will retry") ++deferred_playlist_updates;
     if (kind == LogKind::Warning && detail == "could not read saved dates; query can be retried") ++query_failures;
     if (kind == LogKind::Activity && detail == "rebuild started") ++starts;
@@ -130,8 +146,8 @@ bool ReadMarkedRecording(const std::wstring& path, MarkedRecording& record, std:
     std::ifstream in{fs::path(path)};
     if (!std::getline(in, record.saved_utc)) return false;
     std::string replacement_uri;
-    std::getline(in, replacement_uri);
-    record.uri = history::ValidSpotifyMediaUri(replacement_uri) ? replacement_uri : uri;
+    const bool explicit_uri=bool(std::getline(in, replacement_uri));
+    record.uri = explicit_uri&&(replacement_uri.empty()||history::ValidSpotifyMediaUri(replacement_uri)) ? replacement_uri : uri;
     record.complete = record.owned = true;
     return true;
 }
@@ -389,6 +405,58 @@ int main() {
     WaitFor([&] { return saved_playlist_updates.load()==updates_before_read_failure+1&&
                         playlist_invalidations.load()==invalidations_before_read_failure+1; },"unlocked recording update invalidation");
     assert(playlist_refreshes==full_refreshes&&!history::MarkedRebuildRunning());
+
+    // Empty publication URIs and recordings deleted before queue processing
+    // must leave no playlist or index work retrying forever.
+    const auto no_uri_file=disabled_library/L"fallback-no-uri.ogg";
+    Write(no_uri_file,early+"\n");
+    history::MarkedRecording no_uri_record;std::string no_uri_error;
+    assert(history::ReadMarkedRecording(no_uri_file.wstring(),no_uri_record,no_uri_error)&&no_uri_record.uri.empty());
+    history::Catalog no_uri_track;
+    const auto deleted_file=disabled_library/L"replaced-before-processing.ogg";
+    Write(deleted_file,early);
+    assert(fs::remove(deleted_file)&&!fs::exists(deleted_file));
+    const auto attempts_before_no_uri=playlist_update_attempts.load();
+    const auto reads_before_no_uri=reads.load();
+    history::QueueMarkedFile(disabled_library.wstring(),deleted_file.wstring(),&saved_track);
+    history::QueueMarkedFile(disabled_library.wstring(),no_uri_file.wstring(),&no_uri_track);
+    WaitFor([&] { return reads.load()>reads_before_no_uri; },"empty-URI metadata read");
+    std::this_thread::sleep_for(2200ms); // Observe more than two worker retry intervals.
+    assert(playlist_update_attempts==attempts_before_no_uri&&reads==reads_before_no_uri+1);
+
+    // The index has a 100ms busy timeout. A separate playlist connection can
+    // still wait for the same writer, succeed, and leave only index work to retry.
+    const auto write_locked_file=disabled_library/L"writer-locked.ogg";
+    Write(write_locked_file,late);
+    const auto write_locked_db=history::MarkedCatalogPath(test_data_root,disabled_library.wstring());
+    assert(sqlite3_open(write_locked_db.u8string().c_str(),&competing)==SQLITE_OK);
+    assert(sqlite3_exec(competing,"CREATE TABLE playlist_writer_evidence(value TEXT); BEGIN IMMEDIATE",
+                        nullptr,nullptr,nullptr)==SQLITE_OK);
+    const auto failures_before_writer=index_write_failures.load();
+    const auto updates_before_writer=saved_playlist_updates.load();
+    const auto attempts_before_writer=playlist_update_attempts.load();
+    const auto invalidations_before_writer=playlist_invalidations.load();
+    playlist_writer=true;playlist_writer_waits=0;
+    history::QueueMarkedFile(disabled_library.wstring(),write_locked_file.wstring(),&saved_track);
+    WaitFor([] { return playlist_writer_waits.load()>0; },"playlist connection waiting for writer");
+    assert(index_write_failures==failures_before_writer+1);
+    assert(sqlite3_exec(competing,"ROLLBACK",nullptr,nullptr,nullptr)==SQLITE_OK);
+    assert(sqlite3_close(competing)==SQLITE_OK);competing=nullptr;
+    WaitFor([&] { return saved_playlist_updates.load()==updates_before_writer+1&&
+                        playlist_invalidations.load()==invalidations_before_writer+1; },"playlist connection completed after writer release");
+    sqlite3* observer=nullptr;sqlite3_stmt* indexed_recording=nullptr;
+    assert(sqlite3_open_v2(write_locked_db.u8string().c_str(),&observer,SQLITE_OPEN_READONLY,nullptr)==SQLITE_OK);
+    assert(sqlite3_prepare_v2(observer,"SELECT 1 FROM marked_files WHERE path='writer-locked.ogg'",-1,&indexed_recording,nullptr)==SQLITE_OK);
+    const auto indexed=[&] {
+        const auto status=sqlite3_step(indexed_recording);
+        assert(status==SQLITE_ROW||status==SQLITE_DONE);
+        assert(sqlite3_reset(indexed_recording)==SQLITE_OK);return status==SQLITE_ROW;
+    };
+    WaitFor(indexed,"independent index write retry after playlist success");
+    sqlite3_finalize(indexed_recording);assert(sqlite3_close(observer)==SQLITE_OK);
+    playlist_writer=false;
+    assert(playlist_update_attempts==attempts_before_writer+1&&saved_playlist_updates==updates_before_writer+1&&
+           playlist_invalidations==invalidations_before_writer+1);
 
     // Settings retain the user's trailing slash; worker paths are normalized.
     // Both rebuild publication and deferred targeted updates need the same permit.

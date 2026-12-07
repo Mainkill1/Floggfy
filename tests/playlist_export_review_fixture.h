@@ -1,4 +1,118 @@
 #pragma once
+#include <cstring>
+
+static void (*playlist_commit_hook)(void*)=nullptr;
+static void* playlist_commit_context=nullptr;
+static void (*playlist_begin_hook)(void*)=nullptr;
+static void* playlist_begin_context=nullptr;
+static int PlaylistReviewTrace(unsigned event,void*,void* statement,void*) {
+    if(event==SQLITE_TRACE_STMT&&playlist_begin_hook&&
+       std::strcmp(sqlite3_sql(static_cast<sqlite3_stmt*>(statement)),"BEGIN IMMEDIATE")==0) {
+        const auto hook=playlist_begin_hook;playlist_begin_hook=nullptr;hook(playlist_begin_context);
+    }
+    if(event==SQLITE_TRACE_PROFILE&&playlist_commit_hook&&
+       std::strcmp(sqlite3_sql(static_cast<sqlite3_stmt*>(statement)),"COMMIT")==0) {
+        const auto hook=playlist_commit_hook;playlist_commit_hook=nullptr;hook(playlist_commit_context);
+    }
+    return 0;
+}
+static int PlaylistReviewExtension(sqlite3* database,char**,const sqlite3_api_routines*) {
+    return sqlite3_trace_v2(database,SQLITE_TRACE_PROFILE|SQLITE_TRACE_STMT,PlaylistReviewTrace,nullptr);
+}
+
+static void RunPlaylistLiveRegistrationTest(const fs::path& parent) {
+    const auto before=indexed_root;
+    const auto root=parent/L"First live registration";fs::create_directories(root);indexed_root=root;
+    PlaylistExportOptions options;options.root=root.native();options.layout=MusicLayout::Flat;
+    Catalog track;track.spotify_uri="spotify:track:"+std::string(22,'S');track.title=L"First";
+    const auto template_path=root/L"Template.flac";Flac(template_path,track.spotify_uri);
+    const auto bytes=Read(template_path);fs::remove(template_path);
+    {PlaylistDatabase init;assert(init.Open(root));}
+    struct Save {PlaylistExportOptions options;Catalog track;fs::path path;std::string bytes;bool notified=false;};
+    Save save{options,track,root/L"First.flac",bytes,false};
+    playlist_begin_context=&save;
+    playlist_begin_hook=[](void* value) {
+        auto& save=*static_cast<Save*>(value);Write(save.path,save.bytes);std::wstring error;
+        save.notified=RefreshSavedPlaylistsForTrack(save.options.root,save.path.native(),save.track,error);
+    };
+    const auto extension=PlaylistReviewExtension;void (*entry)()=nullptr;
+    static_assert(sizeof(entry)==sizeof(extension));std::memcpy(&entry,&extension,sizeof(entry));
+    assert(sqlite3_auto_extension(entry)==SQLITE_OK);
+    PlaylistSnapshot snapshot;snapshot.uri="spotify:playlist:"+std::string(22,'S');snapshot.name=L"First live";snapshot.tracks={track};
+    PlaylistDetails detail;std::wstring error;
+    const bool updated=UpdatePlaylistDetails(snapshot,options,detail,error);
+    assert(sqlite3_cancel_auto_extension(entry));
+    assert(updated&&save.notified&&!playlist_begin_hook&&detail.total==1&&detail.local==1&&!detail.saved);
+    indexed_root=before;
+}
+
+static void RunPlaylistLiveSaveTest(const fs::path& parent) {
+    const auto before=indexed_root;
+    const auto root=parent/L"Live save details";fs::create_directories(root);indexed_root=root;
+    PlaylistExportOptions options;options.root=root.native();
+    Catalog first;first.spotify_uri="spotify:track:"+std::string(22,'Q');first.title=L"First";
+    Catalog second;second.spotify_uri="spotify:track:"+std::string(22,'R');second.title=L"Second";
+    PlaylistSnapshot snapshot;snapshot.uri="spotify:playlist:"+std::string(22,'Q');snapshot.name=L"Playing";snapshot.tracks={first};
+    PlaylistDetails detail;std::wstring error;
+    assert(UpdatePlaylistDetails(snapshot,options,detail,error)&&detail.local==0&&!detail.saved);
+    const auto audio=root/L"First.flac";Flac(audio,first.spotify_uri);
+    assert(RefreshSavedPlaylistsForTrack(options.root,audio.native(),first,error));
+    assert(ReadPlaylistDetails(options.root,snapshot.uri,detail,error)&&detail.local==1&&!detail.saved);
+    assert(!fs::exists(root/L"PlayLists"));
+    snapshot.tracks.push_back(second);PlaylistExportResult result;
+    assert(WritePlaylistExport(snapshot,options,result,error)&&result.local==1&&result.missing==1);
+    const auto bytes=Read(result.path);const auto second_audio=root/L"Second.flac";Flac(second_audio,second.spotify_uri);
+    const auto lock=CreateFileW(WindowsPath(result.path).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    assert(lock!=INVALID_HANDLE_VALUE);
+    assert(!RefreshSavedPlaylistsForTrack(options.root,second_audio.native(),second,error));
+    assert(ReadPlaylistDetails(options.root,snapshot.uri,detail,error)&&detail.local==2&&Read(result.path)==bytes);
+    CloseHandle(lock);
+    // Live counts can commit while the frozen snapshot remains tied to its file.
+    {
+        auto raw=sqlite::Open(MarkedCatalogPath(current_settings.data_root,root.native()).u8string(),SQLITE_OPEN_READONLY,"win32-longpath");assert(raw);
+        auto query=sqlite::Prepare(raw,"SELECT local_path FROM playlist_export_entries WHERE position=1");assert(query);
+        sqlite::Execution row(query);assert(row.Step()==SQLITE_ROW&&row.Text(0).empty());
+    }
+    assert(RefreshSavedPlaylistsForTrack(options.root,second_audio.native(),second,error));
+    assert(Read(result.path).find("#FLOGGFY-URI:"+second.spotify_uri)!=std::string::npos);
+    indexed_root=before;
+}
+
+static void RunPlaylistRebuildOwnershipTest(const fs::path& parent) {
+    const auto before=indexed_root;
+    const auto root=parent/L"Rebuild ownership";fs::create_directories(root);indexed_root=root;
+    PlaylistExportOptions options;options.root=root.native();
+    const auto a="spotify:track:"+std::string(22,'A'),b="spotify:track:"+std::string(22,'B');
+    Catalog first;first.spotify_uri=a;first.title=L"First";
+    Catalog second;second.spotify_uri=b;second.title=L"Second";
+    Flac(root/L"First.flac",a);Flac(root/L"Second.flac",b);
+    PlaylistSnapshot old;old.uri="spotify:playlist:"+std::string(22,'A');old.name=L"Mix";old.tracks={first};
+    auto next=old;next.uri="spotify:playlist:"+std::string(22,'B');next.tracks={second};
+    PlaylistExportResult initial;PlaylistDetails details;std::wstring error;
+    assert(WritePlaylistExport(old,options,initial,error));
+    struct ConcurrentExport {PlaylistSnapshot snapshot;PlaylistExportOptions options;bool saved=false;std::string bytes;};
+    ConcurrentExport update{next,options,false,{}};
+    playlist_commit_context=&update;
+    playlist_commit_hook=[](void* value) {
+        auto& update=*static_cast<ConcurrentExport*>(value);
+        PlaylistExportResult result;std::wstring error;
+        update.saved=WritePlaylistExport(update.snapshot,update.options,result,error);
+        if(update.saved)update.bytes=Read(result.path);
+    };
+    // The profile callback runs after a DB commit releases its write lock,
+    // between the rebuild's cached file read and its registration transaction.
+    const auto extension=PlaylistReviewExtension;
+    void (*entry)()=nullptr;
+    static_assert(sizeof(entry)==sizeof(extension));std::memcpy(&entry,&extension,sizeof(entry));
+    assert(sqlite3_auto_extension(entry)==SQLITE_OK);
+    PlaylistRefreshResult result;
+    const bool rebuilt=RefreshPlaylistExports(options.root,result,error);
+    assert(sqlite3_cancel_auto_extension(entry));
+    assert(update.saved&&!playlist_commit_hook&&rebuilt&&Read(initial.path)==update.bytes);
+    assert(ReadPlaylistDetails(options.root,next.uri,details,error)&&details.saved&&details.path==initial.path);
+    assert(ReadPlaylistDetails(options.root,old.uri,details,error)&&!details.saved);
+    indexed_root=before;
+}
 
 static void RunPlaylistExportReviewTests(const fs::path& parent) {
     const auto previous_root=indexed_root;
@@ -19,8 +133,9 @@ static void RunPlaylistExportReviewTests(const fs::path& parent) {
         // A shared reader allows BEGIN IMMEDIATE and row writes, then blocks COMMIT.
         auto reader=sqlite::Open(db_path.u8string(),SQLITE_OPEN_READONLY,"win32-longpath");assert(reader);
         assert(sqlite3_exec(reader.get(),"BEGIN;SELECT * FROM playlist_details",nullptr,nullptr,nullptr)==SQLITE_OK);
+        const auto publications=playlist_publications;
         assert(!WritePlaylistExport(replacement,options,result,error));
-        assert(Read(path)==original);
+        assert(playlist_publications>publications&&Read(path)==original);
         assert(sqlite3_exec(reader.get(),"ROLLBACK",nullptr,nullptr,nullptr)==SQLITE_OK);
     }
     assert(ReadPlaylistDetails(options.root,snapshot.uri,details,error)&&details.saved&&details.local==1);
@@ -75,5 +190,8 @@ static void RunPlaylistExportReviewTests(const fs::path& parent) {
     assert(RefreshPlaylistExports(options.root,refresh,error));
     assert(ReadPlaylistDetails(options.root,legacy.uri,details,error)&&details.saved&&details.path==legacy_path.native());
     assert(details.total==1&&details.local==1);
+    RunPlaylistRebuildOwnershipTest(parent);
+    RunPlaylistLiveSaveTest(parent);
+    RunPlaylistLiveRegistrationTest(parent);
     indexed_root=previous_root;
 }

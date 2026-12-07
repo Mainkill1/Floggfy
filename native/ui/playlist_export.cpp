@@ -78,16 +78,6 @@ bool MatchesPlaylistFile(const fs::path& path,const Catalog& track,bool require_
     return !require_identity;
 }
 
-bool Scan(const fs::path& root,const std::unordered_set<std::string>& wanted,
-          std::unordered_map<std::string,fs::path>& found,std::wstring& error,
-          PlaylistExportPermit permit=nullptr,void* context=nullptr) {
-    PlaylistDatabase db;
-    if(!db.Open(root)||!db.Lookup(root,wanted,found,permit,context)) {
-        error=L"The Saved database could not be read, or the save location changed. Rebuild the Saved database and try again.";
-        return false;
-    }
-    return true;
-}
 fs::path LocalPath(const Catalog& source,const PlaylistExportOptions& options,
                    const std::unordered_map<std::string,fs::path>& found) {
     const auto match=found.find(source.spotify_uri);
@@ -102,6 +92,21 @@ fs::path LocalPath(const Catalog& source,const PlaylistExportOptions& options,
             if(MatchesPlaylistFile(alias,item,true))return alias;
     }
     return {};
+}
+fs::path VerifiedPlaylistAudio(const fs::path& root,const std::wstring& path,const Catalog& track) {
+    const auto audio=fs::path(path).lexically_normal();
+    const auto relative=audio.lexically_relative(root);
+    if(!audio.is_absolute()||relative.empty()||relative.has_root_path())throw std::runtime_error("invalid audio path");
+    auto ancestor=root;
+    for(const auto& part:relative) {
+        if(part==L".."||part==L"."||part.native().find(L':')!=std::wstring::npos)throw std::runtime_error("invalid audio path");
+        ancestor/=part;
+        if(ancestor!=audio&&!PlainDirectory(ancestor))throw std::runtime_error("invalid audio directory");
+    }
+    MarkedRecording recording;std::string reason;
+    if(!PlainFile(audio)||!ReadMarkedRecording(audio.native(),recording,reason)||!recording.complete||recording.uri!=track.spotify_uri)
+        throw std::runtime_error("recording identity unavailable");
+    return audio;
 }
 bool ReadPlaylistBytes(HANDLE file,std::string& text);
 
@@ -238,14 +243,18 @@ bool UpdatePlaylistDetails(const PlaylistSnapshot& snapshot,const PlaylistExport
         std::unordered_set<std::string> wanted;
         for(const auto& track:snapshot.tracks)wanted.insert(track.spotify_uri);
         std::unordered_map<std::string,fs::path> found;
-        if(!Scan(root,wanted,found,error,permit,context))return false;
+        PlaylistDatabase db;
+        // First-time live membership must be visible before an arriving save
+        // notification can finish, just like an explicit extraction.
+        if(!db.Open(root)||!db.Begin()||!db.Lookup(root,wanted,found,permit,context)) {
+            error=L"The Saved database could not be read.";return false;
+        }
         std::vector<fs::path> paths;paths.reserve(snapshot.tracks.size());
         for(const auto& track:snapshot.tracks) {
             if(permit&&!permit(context))return false;
             paths.push_back(LocalPath(track,options,found));
         }
-        PlaylistDatabase db;
-        if(!db.Open(root)||!db.Begin()||!db.Store(snapshot,paths)||(permit&&!permit(context))||!db.Commit()||!db.Read(snapshot.uri,details)) {
+        if(!db.Store(snapshot,paths)||(permit&&!permit(context))||!db.Commit()||!db.Read(snapshot.uri,details)) {
             error=L"The playlist details could not be saved.";return false;
         }
         return true;
@@ -336,18 +345,7 @@ static bool UpdateSavedPlaylistTrack(const std::wstring& library,const std::stri
         if(!database.ReadEntries(playlist_uri,entries))throw std::runtime_error("cannot read playlist order");
         if(std::none_of(entries.begin(),entries.end(),[&](const auto& entry){return entry.uri==track.spotify_uri;})){details={};return true;}
         if(permit&&!permit(context))throw std::runtime_error("save location changed");
-        const auto audio=fs::path(audio_path).lexically_normal();
-        const auto relative_audio=audio.lexically_relative(root);
-        if(!audio.is_absolute()||relative_audio.empty()||relative_audio.has_root_path())throw std::runtime_error("invalid audio path");
-        auto ancestor=root;
-        for(const auto& part:relative_audio) {
-            if(part==L".."||part==L"."||part.native().find(L':')!=std::wstring::npos)throw std::runtime_error("invalid audio path");
-            ancestor/=part;
-            if(ancestor!=audio&&!PlainDirectory(ancestor))throw std::runtime_error("invalid audio directory");
-        }
-        MarkedRecording recording;std::string reason;
-        if(!PlainFile(audio)||!ReadMarkedRecording(audio.native(),recording,reason)||!recording.complete||recording.uri!=track.spotify_uri)
-            throw std::runtime_error("recording identity unavailable");
+        const auto audio=VerifiedPlaylistAudio(root,audio_path,track);
         RefreshFile file;
         if(!ReadRefreshFile(path,file)||file.uri!=playlist_uri)throw std::runtime_error("playlist identity changed");
         const bool include_unavailable=file.include_unavailable<0?GetSettings().playlist_include_unavailable:file.include_unavailable!=0;
@@ -417,8 +415,11 @@ bool RefreshSavedPlaylistsForTrack(const std::wstring& library,const std::wstrin
         PlaylistDatabase database;std::vector<std::string> playlists;
         // Wait for an in-flight export to register its membership before reading.
         // Release this barrier before each update opens its own transaction.
-        if(!database.Open(root)||!database.Begin()||!database.PlaylistsContaining(track.spotify_uri,playlists)||!database.Commit())
+        if(!database.Open(root)||!database.Begin()||!database.PlaylistsContaining(track.spotify_uri,playlists))
             throw std::runtime_error("cannot read playlist memberships");
+        if(!playlists.empty()&&!database.UpdateLiveTrackPath(track.spotify_uri,VerifiedPlaylistAudio(root,audio_path,track)))
+            throw std::runtime_error("cannot update live playlist counts");
+        if((permit&&!permit(context))||!database.Commit())throw std::runtime_error("cannot commit playlist counts");
         bool success=true;
         for(const auto& uri:playlists) {
             if(permit&&!permit(context))throw std::runtime_error("save location changed");
@@ -471,7 +472,11 @@ bool RefreshPlaylistExports(const std::wstring& library,PlaylistRefreshResult& r
         }
         // Older generated files carry enough ordered URI evidence to seed
         // their details when no persisted Spotify snapshot is available.
-        for(const auto& file:files) {
+        for(auto& file:files) {
+            // The file was read before this transaction. Another extraction may
+            // have replaced it and registered a new owner while we waited.
+            RefreshFile current;
+            if(!ReadRefreshFile(file.path,current)||current.text!=file.text) {file.paths.clear();continue;}
             PlaylistDetails existing;
             if(database.Read(file.uri,existing)&&existing.saved)continue;
             PlaylistSnapshot snapshot;snapshot.uri=file.uri;

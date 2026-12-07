@@ -21,10 +21,13 @@ public:
     bool Read(const std::string& uri,PlaylistDetails& detail,bool validate_saved=true);
     bool PlaylistsContaining(const std::string& media_uri,std::vector<std::string>& playlists);
     bool ReadEntries(const std::string& uri,std::vector<PlaylistStoredEntry>& entries);
+    // Update current cached membership even when no M3U8 has been exported.
+    // Caller owns the transaction and validates the arriving recording.
+    bool UpdateLiveTrackPath(const std::string& media_uri,const std::filesystem::path& audio_path);
     bool UpdateTrackPath(const std::string& playlist_uri,const std::string& media_uri,
                          const std::filesystem::path& audio_path);
-    // A live snapshot updates the name of an exported playlist; replacing its
-    // saved membership/order requires the path from an explicit extraction.
+    // Live details/counts always follow the latest snapshot; replacing frozen
+    // export membership/order requires the path from an explicit extraction.
     bool Store(const PlaylistSnapshot& snapshot,const std::vector<std::filesystem::path>& paths,
                const std::wstring& saved_path={},const std::string& date={});
     bool RefreshCounts(const std::filesystem::path& root,PlaylistExportPermit permit,void* context);

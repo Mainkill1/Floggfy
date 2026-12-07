@@ -26,6 +26,7 @@ namespace fs=std::filesystem;
 static fs::path racing_path;
 static const std::string racing_text="#EXTM3U\r\n#USER-EDIT:after validation\r\n";
 static bool racing_write=false;
+static unsigned playlist_publications=0;
 static void (*playlist_stage_hook)(void*)=nullptr;
 static void* playlist_stage_context=nullptr;
 static void Write(const fs::path& path,const std::string& text);
@@ -40,10 +41,11 @@ static HANDLE WINAPI InterceptCreate(LPCWSTR path,DWORD access,DWORD sharing,LPS
 }
 static BOOL WINAPI InterceptFileInfo(HANDLE file,FILE_INFO_BY_HANDLE_CLASS kind,LPVOID info,DWORD bytes) {
     const auto ok=SetFileInformationByHandle(file,kind,info,bytes);
-    if(ok&&kind==FileRenameInfo&&!racing_path.empty()) {
+    if(ok&&kind==FileRenameInfo) {
         const auto* rename=static_cast<FILE_RENAME_INFO*>(info);
         const std::wstring_view destination(rename->FileName,rename->FileNameLength/sizeof(wchar_t));
-        if(destination.size()>=9&&destination.substr(destination.size()-9)==L".previous") {
+        if(destination.size()>=5&&destination.substr(destination.size()-5)==L".m3u8")++playlist_publications;
+        if(!racing_path.empty()&&destination.size()>=9&&destination.substr(destination.size()-9)==L".previous") {
             Write(racing_path,racing_text);
             racing_write=true;
         }
