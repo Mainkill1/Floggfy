@@ -2,6 +2,7 @@
 #include "windows_handle.h"
 #include "async_log.h"
 #include "history_settings.h"
+#include "runtime_paths.h"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -129,8 +130,18 @@ static void WriteBatch(const Record* records,size_t count,LogLane lane) noexcept
   const bool diagnostics=lane!=LogLane::Activity;
   std::string batch;batch.reserve(count*1100);
   for(size_t i=0;i<count;++i)batch+=FormatLogRecord(records[i],diagnostics);
-  if(batch.empty()||!EnsureDirectory(settings.data_root))return;
-  WriteCappedLog(settings.data_root+LaneFile(lane),batch);
+  if(batch.empty())return;
+  const auto directory=LogDirectory(settings);
+  static bool storage_warning=false;
+  if(EnsureDirectory(directory)&&WriteCappedLog(directory+LaneFile(lane),batch)) {storage_warning=false;return;}
+  if(directory!=settings.data_root&&EnsureDirectory(settings.data_root)) {
+   if(!storage_warning) {
+    Record warning;Stamp(warning);CopyText(warning.event,sizeof(warning.event),"warning");
+    CopyText(warning.detail,sizeof(warning.detail),"configured Floggfy storage unavailable; writing logs locally");
+    WriteCappedLog(settings.data_root+L"\\Floggfy.log",FormatLogRecord(warning,false));storage_warning=true;
+   }
+   WriteCappedLog(settings.data_root+LaneFile(lane),batch);
+  }
  }catch(...) {/* Logging failures must not stop capture or either log queue. */}
 }
 static bool Drain(LogQueue& queue,LogLane lane) noexcept {

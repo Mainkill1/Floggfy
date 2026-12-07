@@ -386,6 +386,10 @@ static DWORD WINAPI PersistSettings(LPVOID) {
                 flag(L"TrackNumberInFilename",snapshot.track_number_in_filename);
                 flag(L"ConvertNumberedFilenames",snapshot.convert_numbered_filenames && !snapshot.track_number_in_filename);
                 settings_file::Set(text,L"Save Location",snapshot.save_location);
+                if(!snapshot.floggfy_data_location_invalid)
+                    settings_file::Set(text,L"FloggfyDataLocation",std::to_wstring(snapshot.floggfy_data_location),L"[Storage]");
+                if(!snapshot.floggfy_log_dir_invalid)
+                    settings_file::Set(text,L"FloggfyLogDir",L"\""+snapshot.floggfy_log_dir+L"\"",L"[Storage]");
                 ok=settings_file::Write(ini,text);
             }
         } catch(...) {
@@ -421,6 +425,22 @@ static bool ReadDownloads(const std::wstring& path) {
     const auto legacy=GetPrivateProfileIntW(L"History",L"Enabled",1,path.c_str());
     return GetPrivateProfileIntW(L"To Disk",L"Downloads",legacy,path.c_str())!=0;
 }
+// Keep templates raw for persistence; resolving them performs no filesystem I/O.
+static bool ReadStorageOptions(Settings& target,std::wstring_view text) {
+    const auto location=settings_file::Find(text,L"FloggfyDataLocation",L"[Storage]");
+    unsigned parsed=0;
+    const bool valid=ParseUnsignedSetting(location,0,2,parsed);
+    target.floggfy_data_location=valid?parsed:0;
+    target.floggfy_data_location_invalid=location.present&&!valid;
+    const auto directory=settings_file::Find(text,L"FloggfyLogDir",L"[Storage]");
+    if(directory.present) {
+        target.floggfy_log_dir=std::wstring(directory.value);
+        const auto& raw=target.floggfy_log_dir;
+        target.floggfy_log_dir_invalid=directory.duplicate||raw.size()<2||raw.front()!=L'"'||raw.back()!=L'"';
+        if(!target.floggfy_log_dir_invalid)target.floggfy_log_dir=raw.substr(1,raw.size()-2);
+    }
+    return !valid||!directory.present;
+}
 void InitSettings(HMODULE proxy) {
     ini=StartupSettingsPath(proxy);
     if(ini.empty())return;
@@ -437,6 +457,7 @@ void InitSettings(HMODULE proxy) {
     settings.flac=GetPrivateProfileIntW(L"To Disk",L"FLAC",1,ini.c_str())!=0;
     bool startup_options_pending=false;
     settings.marked_when_downloaded=ReadCategorizedInt(file,L"MarkedWhenDownloaded",1,&startup_options_pending)!=0;
+    startup_options_pending|=ReadStorageOptions(settings,file.text);
     startup_options_pending|=ReadFilenameOptions(settings,file);
     startup_options_pending|=ReadCaptureSpeed(settings,file);
     startup_options_pending|=ReadEnrichmentFallbacks(settings,file);
@@ -469,6 +490,8 @@ void InitSettings(HMODULE proxy) {
     capture_speed_value=LONG(settings.capture_speed);
     log_level_value=LONG(settings.log_level);networking_enabled=settings.debug_networking;connect_logging_enabled=settings.debug_connect;hook_diagnostics_enabled=settings.debug_hook_diagnostics;
     StartLogger();
+    if(FloggfyDataRoot(settings,settings.root).empty())
+        LogEvent(LogKind::Warning,"warning","Floggfy storage setting is invalid; catalog persistence unavailable and logs remain local until corrected");
     settings_signal=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     persist_done=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     HANDLE thread=settings_signal&&persist_done ? CreateThread(nullptr,0,PersistSettings,nullptr,0,nullptr) : nullptr;
@@ -601,7 +624,7 @@ bool SetCaptureSpeed(unsigned speed) {
 }
 bool SetSaveLocation(const std::wstring& root) {
     if(root.empty() || root.size()>2047 || !(root.size()>2 && (root[1]==L':' || root.rfind(L"\\\\",0)==0))) return false;
-    DWORD attributes=GetFileAttributesW(WindowsPath(root).c_str());
+    const auto attributes=win32::DirectoryAttributes(WindowsPath(root));
     if(attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&FILE_ATTRIBUTE_DIRECTORY)) return false;
     if(attributes==INVALID_FILE_ATTRIBUTES && !win32::PathMissing(GetLastError())) return false;
     auto next_root=root,next_location=root;const bool music=IsMusic(root);

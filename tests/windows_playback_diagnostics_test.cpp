@@ -4,9 +4,17 @@
 #include "../native/media/client_playback.h"
 #include "../native/tooling/retry_schedule.h"
 #include <atomic>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 namespace {
 std::atomic<bool> fail_retry_node{false};
 std::atomic<unsigned> retry_node_failures{0};
+std::atomic<uint64_t> save_fixture_tick{0}, save_fixture_retry_deadline{0};
+std::atomic<unsigned> save_fixture_retry_count{0};
+ULONGLONG FixtureGetTickCount64() {
+    const auto tick=save_fixture_tick.load();
+    return tick?tick:GetTickCount64();
+}
 }
 namespace history {
 template<class Job> class FaultableRetrySchedule {
@@ -15,6 +23,10 @@ public:
     void Push(Job&& job,uint64_t deadline) {
         if(fail_retry_node.exchange(false)) {++retry_node_failures;throw std::bad_alloc();}
         schedule_.Push(std::move(job),deadline);
+        if(save_fixture_tick.load()) {
+            save_fixture_retry_deadline=deadline;
+            ++save_fixture_retry_count;
+        }
     }
     std::optional<Job> PopDue(uint64_t now){return schedule_.PopDue(now);}
     std::optional<uint64_t> NextDeadline() const{return schedule_.NextDeadline();}
@@ -25,7 +37,9 @@ void ReleaseAuditTestPhase();
 #define FLOGGFY_RELEASE_AUDIT_TEST
 #define LogEvent CaptureLogEvent
 #define RetrySchedule FaultableRetrySchedule
+#define GetTickCount64 FixtureGetTickCount64
 #include "../native/media/audio_history.cpp"
+#undef GetTickCount64
 #undef RetrySchedule
 #undef LogEvent
 #include "../native/tooling/history_settings.cpp"
@@ -954,9 +968,15 @@ void LoggingDisabled() {
     assert(diagnostic_lines.empty()&&!playback.known);
     InterlockedExchange(&history::log_level_value,4);
 }
-std::unique_ptr<Capture> CompleteFlacCapture(double born,double finished) {
+std::unique_ptr<Capture> CompleteFlacCapture(double born,double finished,size_t padding=0) {
     auto capture=std::make_unique<Capture>();capture->lossless=true;capture->born=born;capture->finished=finished;
-    const auto bytes=recording_fixture::fixture(1,16);
+    auto bytes=recording_fixture::fixture(1,16);
+    if(padding) {
+        assert(padding<=0xffffff);
+        bytes[4]=0; // STREAMINFO is followed by a last, type-one PADDING block.
+        bytes.insert(bytes.begin()+42,{0x81,uint8_t(padding>>16),uint8_t(padding>>8),uint8_t(padding)});
+        bytes.insert(bytes.begin()+46,padding,0);
+    }
     assert(capture->data.Append(bytes.data(),bytes.size(),bytes.size()+65536));capture->bytes=bytes.size();
     size_t audio=0;assert(ParseFlacMetadata(capture->data,capture->flac,audio)==FlacParse::Valid);
     capture->metadata=true;capture->flac_audio_offset=audio;capture->flac_source.Scan(capture->data,capture->flac,audio);
@@ -2188,6 +2208,199 @@ void IndependentSaveProgress() {
     assert(publishing_reserved.load()==0);
     std::filesystem::remove_all(root);history::settings=prior;
 }
+
+class FlacSaveWorkerFixture {
+    const Settings prior_=history::settings;
+    const HANDLE prior_event_=save_event;
+    HANDLE worker_=nullptr;
+public:
+    const std::filesystem::path root;
+    static constexpr size_t MiB=1024*1024;
+    explicit FlacSaveWorkerFixture(unsigned limit=16):root([] {
+        wchar_t temp[MAX_PATH]{};assert(GetTempPathW(MAX_PATH,temp));
+        return std::filesystem::path(temp)/(L"Floggfy-flac-memory-"+std::to_wstring(GetCurrentProcessId())+
+            L"-"+std::to_wstring(GetTickCount64()));
+    }()) {
+        assert(!workers_running&&!capture_reserved&&!publishing_reserved);
+        diagnostic_lines.clear();
+        history::settings.root=root.wstring();
+        history::settings.save_unmatched=history::settings.downloads=history::settings.flac=true;
+        history::settings.metadata=false;
+        history::settings.capture_epoch=0;
+        history::settings.max_buffered_mib=limit;
+        save_event=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(save_event);
+        save_fixture_retry_count=0;save_fixture_retry_deadline=0;save_fixture_tick=1000;
+    }
+    ~FlacSaveWorkerFixture() {
+        Stop();
+        assert(!publishing_reserved);
+        capture_reserved=0;
+        save_fixture_tick=0;
+        CloseHandle(save_event);save_event=prior_event_;
+        history::settings=prior_;std::filesystem::remove_all(root);
+    }
+    void Start() {
+        workers_running=true;
+        worker_=CreateThread(nullptr,0,SaveWorker,nullptr,0,nullptr);assert(worker_);
+    }
+    void Stop() {
+        if(!worker_)return;
+        workers_running=false;SetEvent(save_event);
+        assert(WaitForSingleObject(worker_,5000)==WAIT_OBJECT_0);CloseHandle(worker_);worker_=nullptr;
+    }
+    void AdvanceTo(uint64_t tick) {
+        save_fixture_tick=tick;SetEvent(save_event);
+    }
+    template<class Condition> static bool WaitFor(const Condition& condition) {
+        const auto deadline=GetTickCount64()+3000;
+        while(!condition()&&GetTickCount64()<deadline)Sleep(10);
+        return condition();
+    }
+    std::filesystem::path QueueNamed(const wchar_t* title) {
+        auto capture=CompleteFlacCapture(101,102);
+        auto media=RecordingMedia("flac-memory",capture->Duration());media.title=title;
+        capture->association=Heard{media,101,102,1};
+        assert(QueueRecording(capture,0,false));
+        return OutputPath(root.wstring(),CatalogFor(media),L".flac",false);
+    }
+};
+void AssertSavedFlac(const std::filesystem::path& path,bool tagged) {
+    RecordingFile saved;
+    assert(ReadRecording(path.wstring(),saved)&&saved.complete&&saved.quality.codec==Codec::Flac);
+    if(tagged)assert(saved.owned&&std::find(saved.tags.fields.begin(),saved.tags.fields.end(),
+        std::make_pair(std::string("TITLE"),std::string("Fresh")))!=saved.tags.fields.end());
+    std::ifstream file(path,std::ios::binary);std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(file),{}};
+    const auto original=recording_fixture::fixture(1,16);
+    assert(bytes.size()>=original.size()&&std::equal(original.begin()+42,original.end(),bytes.end()-(original.size()-42)));
+}
+void IntrinsicFlacMemoryDenialFreesBudget() {
+    FlacSaveWorkerFixture fixture;
+    auto oversized=CompleteFlacCapture(100,101,9*fixture.MiB);
+    assert(oversized->Capacity()<16*fixture.MiB&&ValidateFinalCapture(*oversized)==FinalCaptureValidation::Valid);
+    assert(QueueRecording(oversized,0,true));
+    fixture.Start();
+    assert(fixture.WaitFor([]{return !publishing_reserved||save_fixture_retry_count.load();}));
+    const auto fresh=fixture.QueueNamed(L"Fresh");
+    assert(fixture.WaitFor([&]{return std::filesystem::exists(fresh);})&&
+        "an intrinsically impossible complete FLAC must release enough memory for a later named save");
+    assert(fixture.WaitFor([]{return !publishing_reserved;}));
+    assert(!std::filesystem::exists(fixture.root/L"Unmatched")&&save_fixture_retry_count.load()==0);
+    AssertSavedFlac(fresh,true);
+    fixture.Stop();
+    assert(std::count_if(diagnostic_lines.begin(),diagnostic_lines.end(),[](const auto& line) {
+        return line.find("unsaved recording released | configured=16.00 MiB required=18.")!=std::string::npos;
+    })==1);
+}
+void TemporaryFlacMemoryDenialCanRecover(bool fail_node) {
+    FlacSaveWorkerFixture fixture(32);
+    auto capture=CompleteFlacCapture(100,101);
+    auto media=RecordingMedia("flac-memory",capture->Duration());media.title=L"Fresh";
+    capture->association=Heard{media,100,101,1};
+    const auto path=OutputPath(fixture.root.wstring(),CatalogFor(media),L".flac",false);
+    const auto retained=capture->Capacity();
+    capture_reserved=32*fixture.MiB-retained; // Leaves no room for the flatten copy.
+    assert(QueueRecording(capture,0,false));
+    const auto failures=retry_node_failures.load();fail_retry_node=fail_node;
+    fixture.Start();
+    assert(fixture.WaitFor([&]{return fail_node?retry_node_failures.load()>failures:save_fixture_retry_count.load()==1;}));
+    assert(publishing_reserved>=retained&&!std::filesystem::exists(path));
+    if(!fail_node)assert(save_fixture_retry_deadline.load()==31000);
+    capture_reserved=0;
+    fixture.AdvanceTo(31000);
+    assert(fixture.WaitFor([]{return !publishing_reserved;}));
+    assert(save_fixture_retry_count.load()==(fail_node?0u:1u)&&!fail_retry_node.load());
+    AssertSavedFlac(path,true);
+}
+void FlacMemoryRetryCanContinueAfterIoFailure() {
+    FlacSaveWorkerFixture fixture;
+    auto capture=CompleteFlacCapture(100,101);
+    capture_reserved=16*fixture.MiB-capture->Capacity();
+    assert(QueueRecording(capture,0,true));
+    fixture.Start();
+    assert(fixture.WaitFor([]{return save_fixture_retry_count.load()==1;}));
+    assert(save_fixture_retry_deadline.load()==31000);
+    capture_reserved=0;
+    assert(std::filesystem::create_directories(fixture.root));
+    const auto archive=fixture.root/L"Unmatched";
+    {std::ofstream blocker(archive);assert(blocker);blocker<<"temporary directory conflict";}
+    fixture.AdvanceTo(31000);
+    assert(fixture.WaitFor([]{return save_fixture_retry_count.load()==2;}));
+    assert(save_fixture_retry_deadline.load()==32000&&publishing_reserved>0);
+    assert(std::filesystem::remove(archive));
+    fixture.AdvanceTo(32000);
+    assert(fixture.WaitFor([]{return !publishing_reserved;}));
+    size_t archived=0;
+    for(const auto& entry:std::filesystem::directory_iterator(archive)) {
+        if(entry.path().extension()==L".flac") {++archived;AssertSavedFlac(entry.path(),false);}
+    }
+    assert(archived==1);
+}
+void CommittedFlacReceiptsSurviveMemoryDenial() {
+    FlacSaveWorkerFixture fixture;
+    const auto path=fixture.QueueNamed(L"Fresh");
+    fixture.Start();
+    assert(fixture.WaitFor([]{return !publishing_reserved;}));
+    fixture.Stop();
+    AssertSavedFlac(path,true);
+    const auto saved=recording_counters.saved.load();
+    {
+        ExclusiveSrw guard(history::lock);
+        history::settings.max_buffered_mib=8; // Even the verification scratch plus the receipt cannot fit.
+    }
+    for(const bool upgrade:{false,true}) {
+        auto capture=CompleteFlacCapture(100,101);
+        auto media=RecordingMedia("flac-memory",capture->Duration());media.title=L"Fresh";
+        capture->association=Heard{media,100,101,1};
+        const auto catalog=CatalogFor(media);
+        if(upgrade) {
+            auto& receipt=capture->format_receipt;
+            receipt.committed=true;receipt.metadata_preserved=true;receipt.catalog=catalog;
+            receipt.destination=path.wstring();receipt.source=(fixture.root/L"retired.ogg").wstring();
+            receipt.quality=capture->Encoding();receipt.source_quality={Codec::Vorbis,1,2,0,0};
+        } else {
+            capture->publication_committed=true;capture->committed_destination=path.wstring();
+            capture->committed_quality=capture->Encoding();capture->publication_artifact.catalog=catalog;
+            capture->committed_bytes=std::filesystem::file_size(path);
+        }
+        assert(QueueRecording(capture,0,false));
+    }
+    fixture.Start();
+    assert(fixture.WaitFor([]{return save_fixture_retry_count.load()==2;}));
+    fixture.AdvanceTo(31000);
+    assert(fixture.WaitFor([]{return save_fixture_retry_count.load()==4;}));
+    assert(publishing_reserved>0&&recording_counters.saved.load()==saved);
+    AssertSavedFlac(path,true);
+    {
+        ExclusiveSrw guard(history::lock);
+        history::settings.max_buffered_mib=16;
+    }
+    fixture.AdvanceTo(61000);
+    assert(fixture.WaitFor([]{return !publishing_reserved;}));
+    assert(recording_counters.saved.load()==saved+2);
+    AssertSavedFlac(path,true);
+}
+void MutuallyBlockedFlacJobsFreeBudget() {
+    FlacSaveWorkerFixture fixture;
+    for(unsigned i=0;i<2;++i) {
+        auto capture=CompleteFlacCapture(100,101,6*fixture.MiB);
+        assert(QueueRecording(capture,0,true));
+    }
+    fixture.Start();
+    assert(fixture.WaitFor([]{return save_fixture_retry_count.load()==2;}));
+    assert(publishing_reserved>12*fixture.MiB&&save_fixture_retry_deadline.load()==31000);
+    fixture.AdvanceTo(31000);
+    assert(fixture.WaitFor([]{return !publishing_reserved;})&&
+        "a second memory denial must release one job so the other can save at the same retry deadline");
+    assert(save_fixture_retry_count.load()==2);
+    size_t archived=0;
+    for(const auto& entry:std::filesystem::directory_iterator(fixture.root/L"Unmatched")) {
+        if(entry.path().extension()==L".flac") {++archived;AssertSavedFlac(entry.path(),false);}
+    }
+    assert(archived==1);
+    const auto fresh=fixture.QueueNamed(L"Fresh");
+    assert(fixture.WaitFor([]{return !publishing_reserved;}));
+    AssertSavedFlac(fresh,true);
+}
 void PublicationLogging() {
     assert(PublicationLogKind(Publication::Saved,true)==LogKind::Finished);
     assert(PublicationLogKind(Publication::Saved,false)==LogKind::Activity);
@@ -2246,6 +2459,8 @@ int wmain(int argc,wchar_t** argv) {
     if(argc==2&&!wcscmp(argv[1],L"--review-retry-allocation")){UnmatchedArchiveRetry(true);return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--mp3-separate-decoder")){Mp3SeparateDecoderCompletion();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--review-mp3-prefix")){Mp3BoundaryDoesNotProveCompleteness();return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--flac-memory-intrinsic")){IntrinsicFlacMemoryDenialFreesBudget();return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--flac-memory-mutual")){MutuallyBlockedFlacJobsFreeBudget();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--review-save-progress")){IndependentSaveProgress();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--review-native-identity")){NativeIdentityUsesRecordingLifetime();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--review-native-fallback")){CompletedRecordingFallsBackWithoutNativeIdentity();return 0;}
@@ -2265,6 +2480,10 @@ int wmain(int argc,wchar_t** argv) {
     if(argc==2&&(!wcscmp(argv[1],L"--podcast-reuse")||!wcscmp(argv[1],L"--pause-continuity")||
         !wcscmp(argv[1],L"--podcast-end"))) {StreamOwnedCompletion();UnmatchedRetention();return 0;}
     assert(argc==1);
+    IntrinsicFlacMemoryDenialFreesBudget();TemporaryFlacMemoryDenialCanRecover(false);
+    TemporaryFlacMemoryDenialCanRecover(true);MutuallyBlockedFlacJobsFreeBudget();
+    FlacMemoryRetryCanContinueAfterIoFailure();CommittedFlacReceiptsSurviveMemoryDenial();
+    puts("PASS: FLAC publication recovers from oversized and competing memory requests, preserving I/O retries and committed receipts");
     FlacInputCompletesWithoutDecodedCallbacks();FlacRepeatedInputCompletesWithoutDecodedCallbacks();CompletedSourceQueueLossCannotRelabel();NativeIdentityUsesRecordingLifetime();CalibratedPlaybackBoundarySurvivesIdentityLock();CompletedRecordingFallsBackWithoutNativeIdentity();PrefetchCannotSupplyCurrentIdentity();MatcherToleranceAndLogs();RetirementCannotManufactureMatch();RetiredMetadataCannotManufactureMatch();MatcherCandidateInventory();LateDurationContradictionStaysRejected();ReleaseAuditHonorsBudget();
     CaptureJournalRoundTrip();RestartedFlacKeepsMetadataClaim();Mp3SeparateDecoderCompletion();Mp3BoundaryDoesNotProveCompleteness();IndependentSaveProgress();
     ReleaseAuditOwnership();CapturePopCopiesOccupiedBytes();CaptureRemovalAccounting();

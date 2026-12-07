@@ -59,8 +59,7 @@ std::wstring PlaylistFilename(std::wstring name) {
     return name;
 }
 bool PlainDirectory(const fs::path& path) {
-    const auto attributes=GetFileAttributesW(WindowsPath(path.native()).c_str());
-    return attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&FILE_ATTRIBUTE_DIRECTORY)&&!(attributes&FILE_ATTRIBUTE_REPARSE_POINT);
+    return IsPlainDirectoryPath(path.native());
 }
 bool PlainFile(const fs::path& path) {
     const auto attributes=GetFileAttributesW(WindowsPath(path.native()).c_str());
@@ -334,7 +333,9 @@ static bool UpdateSavedPlaylistTrack(const std::wstring& library,const std::stri
            !ValidSpotifyMediaUri(track.spotify_uri))throw std::runtime_error("invalid playlist update");
         PlaylistDatabase database;
         if(!database.Open(root)||!database.Begin())throw std::runtime_error("cannot open playlist details");
-        if(!database.Read(playlist_uri,details,false)||!details.saved){details={};return true;}
+        bool missing=false;
+        if(!database.Read(playlist_uri,details,false,&missing)&&!missing)throw std::runtime_error("cannot read playlist details");
+        if(!details.saved){details={};return true;}
         const auto path=fs::path(details.path).lexically_normal();
         if(path.parent_path()!=root/L"PlayLists")throw std::runtime_error("invalid playlist path");
         const auto attributes=GetFileAttributesW(WindowsPath(path.native()).c_str());

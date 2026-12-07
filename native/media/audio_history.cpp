@@ -4,6 +4,7 @@
 #include "ogg_tags.h"
 #include "flac_history_core.h"
 #include "../tooling/history_settings.h"
+#include "../tooling/runtime_paths.h"
 #include "download_policy.h"
 #include "../tooling/hook_init_state.h"
 #include "../tooling/hook_rollback.h"
@@ -819,6 +820,7 @@ struct Capture {
     std::wstring unmatched_name;
     std::vector<UnmatchedAttempt> unmatched_attempts;
     std::string publication_error;
+    std::optional<ConstructionMemoryDenial> construction_memory_denial;
     std::string retention_reason;
     std::map<uint64_t,unsigned> matcher_reports;
     std::map<uint64_t,const char*> native_decisions;
@@ -827,6 +829,9 @@ struct Capture {
     uint64_t matcher_signature=0,matcher_diagnostic_id=0;
     bool queue_wait_reported=false;
     CompressedBuffer data;
+    bool UncommittedConstructionMemoryDenial() const {
+        return construction_memory_denial&&!publication_committed&&!format_receipt.committed;
+    }
     size_t Capacity() const {
         size_t size=sizeof(Capture)+data.capacity()+flac_source.MemoryUsage()+(aac?spac.MemoryUsage():0)+
             publication_source.capacity()+publication_artifact.Capacity()+format_receipt.Capacity()+committed_destination.capacity()*sizeof(wchar_t)+
@@ -1367,8 +1372,10 @@ static bool ReserveConstruction(Capture& capture,size_t incremental_peak) {
     const auto accounted=capture.publication_reserved;
     const auto other=pending>=accounted?pending-accounted:0;
     const auto active=capture_reserved.load();
-    if(active>limit||other>limit-active||owned>limit-active-other||
-       incremental_peak>limit-active-other-owned)return false;
+    if(const auto denial=CheckConstructionMemory(owned,incremental_peak,other,active,limit)) {
+        capture.construction_memory_denial=denial;
+        return false;
+    }
     // Direct nonqueued publication probes have no global job lease. Normal
     // worker jobs keep their construction charge until ownership reconciles.
     if(accounted) {
@@ -1452,12 +1459,15 @@ struct PublicationMemoryBudget {
     bool Reset() {peak=0;return ReserveConstruction(capture,0);}
 };
 static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch) {
+    c.construction_memory_denial.reset();
     PublicationMemoryBudget inspection_budget(c);
     RecordingReadMemoryScope inspection_memory(PublicationMemoryBudget::Admit,&inspection_budget);
     const std::string identity=Utf8(heard.media.artist)+" - "+Utf8(heard.media.title);
     auto finish=[&](Publication status,const char* event,const std::string& detail,bool newly_saved=false) {
         if(inspection_memory.Denied()&&(status==Publication::AlreadyPresent||status==Publication::Replan||status==Publication::RetryIO))
             status=Publication::Blocked;
+        if(status==Publication::Blocked&&c.UncommittedConstructionMemoryDenial())
+            return status; // SaveWorker logs the specific memory disposition.
         if(status==Publication::RetryIO||status==Publication::Blocked) {
             if(c.publication_error==detail)return status;
             c.publication_error=detail;
@@ -1664,7 +1674,8 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
         SavedAudioDetails(quality,published_bytes),publication==FilePublication::Saved);
 }
 struct SaveJob {std::unique_ptr<Capture> capture;Heard heard;unsigned epoch=0;size_t reserved=0;
-    bool unmatched=false;std::string correlation;unsigned retry_attempt=0;RecordCounter metadata_counter;};
+    bool unmatched=false;std::string correlation;unsigned retry_attempt=0,memory_retry_attempt=0;
+    RecordCounter metadata_counter;};
 static BoundedQueue<SaveJob,2> saves;
 struct ReleaseAuditJob {
     std::unique_ptr<Capture> capture;
@@ -1872,7 +1883,9 @@ struct ArchiveReservation {
     ~ArchiveReservation(){if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);}
 };
 static Publication PublishUnmatched(SaveJob& job) {
-    auto& capture=*job.capture;const auto settings=GetSettings();
+    auto& capture=*job.capture;
+    capture.construction_memory_denial.reset();
+    const auto settings=GetSettings();
     const auto outcome=[&](Publication status,const char* reason) {
         TraceCaptureDisposition(capture,"unmatched-publication-detail",reason);return status;
     };
@@ -2014,12 +2027,31 @@ static DWORD WINAPI SaveWorker(LPVOID) {
             const DWORD wait=deadline?DWORD(*deadline<=now?0:std::min<uint64_t>(200,*deadline-now)):200;
             WaitForSingleObject(save_event,wait);continue;
         }
+        auto& capture=*job.capture;
         auto result=Publication::RetryIO;
         try {
-            result=job.unmatched?PublishUnmatched(job):Publish(*job.capture,job.heard,job.epoch);
+            result=job.unmatched?PublishUnmatched(job):Publish(capture,job.heard,job.epoch);
         } catch(...) {
             TraceCaptureDisposition(*job.capture,"publication-retry","publication-exception");
             Log(LogKind::Failure,"publication exception; completed recording retained for retry");
+        }
+        const bool memory_blocked=result==Publication::Blocked&&capture.UncommittedConstructionMemoryDenial();
+        if(memory_blocked) {
+            const auto& denial=*capture.construction_memory_denial;
+            const bool release=denial.intrinsic_oversize||job.memory_retry_attempt!=0;
+            const auto* disposition=denial.intrinsic_oversize?"recording exceeds the configured budget":
+                release?"memory still unavailable after retry":"waiting 30 seconds to retry";
+            constexpr double MiB=1024*1024;
+            char detail[384];snprintf(detail,sizeof(detail),
+                "publication memory: %s; %s | configured=%.2f MiB required=%.2f MiB (%zu bytes) "
+                "required_with_other_captures=%.2f MiB (%zu bytes) capture=%llu",
+                disposition,release?"unsaved recording released":"recording retained",
+                denial.limit/MiB,denial.intrinsic_peak/MiB,denial.intrinsic_peak,
+                denial.global_peak/MiB,denial.global_peak,static_cast<unsigned long long>(capture.capture_token));
+            Log(release?LogKind::Failure:LogKind::Warning,detail);
+            capture.publication_error.clear();
+            if(release)result=Publication::Rejected;
+            else ++job.memory_retry_attempt;
         }
         const char* outcome=result==Publication::Saved?"saved":result==Publication::AlreadyPresent?"already-present":
             result==Publication::Replan?"settings-or-metadata-changed":result==Publication::RetryIO?"retry-io":
@@ -2041,7 +2073,7 @@ static DWORD WINAPI SaveWorker(LPVOID) {
             // All retained jobs remain included in publishing_reserved, so the
             // configured RAM budget bounds this backlog without blocking fresh jobs.
             const auto after=GetTickCount64()+delay;
-            if(DebugLoggingEnabled()||stream_dump::Enabled()) {
+            if(!memory_blocked&&(DebugLoggingEnabled()||stream_dump::Enabled())) {
                 char line[220];snprintf(line,sizeof(line),
                     "publication_retry capture=%llu epoch=%u attempt=%u delay_ms=%u memory_bytes=%zu reason=%s",
                     static_cast<unsigned long long>(job.capture->capture_token),job.capture->capture_epoch,
@@ -3987,7 +4019,7 @@ static DWORD WINAPI Worker(LPVOID) {
     try {
         const auto dump_preferences=GetSettings();
         if(dump_preferences.dump_streams) {
-            const bool started=stream_dump::Start(dump_preferences.data_root);
+            const bool started=stream_dump::Start(FloggfyDataRoot(dump_preferences,dump_preferences.root).native());
             if(started)LogEvent(LogKind::Activity,"dump","DumpStreams started: "+Utf8(stream_dump::SessionFolder()));
             else LogEvent(LogKind::Warning,"warning","DumpStreams could not start");
         }

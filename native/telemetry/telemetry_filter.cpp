@@ -9,6 +9,7 @@
 #include "telemetry_decode.h"
 #include "../tooling/async_log.h"
 #include "../tooling/history_settings.h"
+#include "../tooling/runtime_paths.h"
 #include "../vendor/minhook/include/MinHook.h"
 #include <atomic>
 #include <cstdint>
@@ -489,7 +490,7 @@ bool Prepare(HMODULE cef,bool preference) noexcept {
  hooks::compatibility::Publish(hooks::compatibility::Hook::Telemetry,hooks::compatibility::Status::Installing);
  try{
   const auto settings=EffectiveOptions(history::GetSettings());ConfigureCategories(settings);
-  if(preference&&settings.dump_telemetry&&!settings.data_root.empty()){dump.location=settings.data_root;GetSystemTime(&dump.started);dump.enabled=true;}
+  if(preference&&settings.dump_telemetry){dump.location=history::LogDirectory(settings);GetSystemTime(&dump.started);dump.enabled=!dump.location.empty();}
  }catch(...){preference=false;}
  enabled.store(preference,std::memory_order_release);dirty=true;
  if(!preference)return false;

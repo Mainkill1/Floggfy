@@ -1,9 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include "playlist_store.h"
+#include "catalog_storage.h"
 #include "../media/marked_recording.h"
 #include "../media/recording_formats.h"
 #include "../tooling/history_settings.h"
-#include "../tooling/runtime_paths.h"
 #include "../tooling/windows_handle.h"
 #include <algorithm>
 #include <string_view>
@@ -29,8 +29,7 @@ std::wstring WideText(const std::string& text) {
     return result;
 }
 bool PlainDirectory(const fs::path& path) {
-    const auto attributes=GetFileAttributesW(WindowsPath(path.native()).c_str());
-    return attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&FILE_ATTRIBUTE_DIRECTORY)&&!(attributes&FILE_ATTRIBUTE_REPARSE_POINT);
+    return IsPlainDirectoryPath(path.native());
 }
 bool PlainFile(const fs::path& path) {
     const auto attributes=GetFileAttributesW(WindowsPath(path.native()).c_str());
@@ -78,21 +77,25 @@ namespace fs=std::filesystem;
 PlaylistDatabase::~PlaylistDatabase() {if(transaction_)sqlite3_exec(db_.get(),"ROLLBACK",nullptr,nullptr,nullptr);}
 
 bool PlaylistDatabase::Open(const fs::path& root) {
-    const auto path=MarkedCatalogPath(GetSettings().data_root,root.native());
+    const auto settings=GetSettings();
+    const bool custom=settings.floggfy_data_location!=0;
+    if(custom&&!settings.root.empty()&&LibraryIdentity(settings.root)!=LibraryIdentity(root.native()))return false;
+    const auto path=CatalogDatabasePath(settings,root.native());
     if(path.empty())return false;
-    std::error_code error;fs::create_directories(path.parent_path(),error);
-    if(error||!PlainDirectory(path.parent_path()))return false;
-    const auto attributes=GetFileAttributesW(WindowsPath(path.native()).c_str());
-    if(attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))return false;
-    if(attributes==INVALID_FILE_ATTRIBUTES) {
-        if(!win32::PathMissing(GetLastError()))return false;
-        // Only the Saved worker migrates legacy databases. Creating an empty
-        // destination here would hide its source from that migration.
-        const auto legacy=GetFileAttributesW(WindowsPath((root/L"Floggfy-marked.db").native()).c_str());
-        if(legacy!=INVALID_FILE_ATTRIBUTES||!win32::PathMissing(GetLastError()))return false;
+    const auto state=catalog_storage::Inspect(path);
+    if(state==catalog_storage::FileState::Unavailable)return false;
+    int flags=SQLITE_OPEN_READWRITE|SQLITE_OPEN_NOMUTEX;
+    if(state==catalog_storage::FileState::Missing) {
+        // Only the Saved worker can publish a migration. In particular, an
+        // offline prior location cannot be treated as an empty library.
+        const auto sources=catalog_storage::FindSources(settings,root,path);
+        if(sources.unavailable||!sources.first.empty())return false;
+        if(!catalog_storage::MakeDirectory(path.parent_path()))return false;
+        flags|=SQLITE_OPEN_CREATE;
     }
-    db_=sqlite::Open(path.u8string(),SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_NOMUTEX,"win32-longpath");
+    db_=sqlite::Open(path.u8string(),flags,"win32-longpath");
     if(!db_||sqlite3_busy_timeout(db_.get(),1000)!=SQLITE_OK)return false;
+    if(custom&&catalog_storage::CheckJournalMode(db_)!=catalog_storage::JournalMode::Rollback)return false;
     // Ordinary details reads remain readers while Saved holds a write
     // reservation. Only a missing schema needs the migration transaction.
     constexpr auto ready="SELECT live.unavailable,frozen.unavailable,details.local,marked.path FROM "
@@ -169,11 +172,15 @@ bool PlaylistDatabase::Lookup(const fs::path& root,const std::unordered_set<std:
     return true;
 }
 
-bool PlaylistDatabase::Read(const std::string& uri,PlaylistDetails& detail,bool validate_saved) {
+bool PlaylistDatabase::Read(const std::string& uri,PlaylistDetails& detail,bool validate_saved,bool* missing) {
+    if(missing)*missing=false;
     auto query=sqlite::Prepare(db_,"SELECT name,path,saved_utc,total,local,(SELECT count(*) FROM playlist_entries WHERE playlist_uri=playlist_details.uri AND unavailable=1) FROM playlist_details WHERE uri=?");
     if(!query)return false;
     sqlite::Execution row(query);
-    if(!row.BindText(1,uri)||row.Step()!=SQLITE_ROW)return false;
+    if(!row.BindText(1,uri))return false;
+    const auto status=row.Step();
+    if(missing)*missing=status==SQLITE_DONE;
+    if(status!=SQLITE_ROW)return false;
     detail.uri=uri;detail.name=WideText(row.Text(0));detail.path=WideText(row.Text(1));
     detail.saved_utc=WideText(row.Text(2));detail.total=size_t(row.Integer(3));detail.local=size_t(row.Integer(4));
     detail.unavailable=size_t(row.Integer(5));

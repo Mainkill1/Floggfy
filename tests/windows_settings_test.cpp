@@ -118,6 +118,7 @@ int main(int argc,char** argv) {
     if(scenario=="metadata-cache-invalid") assert(WritePrivateProfileStringW(L"To Disk",L"MetadataCacheReadMiB",L"invalid",path.c_str()));
     if(scenario=="metadata-cache-zero") assert(WritePrivateProfileStringW(L"To Disk",L"MetadataCacheReadMiB",L"0",path.c_str()));
     if(scenario=="metadata-cache-over") assert(WritePrivateProfileStringW(L"To Disk",L"MetadataCacheReadMiB",L"4097",path.c_str()));
+    if(scenario=="buffer-512") assert(WritePrivateProfileStringW(L"History",L"MaxBufferedMiB",L"512",path.c_str()));
     if(scenario=="buffer-1024") assert(WritePrivateProfileStringW(L"History",L"MaxBufferedMiB",L"1024",path.c_str()));
     if(scenario=="buffer-over") assert(WritePrivateProfileStringW(L"History",L"MaxBufferedMiB",L"2048",path.c_str()));
     if(scenario=="buffer-under") assert(WritePrivateProfileStringW(L"History",L"MaxBufferedMiB",L"1",path.c_str()));
@@ -188,7 +189,7 @@ int main(int argc,char** argv) {
   for(const auto& flag:privacy::kTelemetryOptions)
     if(flag.default_value)assert((s.*(flag.member))==(scenario!="blocking-category-zero"));
   assert(s.downloads==(scenario!="zero" && scenario!="legacy-zero"));
-  assert(s.max_buffered_mib==(scenario=="buffer-1024"||scenario=="buffer-over"?1024u:scenario=="buffer-under"?8u:512u));
+  assert(s.max_buffered_mib==(scenario=="buffer-512"?512u:scenario=="buffer-under"?8u:1024u));
   const bool speed_shown=scenario.rfind("speed-",0)==0&&scenario!="speed-invalid"&&scenario!="speed-padded";
   const int expected_speed=!speed_shown?-1:scenario=="speed-zero"?0:
     scenario=="speed-2-limit-3"?2:scenario=="speed-4-limit-3"?4:10;
@@ -207,6 +208,8 @@ int main(int argc,char** argv) {
   if(scenario=="new") {
     const auto parent = std::wstring(module) + L".folders";
     const auto leaf = parent + L"\\child";
+    // A competing creator can publish a leaf only after its parent exists.
+    assert(history::EnsureDirectory(parent));
     competing_path = history::WindowsPath(leaf);
     assert(!history::EnsureDirectory(leaf));
     assert(competing_path.empty());

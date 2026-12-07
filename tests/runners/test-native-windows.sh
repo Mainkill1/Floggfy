@@ -5,6 +5,7 @@ source tests/runners/windows-common.sh
 bash tests/runners/test-playlist-export.sh
 bash tests/runners/test-hook-alert.sh
 bash tests/runners/test-runtime-paths.sh
+bash tests/runners/test-storage.sh
 bash tests/runners/test-marked-catalog.sh
 bash tests/runners/test-update-folder-acl.sh
 bash build-artwork-codecs.sh x86_64-w64-mingw32-gcc ar build/artwork-codecs-windows
@@ -112,7 +113,7 @@ x86_64-w64-mingw32-g++ "${common[@]}" tests/album_artwork_test.cpp native/media/
 floggfy_settings_test_root="$floggfy_test_root/settings-defaults"
 mkdir -p "$floggfy_settings_test_root"
 x86_64-w64-mingw32-g++ "${common[@]}" tests/windows_settings_test.cpp -lole32 -luuid -lshell32 -o "$floggfy_settings_test_root/windows-settings-test.exe"
-for scenario in new missing metadata-cache-custom metadata-cache-invalid metadata-cache-zero metadata-cache-over zero legacy-zero lyrics-zero updates-zero aac-one podcasts-one podcasts-zero buffer-1024 buffer-over buffer-under auto-skip-one auto-skip-invalid auto-skip-padded never-pause-hidden never-pause-off never-pause-on never-pause-invalid never-pause-padded never-pause-duplicate speed-zero speed-10 speed-10-limit-10 speed-10-limit-over speed-2-limit-3 speed-4-limit-3 speed-10-limit-zero speed-10-limit-one speed-10-limit-invalid speed-10-limit-padded speed-invalid speed-padded fallback-one fallback-zero fallback-invalid fallback-padded fallback-blank fallback-leading-space fallback-trailing-space fallback-tab fallback-word fallback-duplicate fallback-options; do
+for scenario in new missing metadata-cache-custom metadata-cache-invalid metadata-cache-zero metadata-cache-over zero legacy-zero lyrics-zero updates-zero aac-one podcasts-one podcasts-zero buffer-512 buffer-1024 buffer-over buffer-under auto-skip-one auto-skip-invalid auto-skip-padded never-pause-hidden never-pause-off never-pause-on never-pause-invalid never-pause-padded never-pause-duplicate speed-zero speed-10 speed-10-limit-10 speed-10-limit-over speed-2-limit-3 speed-4-limit-3 speed-10-limit-zero speed-10-limit-one speed-10-limit-invalid speed-10-limit-padded speed-invalid speed-padded fallback-one fallback-zero fallback-invalid fallback-padded fallback-blank fallback-leading-space fallback-trailing-space fallback-tab fallback-word fallback-duplicate fallback-options; do
     "$floggfy_settings_test_root/windows-settings-test.exe" "$scenario"
 done
 

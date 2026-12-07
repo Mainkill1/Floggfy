@@ -5,8 +5,29 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 namespace history {
 using RecordingMemoryPermit=bool(*)(void*,size_t incremental_peak);
+struct ConstructionMemoryDenial {
+    size_t intrinsic_peak,global_peak,limit;
+    bool intrinsic_oversize;
+};
+inline std::optional<ConstructionMemoryDenial> CheckConstructionMemory(
+    size_t owned,size_t incremental_peak,size_t other,size_t active,size_t limit) noexcept {
+    constexpr auto maximum=std::numeric_limits<size_t>::max();
+    auto add=[](size_t& total,size_t bytes) {
+        const bool overflow=bytes>maximum-total;
+        total=overflow?maximum:total+bytes;
+        return overflow;
+    };
+    size_t intrinsic_peak=owned;
+    const bool intrinsic_overflow=add(intrinsic_peak,incremental_peak);
+    size_t global_peak=intrinsic_peak;
+    const bool other_overflow=add(global_peak,other);
+    const bool active_overflow=add(global_peak,active);
+    if(!intrinsic_overflow&&!other_overflow&&!active_overflow&&global_peak<=limit)return {};
+    return ConstructionMemoryDenial{intrinsic_peak,global_peak,limit,intrinsic_overflow||intrinsic_peak>limit};
+}
 // Nested scopes include the buffers retained by each enclosing operation.
 // Denial remains visible through all enclosing scopes.
 class RecordingReadMemoryScope {

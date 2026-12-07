@@ -45,6 +45,10 @@ struct Settings {
     uint64_t artifact_revision=0,destination_revision=0;
     std::wstring root,save_location;
     std::wstring data_root; // Fixed Floggfy runtime folder beside Spotify.exe.
+    unsigned floggfy_data_location=0; // 0=Spotify, 1=music, 2=custom template.
+    bool floggfy_data_location_invalid=false;
+    std::wstring floggfy_log_dir=L"{SpotDir}/Floggfy";
+    bool floggfy_log_dir_invalid=false;
 };
 void InitSettings(HMODULE proxy);
 // Read only the strict default-on startup preference beside the supplied

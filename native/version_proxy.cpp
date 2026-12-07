@@ -502,7 +502,11 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     // Launcher mode may resume application entry now: the update loader gate
     // is configured and future Spotify helper launches will receive Floggfy.
     startup::SignalReady();
-    history::StartLegacyDiagnosticsMigration(startup_settings.root,startup_settings.data_root);
+    const auto storage_root=history::FloggfyDataRoot(startup_settings,startup_settings.root).native();
+    const auto log_directory=history::LogDirectory(startup_settings);
+    history::StartLegacyDiagnosticsMigration(startup_settings.root,storage_root,log_directory);
+    if(storage_root!=startup_settings.data_root)
+        history::StartLegacyDiagnosticsMigration(startup_settings.data_root,storage_root,log_directory);
     const bool network_patch_enabled=startup_settings.network_patch;
     const bool decoded_messages_enabled=startup_settings.debug_networking;
     bool privacy_started=false;

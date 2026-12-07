@@ -19,7 +19,7 @@ public:
     bool Commit();
     bool Lookup(const std::filesystem::path& root,const std::unordered_set<std::string>& wanted,
                 std::unordered_map<std::string,std::filesystem::path>& found,PlaylistExportPermit permit,void* context);
-    bool Read(const std::string& uri,PlaylistDetails& detail,bool validate_saved=true);
+    bool Read(const std::string& uri,PlaylistDetails& detail,bool validate_saved=true,bool* missing=nullptr);
     bool HasMembership(const std::string& media_uri,bool& present);
     bool SavedPlaylistsContaining(const std::string& media_uri,std::vector<std::string>& playlists);
     bool ReadEntries(const std::string& uri,std::vector<PlaylistStoredEntry>& entries);
