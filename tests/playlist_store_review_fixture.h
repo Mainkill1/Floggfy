@@ -95,8 +95,9 @@ static void RunPlaylistStoreLiveMembershipReviewTest(const fs::path& parent) {
     assert(entries.size()==4&&entries[0].uri==a&&entries[1].uri==b&&entries[2].unavailable&&entries[3].uri==b);
     auto cached=snapshot;cached.uri="spotify:playlist:"+std::string(22,'H');cached.tracks={second};cached.unavailable.clear();
     assert(database.Begin()&&database.Store(cached,{{}})&&database.Commit());
-    std::vector<std::string> memberships;assert(database.PlaylistsContaining(b,memberships));
-    assert(memberships.size()==2);
+    std::vector<std::string> memberships;assert(database.SavedPlaylistsContaining(b,memberships));
+    assert(memberships.size()==1&&memberships[0]==snapshot.uri);
+    bool registered=false;assert(database.HasMembership(b,registered)&&registered);
     assert(database.Begin()&&database.UpdateLiveTrackPath(b,root/L"arrived.ogg")&&database.Commit());
     assert(database.Read(cached.uri,detail)&&!detail.saved&&detail.total==1&&detail.local==1);
     assert(database.Begin()&&database.UpdateTrackPath(snapshot.uri,b,root/L"arrived.ogg")&&database.Commit());

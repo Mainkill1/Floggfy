@@ -59,6 +59,17 @@ void Write(const fs::path& path, const std::string& date) {
     std::ofstream out(path);
     out << date << '\n';
 }
+bool Indexed(const fs::path& database,const char* path) {
+    sqlite3* connection=nullptr;sqlite3_stmt* statement=nullptr;
+    assert(sqlite3_open_v2(database.u8string().c_str(),&connection,SQLITE_OPEN_READONLY,nullptr)==SQLITE_OK);
+    assert(sqlite3_busy_timeout(connection,1000)==SQLITE_OK);
+    assert(sqlite3_prepare_v2(connection,"SELECT 1 FROM marked_files WHERE path=?",-1,&statement,nullptr)==SQLITE_OK);
+    assert(sqlite3_bind_text(statement,1,path,-1,SQLITE_TRANSIENT)==SQLITE_OK);
+    const auto status=sqlite3_step(statement);
+    assert(status==SQLITE_ROW||status==SQLITE_DONE);
+    sqlite3_finalize(statement);assert(sqlite3_close(connection)==SQLITE_OK);
+    return status==SQLITE_ROW;
+}
 std::string Query() {
     assert(history::QueueMarkedQuery("request_1", {uri}));
     history::MarkedQueryReply reply;
@@ -133,7 +144,7 @@ void LogEvent(LogKind kind, const char*, const std::string& detail) {
     if (kind == LogKind::Warning && detail.find("older.ogg") != std::string::npos &&
         detail.find("transient test error") != std::string::npos) ++read_warnings;
 }
-bool ReadMarkedRecording(const std::wstring& path, MarkedRecording& record, std::string& error) {
+MarkedReadStatus ReadMarkedRecordingStatus(const std::wstring& path, MarkedRecording& record, std::string& error) {
     ++reads;
     if (block_reader) {
         reader_entered = true;
@@ -141,15 +152,20 @@ bool ReadMarkedRecording(const std::wstring& path, MarkedRecording& record, std:
     }
     if (fail_reader) {
         error = "transient test error";
-        return false;
+        return MarkedReadStatus::Unavailable;
     }
     std::ifstream in{fs::path(path)};
-    if (!std::getline(in, record.saved_utc)) return false;
+    if (!in.is_open()) return MarkedReadStatus::Unavailable;
+    if (!std::getline(in, record.saved_utc))
+        return in.bad() ? MarkedReadStatus::Unavailable : MarkedReadStatus::Invalid;
     std::string replacement_uri;
     const bool explicit_uri=bool(std::getline(in, replacement_uri));
     record.uri = explicit_uri&&(replacement_uri.empty()||history::ValidSpotifyMediaUri(replacement_uri)) ? replacement_uri : uri;
     record.complete = record.owned = true;
-    return true;
+    return MarkedReadStatus::Read;
+}
+bool ReadMarkedRecording(const std::wstring& path, MarkedRecording& record, std::string& error) {
+    return ReadMarkedRecordingStatus(path,record,error)==MarkedReadStatus::Read;
 }
 bool BackfillMarkedDate(const std::wstring& path, unsigned) {
     if (!backfill) return false;
@@ -423,6 +439,42 @@ int main() {
     WaitFor([&] { return reads.load()>reads_before_no_uri; },"empty-URI metadata read");
     std::this_thread::sleep_for(2200ms); // Observe more than two worker retry intervals.
     assert(playlist_update_attempts==attempts_before_no_uri&&reads==reads_before_no_uri+1);
+
+    // Completed reads that confirm corrupt metadata prune stale evidence and
+    // finish both kinds of publication, including an already deferred playlist.
+    const auto corrupt_index=disabled_library/L"corrupt-index.ogg";
+    const auto corrupt_saved=disabled_library/L"corrupt-saved.ogg";
+    const auto corrupt_deferred=disabled_library/L"corrupt-deferred.ogg";
+    const auto corrupt_db=history::MarkedCatalogPath(test_data_root,disabled_library.wstring());
+    Write(corrupt_index,early);Write(corrupt_saved,early);Write(corrupt_deferred,early);
+    history::QueueMarkedFile(disabled_library.wstring(),corrupt_index.wstring());
+    history::QueueMarkedFile(disabled_library.wstring(),corrupt_saved.wstring());
+    WaitFor([&] { return Indexed(corrupt_db,"corrupt-index.ogg")&&Indexed(corrupt_db,"corrupt-saved.ogg"); },
+            "seed corrupt recording evidence");
+    const auto deferred_before_corruption=deferred_playlist_updates.load();
+    defer_playlist_update=true;
+    history::QueueMarkedFile(disabled_library.wstring(),corrupt_deferred.wstring(),&saved_track);
+    WaitFor([&] { return deferred_playlist_updates.load()>deferred_before_corruption; },"deferred recording before corruption");
+    assert(Indexed(corrupt_db,"corrupt-deferred.ogg"));
+    std::ofstream(corrupt_index,std::ios::trunc).close();
+    std::ofstream(corrupt_saved,std::ios::trunc).close();
+    std::ofstream(corrupt_deferred,std::ios::trunc).close();
+    const auto attempts_before_corruption=playlist_update_attempts.load();
+    const auto reads_before_corruption=reads.load();
+    const auto updates_before_corruption=saved_playlist_updates.load();
+    const auto invalidations_before_corruption=playlist_invalidations.load();
+    defer_playlist_update=false;
+    history::QueueMarkedFile(disabled_library.wstring(),corrupt_index.wstring());
+    history::QueueMarkedFile(disabled_library.wstring(),corrupt_saved.wstring(),&saved_track);
+    WaitFor([&] { return !Indexed(corrupt_db,"corrupt-index.ogg")&&!Indexed(corrupt_db,"corrupt-saved.ogg")&&
+                        !Indexed(corrupt_db,"corrupt-deferred.ogg"); },"corrupt recording evidence removal");
+    std::this_thread::sleep_for(2200ms);
+    assert(reads==reads_before_corruption+3&&playlist_update_attempts==attempts_before_corruption);
+    assert(saved_playlist_updates==updates_before_corruption&&playlist_invalidations==invalidations_before_corruption);
+    const auto refreshes_before_corrupt_scan=playlist_refreshes.load();
+    assert(history::ToggleMarkedRebuild());
+    WaitFor([] { return !history::MarkedRebuildRunning(); });
+    assert(playlist_refreshes==refreshes_before_corrupt_scan+1); // Corruption is not an I/O failure.
 
     // The index has a 100ms busy timeout. A separate playlist connection can
     // still wait for the same writer, succeed, and leave only index work to retry.

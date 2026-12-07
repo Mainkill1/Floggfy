@@ -54,6 +54,16 @@ bool Read(const Bytes& bytes,MarkedRecording& result,size_t* total=nullptr) {
     assert(ok==error.empty());
     return ok;
 }
+MarkedReadStatus ReadStatus(const Bytes& bytes,MarkedRecording& result) {
+    std::string error;
+    const auto status=ReadMarkedRecordingStatus(bytes.size(),[&](uint64_t at,void* out,size_t n){
+        assert(at<=bytes.size() && n<=bytes.size()-at);
+        std::memcpy(out,bytes.data()+at,n);
+        return true;
+    },result,error);
+    assert((status==MarkedReadStatus::Read)==error.empty());
+    return status;
+}
 void RejectMissingAudio(const Bytes& bytes,unsigned format) {
     MarkedRecording mark;
     auto truncated=bytes;
@@ -65,7 +75,7 @@ void RejectMissingAudio(const Bytes& bytes,unsigned format) {
             at+=4+(size_t(bytes[at+1])<<16)+(size_t(bytes[at+2])<<8)+bytes[at+3];
         } while(!last);
         truncated.resize(at+2); // The sync bytes survive, but the frame does not.
-        assert(!Read(truncated,mark));
+        assert(ReadStatus(truncated,mark)==MarkedReadStatus::Invalid);
     } else if(format==1) {
         size_t at=0;
         unsigned packets=0;
@@ -83,12 +93,12 @@ void RejectMissingAudio(const Bytes& bytes,unsigned format) {
                     assert(count<255);
                     truncated[at+26]=uint8_t(count+1);
                     truncated.insert(truncated.begin()+at+27+count,1);
-                    assert(!Read(truncated,mark));
+                    assert(ReadStatus(truncated,mark)==MarkedReadStatus::Invalid);
                 }
                 if(packets==3) {
                     truncated=bytes;
                     truncated.resize(body); // Header packets survive without audio.
-                    assert(!Read(truncated,mark));
+                    assert(ReadStatus(truncated,mark)==MarkedReadStatus::Invalid);
                     return;
                 }
             }
@@ -99,17 +109,17 @@ void RejectMissingAudio(const Bytes& bytes,unsigned format) {
         size_t at=10+(size_t(bytes[6])<<21)+(size_t(bytes[7])<<14)+(size_t(bytes[8])<<7)+bytes[9];
         truncated.resize(at);
         truncated.push_back(1); // Intact ID3 with one arbitrary byte after it.
-        assert(!Read(truncated,mark));
+        assert(ReadStatus(truncated,mark)==MarkedReadStatus::Invalid);
         truncated=bytes;
         truncated.resize(at+4); // A real MPEG header cannot fit its frame.
-        assert(!Read(truncated,mark));
+        assert(ReadStatus(truncated,mark)==MarkedReadStatus::Invalid);
     } else {
         for(size_t at=0;at<bytes.size();) {
             const auto size=(size_t(bytes[at])<<24)|(size_t(bytes[at+1])<<16)|(size_t(bytes[at+2])<<8)|bytes[at+3];
             assert(size>=8 && size<=bytes.size()-at);
             if(!std::memcmp(bytes.data()+at+4,"mdat",4)) {
                 truncated.erase(truncated.begin()+at,truncated.begin()+at+size);
-                assert(!Read(truncated,mark));
+                assert(ReadStatus(truncated,mark)==MarkedReadStatus::Invalid);
                 return;
             }
             at+=size;
@@ -124,6 +134,34 @@ int main() {
     assert(ValidMarkedDate(stamp) && !ValidMarkedDate("1900-02-29T00:00:00Z"));
     assert(!ValidMarkedDate("2024-02-29T24:00:00Z") && !ValidMarkedDate("2024-00-01T00:00:00Z"));
 
+    MarkedRecording failed;
+    std::string failure;
+    size_t callbacks=0;
+    const MarkedReadAt unreadable=[&](uint64_t,void*,size_t){++callbacks;return false;};
+    assert(ReadMarkedRecordingStatus(0,unreadable,failed,failure)==MarkedReadStatus::Invalid);
+    assert(!callbacks && !failure.empty() && !failed.bytes);
+    assert(ReadMarkedRecordingStatus(7,unreadable,failed,failure)==MarkedReadStatus::Invalid);
+    assert(!callbacks);
+    assert(ReadMarkedRecordingStatus(8,unreadable,failed,failure)==MarkedReadStatus::Unavailable);
+    assert(callbacks==1 && !failed.bytes && failed.uri.empty());
+    assert(!ReadMarkedRecording(8,unreadable,failed,failure));
+    assert(ReadStatus(Bytes(8),failed)==MarkedReadStatus::Invalid);
+    // Exhausting the parser's operation budget is a logical rejection, even
+    // though every requested read succeeds.
+    Bytes many_boxes(8*200001);
+    for(size_t at=0;at<many_boxes.size();at+=8) {
+        many_boxes[at+3]=8;
+        std::memcpy(many_boxes.data()+at+4,at?"free":"ftyp",4);
+    }
+    callbacks=0;
+    assert(ReadMarkedRecordingStatus(many_boxes.size(),[&](uint64_t at,void* dest,size_t n){
+        ++callbacks;
+        assert(at<=many_boxes.size() && n<=many_boxes.size()-at);
+        std::memcpy(dest,many_boxes.data()+at,n);
+        return true;
+    },failed,failure)==MarkedReadStatus::Invalid);
+    assert(callbacks==200000);
+
     Catalog catalog;catalog.spotify_uri=uri;
     for(unsigned format=0;format<4;++format) {
         auto episode_tags=TagsFor(format);
@@ -137,6 +175,15 @@ int main() {
         auto bytes=Encode(format,tags);
         MarkedRecording mark;
         assert(Read(bytes,mark) && mark.uri==uri && mark.owned && mark.complete && mark.saved_utc.empty());
+        assert(ReadStatus(bytes,mark)==MarkedReadStatus::Read);
+        size_t reads=0;
+        assert(ReadMarkedRecordingStatus(bytes.size(),[&](uint64_t at,void* dest,size_t n){
+            if(++reads==2)return false;
+            assert(at<=bytes.size() && n<=bytes.size()-at);
+            std::memcpy(dest,bytes.data()+at,n);
+            return true;
+        },mark,failure)==MarkedReadStatus::Unavailable);
+        assert(reads==2 && mark.uri.empty() && !mark.bytes);
         RecordingFile inspected;
         assert(InspectRecording(bytes.data(),bytes.size(),inspected));
         assert(inspected.complete && inspected.owned);
@@ -160,6 +207,7 @@ int main() {
         tags.fields.emplace_back("HISTORY_SAVED_UTC","2024-02-30T23:59:59Z");
         bytes=Encode(format,tags);
         assert(!Read(bytes,mark));
+        assert(ReadStatus(bytes,mark)==MarkedReadStatus::Invalid);
         assert(FillRecordingMetadata(bytes,incoming,catalog,ignored,error)==MetadataUpdate::Unchanged);
 
         tags.fields.back().second=stamp;

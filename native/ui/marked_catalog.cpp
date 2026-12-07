@@ -374,6 +374,7 @@ enum class RefreshStatus { Complete, Retry, Cancelled };
 struct RefreshResult {
     RefreshStatus status;
     std::optional<Row> row;
+    std::optional<MarkedReadStatus> read_status = std::nullopt;
 };
 
 RefreshResult Refresh(Database& db, CatalogPath& path, const fs::path& relative,
@@ -409,10 +410,23 @@ RefreshResult Refresh(Database& db, CatalogPath& path, const fs::path& relative,
 
     MarkedRecording record;
     std::string error;
-    if (!ReadMarkedRecording(path.Native(), record, error)) {
+    const auto discard_invalid = [&]() -> RefreshResult {
+        if (!Current(epoch, scan)) return {RefreshStatus::Cancelled,{}};
+        Stamp after;
+        if (path.Check(relative, &after) != FileStatus::Available || !(stamp == after)) {
+            if (stats) ++stats->errors;
+            WarnFile("recording changed during catalog read", key);
+            return {RefreshStatus::Retry,{}};
+        }
+        WarnFile("invalid recording metadata", key, error);
+        return {record_change(db.Erase(key),true),{},MarkedReadStatus::Invalid};
+    };
+    auto read_status = ReadMarkedRecordingStatus(path.Native(), record, error);
+    if (read_status == MarkedReadStatus::Invalid) return discard_invalid();
+    if (read_status == MarkedReadStatus::Unavailable) {
         if (stats) ++stats->errors;
         WarnFile("could not read recording metadata", key, error);
-        return {RefreshStatus::Retry,{}};
+        return {RefreshStatus::Retry,{},read_status};
     }
     if (scan && record.complete && record.owned && ValidSpotifyTrackUri(record.uri) &&
         record.saved_utc.empty() && Current(epoch, scan)) {
@@ -421,11 +435,17 @@ RefreshResult Refresh(Database& db, CatalogPath& path, const fs::path& relative,
             if (!Current(epoch, scan)) return {RefreshStatus::Cancelled,{}};
             const bool backfilled = BackfillMarkedDate(path.Native(), settings.generation);
             if (!Current(epoch, scan)) return {RefreshStatus::Cancelled,{}};
-            if (!backfilled || path.Check(relative, &stamp) != FileStatus::Available ||
-                !ReadMarkedRecording(path.Native(), record, error)) {
+            if (!backfilled || path.Check(relative, &stamp) != FileStatus::Available) {
                 if (stats) ++stats->errors;
                 WarnFile("could not backfill recording date", key, error);
                 return {RefreshStatus::Retry,{}};
+            }
+            read_status = ReadMarkedRecordingStatus(path.Native(), record, error);
+            if (read_status == MarkedReadStatus::Invalid) return discard_invalid();
+            if (read_status == MarkedReadStatus::Unavailable) {
+                if (stats) ++stats->errors;
+                WarnFile("could not backfill recording date", key, error);
+                return {RefreshStatus::Retry,{},read_status};
             }
         } else {
             WarnFile("recording date is missing and metadata updates are disabled", key);
@@ -440,11 +460,11 @@ RefreshResult Refresh(Database& db, CatalogPath& path, const fs::path& relative,
     }
     if (!record.complete || !record.owned || !ValidSpotifyTrackUri(record.uri) ||
         !ValidMarkedDate(record.saved_utc)) {
-        return {record_change(db.Erase(key),true),{}};
+        return {record_change(db.Erase(key),true),{},read_status};
     }
     Row row{std::move(key), std::move(record.uri), std::move(record.saved_utc), stamp};
     const auto refreshed=record_change(db.Upsert(row),false);
-    return {refreshed,std::move(row)};
+    return {refreshed,std::move(row),read_status};
 }
 
 struct Scan {
@@ -653,15 +673,40 @@ DWORD WINAPI Run(void*) {
             } else if (!file.path.empty()) {
                 const auto relative = RelativeTo(root, Normalize(file.path));
                 if(relative.empty())continue;
-                if(file.index_pending&&available)
-                    file.index_pending=Refresh(db,path,relative,epoch,0).status==RefreshStatus::Retry;
+                std::optional<MarkedReadStatus> read_status;
+                if(file.index_pending&&available) {
+                    const auto refreshed=Refresh(db,path,relative,epoch,0);
+                    file.index_pending=refreshed.status==RefreshStatus::Retry;
+                    read_status=refreshed.read_status;
+                }
                 RefreshPermit permit{epoch,0,root.wstring()};
                 Stamp playlist_stamp;
                 // A replaced/deleted publication cannot update a playlist. Access
                 // failures remain pending until the recording can be checked.
-                if(file.playlist_pending&&available&&path.Check(relative,&playlist_stamp)==FileStatus::Missing)
-                    file.playlist_pending=false;
                 if(file.playlist_pending&&available) {
+                    if(read_status==MarkedReadStatus::Invalid)file.playlist_pending=false;
+                    else if(read_status!=MarkedReadStatus::Unavailable) {
+                        const auto status=path.Check(relative,&playlist_stamp);
+                        if(status==FileStatus::Missing)file.playlist_pending=false;
+                        else if(status==FileStatus::Available&&!read_status) {
+                            // Index work may already have completed before a playlist
+                            // retry. Recheck metadata so corruption ends that retry too.
+                            MarkedRecording record;std::string error;
+                            read_status=ReadMarkedRecordingStatus(path.Native(),record,error);
+                            if(read_status==MarkedReadStatus::Invalid) {
+                                Stamp after;
+                                if(CanRefresh(&permit)&&path.Check(relative,&after)==FileStatus::Available&&
+                                   playlist_stamp==after) {
+                                    const auto removed=db.Erase(relative.u8string());
+                                    Changed(epoch,removed);
+                                    file.index_pending=removed==Mutation::Failed;
+                                    file.playlist_pending=false;
+                                }
+                            }
+                        }
+                    }
+                }
+                if(file.playlist_pending&&available&&read_status==MarkedReadStatus::Read) {
                     std::wstring error;
                     // Publication carries its own Catalog, including episodes.
                     // Each operation retains its own retry state: a playlist write

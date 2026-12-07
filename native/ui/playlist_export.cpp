@@ -412,13 +412,14 @@ bool RefreshSavedPlaylistsForTrack(const std::wstring& library,const std::wstrin
         const auto root=fs::path(library).lexically_normal();
         if(!root.is_absolute()||!PlainDirectory(root)||!ValidSpotifyMediaUri(track.spotify_uri)||
            (permit&&!permit(context)))throw std::runtime_error("invalid playlist refresh");
-        PlaylistDatabase database;std::vector<std::string> playlists;
+        PlaylistDatabase database;std::vector<std::string> playlists;bool registered=false;
         // Wait for an in-flight export to register its membership before reading.
         // Release this barrier before each update opens its own transaction.
-        if(!database.Open(root)||!database.Begin()||!database.PlaylistsContaining(track.spotify_uri,playlists))
+        if(!database.Open(root)||!database.Begin()||!database.HasMembership(track.spotify_uri,registered))
             throw std::runtime_error("cannot read playlist memberships");
-        if(!playlists.empty()&&!database.UpdateLiveTrackPath(track.spotify_uri,VerifiedPlaylistAudio(root,audio_path,track)))
+        if(registered&&!database.UpdateLiveTrackPath(track.spotify_uri,VerifiedPlaylistAudio(root,audio_path,track)))
             throw std::runtime_error("cannot update live playlist counts");
+        if(!database.SavedPlaylistsContaining(track.spotify_uri,playlists))throw std::runtime_error("cannot read saved playlists");
         if((permit&&!permit(context))||!database.Commit())throw std::runtime_error("cannot commit playlist counts");
         bool success=true;
         for(const auto& uri:playlists) {
@@ -486,7 +487,7 @@ bool RefreshPlaylistExports(const std::wstring& library,PlaylistRefreshResult& r
                 Catalog track;track.spotify_uri=line.uri;snapshot.tracks.push_back(std::move(track));
                 const auto match=found.find(line.uri);paths.push_back(match==found.end()?fs::path{}:match->second);
             }
-            if(!database.Store(snapshot,paths,file.path.native(),file.saved_utc)) {
+            if(!database.Store(snapshot,paths,file.path.native(),file.saved_utc,PlaylistStoreMode::LegacyImport)) {
                 error=L"The legacy playlist details could not be saved.";return false;
             }
         }

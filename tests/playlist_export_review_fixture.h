@@ -5,6 +5,8 @@ static void (*playlist_commit_hook)(void*)=nullptr;
 static void* playlist_commit_context=nullptr;
 static void (*playlist_begin_hook)(void*)=nullptr;
 static void* playlist_begin_context=nullptr;
+static bool count_playlist_database_opens=false;
+static unsigned playlist_database_opens=0;
 static int PlaylistReviewTrace(unsigned event,void*,void* statement,void*) {
     if(event==SQLITE_TRACE_STMT&&playlist_begin_hook&&
        std::strcmp(sqlite3_sql(static_cast<sqlite3_stmt*>(statement)),"BEGIN IMMEDIATE")==0) {
@@ -17,7 +19,67 @@ static int PlaylistReviewTrace(unsigned event,void*,void* statement,void*) {
     return 0;
 }
 static int PlaylistReviewExtension(sqlite3* database,char**,const sqlite3_api_routines*) {
+    if(count_playlist_database_opens)++playlist_database_opens;
     return sqlite3_trace_v2(database,SQLITE_TRACE_PROFILE|SQLITE_TRACE_STMT,PlaylistReviewTrace,nullptr);
+}
+
+static void RunCachedOnlyPlaylistSaveCostTest(const fs::path& parent) {
+    const auto before=indexed_root;
+    const auto root=parent/L"Cached-only save cost";fs::create_directories(root);indexed_root=root;
+    Catalog track;track.spotify_uri="spotify:track:"+std::string(22,'N');track.title=L"Arriving";
+    {
+        PlaylistDatabase database;assert(database.Open(root)&&database.Begin());
+        for(unsigned index=0;index<100;++index) {
+            PlaylistSnapshot snapshot;snapshot.uri="spotify:playlist:"+std::string(19,'C')+std::to_string(100+index);
+            snapshot.name=L"Cached";snapshot.tracks={track};
+            assert(database.Store(snapshot,{{}}));
+        }
+        assert(database.Commit());
+    }
+    const auto audio=root/L"Arriving.flac";Flac(audio,track.spotify_uri);
+    const auto extension=PlaylistReviewExtension;void (*entry)()=nullptr;
+    static_assert(sizeof(entry)==sizeof(extension));std::memcpy(&entry,&extension,sizeof(entry));
+    assert(sqlite3_auto_extension(entry)==SQLITE_OK);
+    count_playlist_database_opens=true;playlist_database_opens=0;
+    std::wstring error;const bool updated=RefreshSavedPlaylistsForTrack(root.native(),audio.native(),track,error);
+    count_playlist_database_opens=false;
+    assert(sqlite3_cancel_auto_extension(entry));
+    assert(updated&&playlist_database_opens==1&&!fs::exists(root/L"PlayLists"));
+    auto raw=sqlite::Open(MarkedCatalogPath(current_settings.data_root,root.native()).u8string(),SQLITE_OPEN_READONLY,"win32-longpath");assert(raw);
+    auto query=sqlite::Prepare(raw,"SELECT count(*) FROM playlist_details WHERE total=1 AND local=1");assert(query);
+    sqlite::Execution row(query);assert(row.Step()==SQLITE_ROW&&row.Integer(0)==100);
+    indexed_root=before;
+}
+
+static void RunPlaylistCorruptPathTest(const fs::path& parent) {
+    const auto before=indexed_root;
+    const auto root=parent/L"Invalid versus locked recording";fs::create_directories(root);indexed_root=root;
+    const auto audio=root/L"Previously valid.flac";
+    Catalog track;track.spotify_uri="spotify:track:"+std::string(22,'Z');track.title=L"Known";
+    Flac(audio,track.spotify_uri);
+    PlaylistSnapshot snapshot;snapshot.uri="spotify:playlist:"+std::string(22,'Z');snapshot.name=L"Known";snapshot.tracks={track};
+    PlaylistExportOptions options;options.root=root.native();PlaylistExportResult result;PlaylistDetails detail;
+    MarkedRecording recording;std::string reason;std::wstring error;
+    assert(WritePlaylistExport(snapshot,options,result,error));
+    const auto lock=CreateFileW(WindowsPath(audio.native()).c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr);
+    assert(lock!=INVALID_HANDLE_VALUE&&ReadMarkedRecordingStatus(audio.native(),recording,reason)==MarkedReadStatus::Unavailable);
+    {PlaylistDatabase database;assert(database.Open(root)&&database.RefreshCounts(root,nullptr,nullptr));}
+    assert(ReadPlaylistDetails(options.root,snapshot.uri,detail,error)&&detail.local==1);
+    CloseHandle(lock);
+    for(const auto& bytes:{std::string{},std::string("garbage!")}) {
+        {PlaylistDatabase database;assert(database.Open(root)&&database.Begin());
+            assert(database.UpdateTrackPath(snapshot.uri,track.spotify_uri,audio)&&database.Commit());}
+        Write(audio,bytes);
+        assert(ReadMarkedRecordingStatus(audio.native(),recording,reason)==MarkedReadStatus::Invalid);
+        {PlaylistDatabase database;assert(database.Open(root)&&database.RefreshCounts(root,nullptr,nullptr));}
+        assert(ReadPlaylistDetails(options.root,snapshot.uri,detail,error)&&detail.local==0);
+        auto raw=sqlite::Open(MarkedCatalogPath(current_settings.data_root,root.native()).u8string(),SQLITE_OPEN_READONLY,"win32-longpath");assert(raw);
+        auto query=sqlite::Prepare(raw,"SELECT local_path FROM playlist_entries UNION ALL SELECT local_path FROM playlist_export_entries");assert(query);
+        sqlite::Execution rows(query);assert(rows.Step()==SQLITE_ROW&&rows.Text(0).empty());
+        assert(rows.Step()==SQLITE_ROW&&rows.Text(0).empty()&&rows.Step()==SQLITE_DONE);
+    }
+    assert(UpdatePlaylistDetails(snapshot,options,detail,error)&&detail.local==0);
+    indexed_root=before;
 }
 
 static void RunPlaylistLiveRegistrationTest(const fs::path& parent) {
@@ -183,15 +245,22 @@ static void RunPlaylistExportReviewTests(const fs::path& parent) {
     assert(Read(result.path).find("#FLOGGFY-URI:"+b)!=std::string::npos);
     // Playback may have cached a legacy playlist before its file is rebuilt.
     auto legacy=snapshot;legacy.uri="spotify:playlist:"+std::string(22,'L');legacy.name=L"Cached legacy";
-    assert(UpdatePlaylistDetails(legacy,options,details,error)&&!details.saved);
+    legacy.unavailable.insert(1);
+    assert(UpdatePlaylistDetails(legacy,options,details,error)&&!details.saved&&details.total==2&&details.local==2);
     const auto legacy_path=root/L"PlayLists"/L"Legacy.m3u8";
-    Write(legacy_path,"#EXTM3U\n#FLOGGFY-PLAYLIST:"+legacy.uri+"\n#PLAYLIST:Legacy export\n#FLOGGFY-URI:"+a+"\nold.flac\n");
+    Write(legacy_path,"#EXTM3U\n#FLOGGFY-PLAYLIST:"+legacy.uri+
+        "\n#FLOGGFY-SAVED:2021-02-03T04:05:06Z\n#PLAYLIST:Legacy export\n#FLOGGFY-URI:"+a+"\nold.flac\n");
     PlaylistRefreshResult refresh;
     assert(RefreshPlaylistExports(options.root,refresh,error));
     assert(ReadPlaylistDetails(options.root,legacy.uri,details,error)&&details.saved&&details.path==legacy_path.native());
-    assert(details.total==1&&details.local==1);
+    assert(details.total==2&&details.local==2&&details.unavailable==1&&details.name==legacy.name&&
+           details.saved_utc==L"2021-02-03T04:05:06Z");
+    {PlaylistDatabase database;std::vector<PlaylistStoredEntry> entries;
+        assert(database.Open(root)&&database.ReadEntries(legacy.uri,entries)&&entries.size()==1&&entries[0].uri==a);}
     RunPlaylistRebuildOwnershipTest(parent);
     RunPlaylistLiveSaveTest(parent);
     RunPlaylistLiveRegistrationTest(parent);
+    RunPlaylistCorruptPathTest(parent);
+    RunCachedOnlyPlaylistSaveCostTest(parent);
     indexed_root=previous_root;
 }
