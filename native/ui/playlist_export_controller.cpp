@@ -56,6 +56,10 @@ void Options(Job& job,const Settings& settings) {
 void CancelBackground(State& state) {
     if(state.job&&state.job->Background()) {state.job->canceled=true;state.job.reset();}
 }
+void RetryDetails(State& state) {
+    ++state.retries;
+    state.next_refresh=GetTickCount64()+(state.retries>=3?60000:10000);
+}
 void Root(State& state,const std::wstring& root) {
     if(state.root==root)return;
     CancelBackground(state);state.root=root;state.details={};state.ready=false;
@@ -84,7 +88,7 @@ DWORD WINAPI DetailsWorker(void* value) {
         state.job.reset();
         if(job->work==Work::UpdateDetails) {
             if(updated){state.retries=0;state.next_refresh=GetTickCount64()+60000;}
-            else {++state.retries;state.next_refresh=GetTickCount64()+10000;}
+            else RetryDetails(state);
         }
     }
     return 0;
@@ -97,7 +101,7 @@ bool StartDetailsWorker(const std::shared_ptr<Job>& job) noexcept {
     }catch(...) {/* Failed dispatch must release the background slot too. */}
     auto& state=Shared();std::lock_guard<std::mutex> guard(state.mutex);
     if(state.job==job) {
-        state.job.reset();++state.retries;state.next_refresh=GetTickCount64()+10000;
+        state.job.reset();RetryDetails(state);
     }
     return false;
 }
@@ -189,7 +193,10 @@ std::wstring PlaylistExportPollScript() {
         Root(state,settings.root);
         if(state.job&&!state.job->running&&GetTickCount64()-state.job->started>45000) {
             expired=std::move(state.job);
-            if(expired->Background()){++state.retries;state.next_refresh=GetTickCount64()+10000;}
+            if(expired->Background())RetryDetails(state);
+        }
+        if(state.retries>=3&&GetTickCount64()>=state.next_refresh) {
+            state.retries=0;state.read_pending=!state.context_uri.empty();
         }
         if(!state.job&&!state.root.empty()&&!state.context_uri.empty()) {
             if(state.read_pending) {
@@ -241,7 +248,7 @@ void ConsumePlaylistExportMessage(std::wstring_view message) noexcept {
                 job=state.job;job->running=true;
             } else {
                 state.job.reset();
-                if(background){++state.retries;state.next_refresh=GetTickCount64()+10000;}
+                if(background)RetryDetails(state);
                 if(error.empty())error=L"The complete playlist could not be read. Try exporting again.";
             }
         }

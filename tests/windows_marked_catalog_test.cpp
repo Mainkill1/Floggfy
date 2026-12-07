@@ -276,8 +276,10 @@ int main() {
     fs::copy_file(a,migrated/a.filename());
     const auto original_audio_size=fs::file_size(migrated/a.filename());
     Configure(migrated.wstring(),true);
-    assert(Query()==early);
     const auto migrated_db=history::MarkedCatalogPath(test_data_root,migrated.wstring());
+    // Changing libraries prepares and migrates the DB without a renderer query.
+    WaitFor([&] { return fs::is_regular_file(migrated_db); });
+    assert(Query()==early);
     assert(fs::is_regular_file(migrated_db));
     assert(!fs::exists(migrated/L"Floggfy-marked.db"));
     assert(fs::is_regular_file(migrated_db.parent_path()/L"Legacy-marked.db"));
@@ -316,6 +318,15 @@ int main() {
     assert(sqlite3_prepare_v2(migrated_connection,"SELECT value FROM migration_evidence WHERE value='committed WAL'",-1,&evidence,nullptr)==SQLITE_OK);
     assert(sqlite3_step(evidence)==SQLITE_ROW);
     sqlite3_finalize(evidence);sqlite3_close(migrated_connection);sqlite3_close(wal_source);
+
+    // Playlist metadata also needs legacy migration while Saved marking is off.
+    const auto disabled_library=base/L"disabled-legacy";
+    fs::create_directory(disabled_library);
+    fs::copy_file(migrated_db,disabled_library/L"Floggfy-marked.db");
+    Configure(disabled_library.wstring(),false);
+    const auto disabled_db=history::MarkedCatalogPath(test_data_root,disabled_library.wstring());
+    WaitFor([&] { return fs::is_regular_file(disabled_db); });
+    assert(!history::QueueMarkedQuery("still_disabled",{uri})&&!history::ToggleMarkedRebuild());
 
     assert(!history::QueueMarkedQuery("invalid token", {uri}));
     assert(!history::QueueMarkedQuery("large", std::vector<std::string>(257, uri)));

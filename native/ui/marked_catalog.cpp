@@ -10,6 +10,7 @@
 #include "../tooling/runtime_paths.h"
 #include <algorithm>
 #include <condition_variable>
+#include <chrono>
 #include <deque>
 #include <filesystem>
 #include <iterator>
@@ -581,20 +582,22 @@ DWORD WINAPI Run(void*) {
     CatalogPath path;
     Database db;
     Scan scan;
-    bool open_warning = false;
+    bool open_warning = false, initialize_pending = false;
     for (;;) {
         std::shared_ptr<const Query> query;
         std::wstring file, next_root;
         std::uint64_t next_epoch, next_scan;
         {
             std::unique_lock<std::mutex> lock(state.mutex);
-            state.wake.wait(lock, [&] {
+            const auto work_ready = [&] {
                 return state.stopped || state.epoch != epoch || state.query_pending || !state.files.empty() ||
                     state.rebuilding || scan.sequence != 0;
-            });
+            };
+            if (initialize_pending) state.wake.wait_for(lock, std::chrono::seconds(1), work_ready);
+            else state.wake.wait(lock, work_ready);
             if (state.stopped) return 0;
             next_epoch = state.epoch;
-            if (next_epoch != epoch && state.enabled) next_root = state.root;
+            if (next_epoch != epoch) next_root = state.root;
             next_scan = state.rebuilding ? state.scan : 0;
             if (state.query_pending) {
                 query = state.query;
@@ -614,10 +617,12 @@ DWORD WINAPI Run(void*) {
                 path.Reset(normalized.native());
                 root = std::move(normalized);
                 open_warning = false;
+                initialize_pending = !root.empty();
             }
             if (scan.sequence != next_scan) scan.Reset(next_scan);
-            if (root.empty() || (!query && file.empty() && !next_scan) || !Current(epoch)) continue;
+            if (root.empty() || (!initialize_pending && !query && file.empty() && !next_scan) || !Current(epoch)) continue;
             const bool available = db.Open(root);
+            initialize_pending = !available;
             if (!available && !open_warning) Warn("could not open the save root database");
             open_warning = !available;
             if (query) {
@@ -625,7 +630,7 @@ DWORD WINAPI Run(void*) {
             } else if (!file.empty()) {
                 const auto relative = RelativeTo(root, Normalize(file));
                 if (available && !relative.empty()) Refresh(db, path, relative, epoch, 0);
-            } else if (!available || !scan.Step(db, path, epoch)) {
+            } else if (next_scan && (!available || !scan.Step(db, path, epoch))) {
                 if (!available) ++scan.stats.errors;
                 FinishScan(epoch, next_scan, scan.stats);
             }
@@ -655,7 +660,7 @@ void ConfigureMarkedCatalog(const std::wstring& root, bool enabled) {
     enabled = enabled && !root.empty();
     if (state.stopped) return;
     if (state.root == root && state.enabled == enabled) {
-        if (enabled && !state.worker) Start(state);
+        if (!root.empty() && !state.worker) Start(state);
         return;
     }
     state.root = root;
@@ -663,7 +668,7 @@ void ConfigureMarkedCatalog(const std::wstring& root, bool enabled) {
     state.ClearWork();
     ++state.epoch;
     ++state.revision;
-    if (enabled) Start(state);
+    if (!root.empty()) Start(state);
     state.wake.notify_one();
 }
 

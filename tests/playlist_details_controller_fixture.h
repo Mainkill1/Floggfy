@@ -78,8 +78,11 @@ static void RunPlaylistDetailsControllerTests() {
         assert(!state.job&&state.retries==retry+1&&pending_workers.empty());
         history::PlaylistExportPollScript();assert(!state.job);
     }
-    state.next_refresh=0;history::PlaylistExportPollScript();assert(!state.job);
     assert(notification==note_before);
+    // Retry the disk read after the cooldown so delayed migration can recover.
+    state.next_refresh=0;history::PlaylistExportPollScript();
+    assert(state.job&&state.job->work==history::Work::ReadDetails);
+    RunWorker();assert(history::ReadPlayingPlaylistDetails(details));
 
     // Allocation and OS dispatch failures release the background slot, back off
     // and leave explicit user work available.
