@@ -1467,11 +1467,11 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
         LogEvent(PublicationLogKind(status,newly_saved),event,detail+" | "+identity);return status;
     };
     auto acknowledge=[&](bool& acknowledged,const std::wstring& path,
-                         const Quality& quality,size_t bytes,const char* event) {
+                         const Quality& quality,size_t bytes,const char* event,const Catalog& saved_catalog) {
         if(!acknowledged) {
             RecordRecentDownload(heard.media.artist+L" - "+heard.media.title,path,bytes);
             const auto live=GetSettings();
-            if(live.marked_when_downloaded)QueueMarkedFile(live.root,path);
+            QueueMarkedFile(live.root,path,&saved_catalog);
             acknowledged=true;
             RefreshSongDestination();
         }
@@ -1484,12 +1484,12 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
         if(recovered==FilePublication::ResourceWait)return finish(Publication::Blocked,"deferred","upgrade recovery memory unavailable; committed recording retained");
         if(recovered==FilePublication::Failed)
             return finish(Publication::RetryIO,"deferred","committed format upgrade awaits verification/cleanup at its original destination");
-        return acknowledge(receipt.acknowledged,receipt.destination,receipt.quality,published,"upgraded");
+        return acknowledge(receipt.acknowledged,receipt.destination,receipt.quality,published,"upgraded",receipt.catalog);
     }
     if(c.publication_committed) {
         if(!VerifiedExistingPublication(c.committed_destination,c.publication_artifact.catalog))
             return finish(Publication::RetryIO,"deferred","committed recording awaits acknowledgement at its original destination");
-        return acknowledge(c.publication_acknowledged,c.committed_destination,c.committed_quality,c.committed_bytes,"finished");
+        return acknowledge(c.publication_acknowledged,c.committed_destination,c.committed_quality,c.committed_bytes,"finished",c.publication_artifact.catalog);
     }
     SYSTEMTIME t; GetSystemTime(&t); wchar_t stamp[64];
     swprintf(stamp,64,L"%04u-%02u-%02uT%02u:%02u:%02uZ",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);
@@ -1657,7 +1657,7 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
     if(!ReadImageInfo(tags.cover,artwork) && !(publication==FilePublication::Upgraded && had_artwork))
         LogEvent(LogKind::Diagnostic,"metadata","artwork unavailable for completed publication");
     RecordRecentDownload(heard.media.artist+L" - "+heard.media.title,destination,published_bytes);
-    if(settings.marked_when_downloaded)QueueMarkedFile(settings.root,destination);
+    QueueMarkedFile(settings.root,destination,&catalog);
     if(c.format_receipt.committed)c.format_receipt.acknowledged=true;
     c.publication_acknowledged=true;
     return finish(Publication::Saved,publication==FilePublication::Upgraded ? "upgraded" : "finished",

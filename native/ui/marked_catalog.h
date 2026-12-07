@@ -6,7 +6,8 @@
 
 namespace history {
 void ConfigureMarkedCatalog(const std::wstring& root, bool enabled);
-void QueueMarkedFile(const std::wstring& root, const std::wstring& path);
+struct Catalog;
+void QueueMarkedFile(const std::wstring& root, const std::wstring& path,const Catalog* saved_track=nullptr);
 bool ToggleMarkedRebuild();
 bool MarkedRebuildRunning();
 std::uint64_t MarkedCatalogRevision();

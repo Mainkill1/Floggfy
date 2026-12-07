@@ -47,6 +47,18 @@ static HANDLE WINAPI RunClickWorker(LPSECURITY_ATTRIBUTES,SIZE_T,LPTHREAD_START_
   if(thread)entry(value);
   return thread;
 }
+static std::wstring copied_playlist_url;
+static bool clipboard_available=true,clipboard_write_succeeds=true;
+BOOL WINAPI TestOpenClipboard(HWND){return clipboard_available;}
+BOOL WINAPI TestCloseClipboard(){return TRUE;}
+BOOL WINAPI TestEmptyClipboard(){return TRUE;}
+HANDLE WINAPI TestSetClipboardData(UINT format,HANDLE data) {
+  assert(format==CF_UNICODETEXT);
+  if(!clipboard_write_succeeds)return nullptr;
+  const auto* text=static_cast<const wchar_t*>(GlobalLock(data));assert(text);
+  copied_playlist_url=text;GlobalUnlock(data);GlobalFree(data);
+  return reinterpret_cast<HANDLE>(1);
+}
 static bool network_available=true,network_enabled=false,network_change_succeeds=true;
 static bool network_setting_succeeds=true;
 static unsigned network_set_calls=0,network_fail_on_call=0;
@@ -92,8 +104,18 @@ namespace history {bool SetBlockUpdatesForMenuTest(bool);bool SetNetworkKillSwit
 #define ReadRecentDownloads ReadRecentDownloadsForMenuTest
 #define VirtualQuery CountQuery
 #define BeginPlaylistRebuild BeginPlaylistRebuildForMenuTest
+#define ReadPlayingPlaylistDetails ReadPlayingPlaylistDetailsForMenuTest
+#define OpenClipboard TestOpenClipboard
+#define CloseClipboard TestCloseClipboard
+#define EmptyClipboard TestEmptyClipboard
+#define SetClipboardData TestSetClipboardData
 #include "../native/ui/to_disk_menu.cpp"
+#undef OpenClipboard
+#undef CloseClipboard
+#undef EmptyClipboard
+#undef SetClipboardData
 #undef BeginPlaylistRebuild
+#undef ReadPlayingPlaylistDetails
 #undef LogEvent
 #undef PickSaveLocation
 #undef SetNetworkKillSwitch
@@ -117,11 +139,17 @@ static std::wstring published_song_file;
 static void SetSongFile(std::uint64_t identity,const std::wstring& file) {
   published_song_id=identity;published_song_file=file;published_song_generation=history::GetSettings().generation;
 }
+static history::PlaylistDetails published_playlist;
+static bool playlist_details_ready=false;
+static unsigned playlist_details_reads=0;
 static unsigned playlist_exports=0;
 static bool playlist_export_ready=true;
 static unsigned playlist_rebuilds=0;
 static bool playlist_rebuild_ready=true;
 namespace history {
+bool ReadPlayingPlaylistDetailsForMenuTest(PlaylistDetails& details) {
+  ++playlist_details_reads;details=published_playlist;return playlist_details_ready;
+}
 bool BeginPlaylistRebuildForMenuTest(const Settings& settings){assert(settings.root==GetSettings().root);++playlist_rebuilds;return playlist_rebuild_ready;}
 bool QueuePlayingPlaylistExport(){++playlist_exports;return playlist_export_ready;}
 bool SetBlockUpdatesForMenuTest(bool enabled){return updates_setting_succeeds&&SetBlockUpdates(enabled);}
@@ -930,6 +958,74 @@ int main(int argc,char** argv) {
   assert(Format(&wrapped.api,&child.api,&rendered)==0);
   assert(rendered.str==old_label.data() && child.refs==1);
   child.api.methods[0]=old_method;
+  // Playlist rows consume only RAM and bind the visible name and reveal target
+  // together. A later background publication cannot redirect an open menu.
+  const auto playlist_fs_before=filesystem_calls,playlist_shell_before=shell_calls;
+  const auto playlist_folders_before=folder_opens;
+  published_playlist.uri="spotify:playlist:"+std::string(22,'P');
+  published_playlist.name=L"Night & café\nMix";published_playlist.path=L"C:\\Saved\\Playlists\\Night.m3u8";
+  published_playlist.total=3;published_playlist.local=2;published_playlist.unavailable=1;published_playlist.saved=true;
+  playlist_details_ready=true;build_root();
+  assert(Index(&child.api,playlist_name_id)<0);
+  const auto name_row=size_t(Index(&playlist.api,playlist_name_id));
+  assert(Index(&playlist.api,playlist_name_id)>Index(&playlist.api,playlist_unavailable_id));
+  assert(playlist.entries[name_row].visible&&playlist.entries[name_row].enabled&&playlist.entries[name_row].type==5);
+  assert(playlist.entries[name_row].label==L"Playlist: Night && café Mix");
+  auto& playlist_actions=*playlist.extra_children.at(playlist_name_id);
+  assert(playlist_actions.entries.size()==2&&playlist_actions.entries[0].label==L"On Disk Playlist"&&playlist_actions.entries[1].label==L"Copy Playlist URL");
+  assert(playlist_actions.entries[0].enabled&&playlist_actions.entries[1].enabled);
+  assert(playlist.entries[Index(&playlist.api,playlist_total_id)].label==L"Tracks: 3");
+  assert(playlist.entries[Index(&playlist.api,playlist_local_id)].label==L"On Disk: 2");
+  assert(playlist.entries.back().id==playlist_unavailable_count_id&&playlist.entries.back().label==L"Unavailable: 1"&&!playlist.entries.back().enabled);
+  assert(!playlist.entries[Index(&playlist.api,playlist_total_id)].enabled&&!playlist.entries[Index(&playlist.api,playlist_local_id)].enabled);
+  assert(filesystem_calls==playlist_fs_before&&shell_calls==playlist_shell_before);
+  Retain(&root.api.base);WillShow(&wrapped.api,&root.api);
+  published_playlist.uri="spotify:playlist:"+std::string(22,'Q');
+  published_playlist.name=L"Next playlist";published_playlist.path=L"C:\\Saved\\Playlists\\Next.m3u8";
+  old_label=L"Playlist: Unavailable";rendered=Text(old_label);
+  Retain(&playlist.api.base);Format(&wrapped.api,&playlist.api,&rendered);
+  assert(std::wstring(rendered.str,rendered.length)==L"Playlist: Night && café Mix");rendered.dtor(rendered.str);
+  Retain(&playlist_actions.api.base);Execute(&wrapped.api,&playlist_actions.api,playlist_copy_url_id,0);
+  assert(copied_playlist_url==L"https://open.spotify.com/playlist/"+std::wstring(22,L'P'));
+  assert(shell_calls==playlist_shell_before);
+  Retain(&playlist_actions.api.base);Execute(&wrapped.api,&playlist_actions.api,playlist_disk_id,0);
+  assert(selected_path==L"C:\\Saved\\Playlists\\Night.m3u8"&&shell_calls==playlist_shell_before+1);
+  assert(folder_opens==playlist_folders_before);
+  Retain(&playlist.api.base);Execute(&wrapped.api,&playlist.api,playlist_total_id,0);
+  Retain(&playlist.api.base);Execute(&wrapped.api,&playlist.api,playlist_local_id,0);
+  assert(original_commands==0);
+  Retain(&root.api.base);Closed(&wrapped.api,&root.api);
+  published_playlist.saved=false;published_playlist.path.clear();build_root();
+  assert(playlist.entries[name_row].visible&&playlist.entries[name_row].enabled&&playlist.entries[name_row].type==5);
+  assert(playlist.entries[name_row].label==L"Playlist: Next playlist");
+  assert(!playlist_actions.entries[0].enabled&&playlist_actions.entries[1].enabled);
+  const auto unsaved_shell=shell_calls;
+  Retain(&playlist_actions.api.base);Execute(&wrapped.api,&playlist_actions.api,playlist_disk_id,0);
+  assert(shell_calls==unsaved_shell);
+  const auto disabled_playlist_fs=filesystem_calls;
+  Retain(&playlist_actions.api.base);Execute(&wrapped.api,&playlist_actions.api,playlist_copy_url_id,0);
+  assert(filesystem_calls==disabled_playlist_fs);
+  assert(copied_playlist_url==L"https://open.spotify.com/playlist/"+std::wstring(22,L'Q'));
+  const auto clipboard_messages=message_calls;clipboard_available=false;
+  Retain(&playlist_actions.api.base);Execute(&wrapped.api,&playlist_actions.api,playlist_copy_url_id,0);
+  assert(message_calls==clipboard_messages+1);clipboard_available=true;
+  clipboard_write_succeeds=false;
+  Retain(&playlist_actions.api.base);Execute(&wrapped.api,&playlist_actions.api,playlist_copy_url_id,0);
+  assert(message_calls==clipboard_messages+2);clipboard_write_succeeds=true;
+  // The submenu keeps its status row when no playlist context is available.
+  published_playlist={};playlist_details_ready=false;build_root();
+  for(int id:{playlist_name_id,playlist_total_id,playlist_local_id,playlist_unavailable_count_id})
+    assert(playlist.entries[Index(&playlist.api,id)].visible&&!playlist.entries[Index(&playlist.api,id)].enabled);
+  assert(playlist.entries[name_row].label==L"Playlist: No playlist playing");
+  // A pending opening may accept only the result for its original URI.
+  published_playlist.uri="spotify:playlist:"+std::string(22,'P');build_root();
+  published_playlist.uri="spotify:playlist:"+std::string(22,'Q');
+  published_playlist.name=L"Other result";playlist_details_ready=true;
+  Retain(&playlist.api.base);WillShow(&wrapped.api,&playlist.api);
+  assert(playlist.entries[name_row].visible&&playlist.entries[name_row].label==L"Playlist: Loading...");
+  published_playlist={};playlist_details_ready=false;
+  Retain(&root.api.base);Closed(&wrapped.api,&root.api);build_root();
+  std::puts("PASS: playlist rows show total/local counts from RAM, freeze reveal targets, show missing/loading states and reject another URI's pending result");
   wrapped.ClearValidation();assert(child.refs==1);
   // A previously installed submenu trampoline remains owned on startup failure.
   menu_init.Retry(0); // Start a separate simulated failure case.

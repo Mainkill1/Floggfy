@@ -1,7 +1,6 @@
 #include "legacy_update_acl.h"
 
 #include <aclapi.h>
-#include <shlobj.h>
 
 #include <new>
 #include <string>
@@ -114,15 +113,4 @@ bool RemoveLegacyUpdateAcl(const wchar_t* spotify_directory,DWORD* output) noexc
       catch(...) {Result(output,ERROR_UNHANDLED_EXCEPTION);return false;}
 }
 
-bool MigrateLegacyUpdateAcl(DWORD* output) noexcept {
-    Result(output,ERROR_SUCCESS);PWSTR local=nullptr;
-    const auto result=SHGetKnownFolderPath(FOLDERID_LocalAppData,0,nullptr,&local);
-    if(FAILED(result)) {
-        CoTaskMemFree(local);
-        Result(output,HRESULT_FACILITY(result)==FACILITY_WIN32?HRESULT_CODE(result):ERROR_PATH_NOT_FOUND);
-        return false;
-    }
-    const std::wstring spotify=std::wstring(local)+L"\\Spotify";
-    CoTaskMemFree(local);return RemoveLegacyUpdateAcl(spotify.c_str(),output);
-}
 }

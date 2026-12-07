@@ -21,32 +21,6 @@ using win32::Handle;
 HANDLE OpenLockedFile(const std::wstring& path,DWORD access=GENERIC_READ|DELETE) {
     return CreateFileW(WindowsPath(path).c_str(),access,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
 }
-std::wstring UniqueSibling(const std::wstring& path,const wchar_t* label) {
-    static volatile LONG sequence=0;
-    return path+label+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(InterlockedIncrement(&sequence));
-}
-class StagingFile {
-    Handle file_;
-    bool published_=false;
-public:
-    StagingFile()=default;
-    StagingFile(const StagingFile&)=delete;
-    StagingFile& operator=(const StagingFile&)=delete;
-    ~StagingFile() {
-        if(file_.value!=INVALID_HANDLE_VALUE && !published_)
-            win32::DeleteOnClose(file_.value);
-    }
-    bool WriteNew(const std::wstring& path,const void* bytes,size_t size) {
-        if(!bytes || !size || size>MAXDWORD)return false;
-        file_.value=CreateFileW(WindowsPath(path).c_str(),GENERIC_WRITE|DELETE,0,nullptr,
-                                CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
-        return file_.value!=INVALID_HANDLE_VALUE && WriteAllBytes(file_.value,bytes,size) && FlushFileBuffers(file_.value);
-    }
-    bool Publish(const std::wstring& path) {
-        published_=RenameWithoutReplacing(file_.value,path);
-        return published_;
-    }
-};
 bool SameFile(HANDLE handle,const std::wstring& path) {
     Handle current{CreateFileW(WindowsPath(path).c_str(),0,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
         nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};

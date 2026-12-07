@@ -1,5 +1,6 @@
 #include "marked_catalog.h"
 #include "playlist_export.h"
+#include "playlist_export_controller.h"
 #include "../media/marked_recording.h"
 #include "../tooling/async_log.h"
 #include "../tooling/history_settings.h"
@@ -10,6 +11,7 @@
 #include "../tooling/runtime_paths.h"
 #include <algorithm>
 #include <condition_variable>
+#include <chrono>
 #include <deque>
 #include <filesystem>
 #include <iterator>
@@ -32,6 +34,14 @@ struct Query {
     void (*ready)();
 };
 
+struct PendingFile {
+    std::wstring path;
+    std::optional<Catalog> saved_track;
+    ULONGLONG retry_at=0;
+    bool warned=false;
+    bool index_pending=true,playlist_pending=false;
+};
+
 struct State {
     std::mutex mutex;
     std::condition_variable wake;
@@ -41,7 +51,7 @@ struct State {
     bool rebuilding = false;
     std::wstring root;
     std::uint64_t epoch = 0, revision = 0, scan = 0, query_sequence = 0;
-    std::deque<std::wstring> files;
+    std::deque<PendingFile> files;
     std::shared_ptr<const Query> query;
     bool query_pending = false;
     std::optional<MarkedQueryReply> reply;
@@ -359,71 +369,102 @@ void Changed(std::uint64_t epoch, Mutation result) {
     if (state.epoch == epoch) ++state.revision;
 }
 
-std::optional<Row> Refresh(Database& db, CatalogPath& path, const fs::path& relative,
+// Complete without a row includes legitimate exclusions, such as episodes or missing dates.
+enum class RefreshStatus { Complete, Retry, Cancelled };
+struct RefreshResult {
+    RefreshStatus status;
+    std::optional<Row> row;
+    std::optional<MarkedReadStatus> read_status = std::nullopt;
+};
+
+RefreshResult Refresh(Database& db, CatalogPath& path, const fs::path& relative,
                            std::uint64_t epoch, std::uint64_t scan, Row* cached = nullptr,
                            ScanStats* stats = nullptr) {
-    if (!Current(epoch, scan)) return {};
+    if (!Current(epoch, scan)) return {RefreshStatus::Cancelled,{}};
     if (stats) ++stats->scanned;
     Stamp stamp;
     const auto status = path.Check(relative, &stamp);
     if (cached && status == FileStatus::Available && stamp == cached->stamp && ValidMarkedDate(cached->date))
-        return std::move(*cached);
+        return {RefreshStatus::Complete,std::move(*cached)};
 
     auto key = cached ? std::move(cached->path) : relative.u8string();
     const auto record_change = [&](Mutation result, bool removed) {
         Changed(epoch, result);
-        if (!stats) return;
-        if (result == Mutation::Failed) ++stats->errors;
-        else if (removed) ++stats->missing;
-        else ++stats->indexed;
+        if (stats) {
+            if (result == Mutation::Failed) ++stats->errors;
+            else if (removed) ++stats->missing;
+            else ++stats->indexed;
+        }
+        return result==Mutation::Failed ? RefreshStatus::Retry : RefreshStatus::Complete;
     };
     // Prune when a path is observed missing or excluded. Access failures retain its evidence.
-    if (status == FileStatus::Missing && Current(epoch, scan)) record_change(db.Erase(key), true);
+    if (status == FileStatus::Missing) {
+        if (!Current(epoch, scan)) return {RefreshStatus::Cancelled,{}};
+        return {record_change(db.Erase(key),true),{}};
+    }
     if (status == FileStatus::Unavailable && stats) {
         ++stats->errors;
         WarnFile("could not access recording", key);
     }
-    if (status != FileStatus::Available) return {};
+    if (status != FileStatus::Available) return {RefreshStatus::Retry,{}};
 
     MarkedRecording record;
     std::string error;
-    if (!ReadMarkedRecording(path.Native(), record, error)) {
+    const auto discard_invalid = [&]() -> RefreshResult {
+        if (!Current(epoch, scan)) return {RefreshStatus::Cancelled,{}};
+        Stamp after;
+        if (path.Check(relative, &after) != FileStatus::Available || !(stamp == after)) {
+            if (stats) ++stats->errors;
+            WarnFile("recording changed during catalog read", key);
+            return {RefreshStatus::Retry,{}};
+        }
+        WarnFile("invalid recording metadata", key, error);
+        return {record_change(db.Erase(key),true),{},MarkedReadStatus::Invalid};
+    };
+    auto read_status = ReadMarkedRecordingStatus(path.Native(), record, error);
+    if (read_status == MarkedReadStatus::Invalid) return discard_invalid();
+    if (read_status == MarkedReadStatus::Unavailable) {
         if (stats) ++stats->errors;
         WarnFile("could not read recording metadata", key, error);
-        return {};
+        return {RefreshStatus::Retry,{},read_status};
     }
     if (scan && record.complete && record.owned && ValidSpotifyTrackUri(record.uri) &&
         record.saved_utc.empty() && Current(epoch, scan)) {
         const auto settings = GetSettings();
         if (settings.downloads && settings.metadata && settings.update_existing_metadata) {
-            if (!Current(epoch, scan)) return {};
+            if (!Current(epoch, scan)) return {RefreshStatus::Cancelled,{}};
             const bool backfilled = BackfillMarkedDate(path.Native(), settings.generation);
-            if (!Current(epoch, scan)) return {};
-            if (!backfilled || path.Check(relative, &stamp) != FileStatus::Available ||
-                !ReadMarkedRecording(path.Native(), record, error)) {
+            if (!Current(epoch, scan)) return {RefreshStatus::Cancelled,{}};
+            if (!backfilled || path.Check(relative, &stamp) != FileStatus::Available) {
                 if (stats) ++stats->errors;
                 WarnFile("could not backfill recording date", key, error);
-                return {};
+                return {RefreshStatus::Retry,{}};
+            }
+            read_status = ReadMarkedRecordingStatus(path.Native(), record, error);
+            if (read_status == MarkedReadStatus::Invalid) return discard_invalid();
+            if (read_status == MarkedReadStatus::Unavailable) {
+                if (stats) ++stats->errors;
+                WarnFile("could not backfill recording date", key, error);
+                return {RefreshStatus::Retry,{},read_status};
             }
         } else {
             WarnFile("recording date is missing and metadata updates are disabled", key);
         }
     }
     Stamp after;
-    if (!Current(epoch, scan)) return {};
+    if (!Current(epoch, scan)) return {RefreshStatus::Cancelled,{}};
     if (path.Check(relative, &after) != FileStatus::Available || !(stamp == after)) {
         if (stats) ++stats->errors;
         WarnFile("recording changed during catalog read", key);
-        return {};
+        return {RefreshStatus::Retry,{}};
     }
     if (!record.complete || !record.owned || !ValidSpotifyTrackUri(record.uri) ||
         !ValidMarkedDate(record.saved_utc)) {
-        record_change(db.Erase(key), true);
-        return {};
+        return {record_change(db.Erase(key),true),{},read_status};
     }
     Row row{std::move(key), std::move(record.uri), std::move(record.saved_utc), stamp};
-    record_change(db.Upsert(row), false);
-    return row;
+    const auto refreshed=record_change(db.Upsert(row),false);
+    return {refreshed,std::move(row),read_status};
 }
 
 struct Scan {
@@ -522,7 +563,8 @@ void AnswerQuery(Database& db, bool available, CatalogPath& path, const Query& q
         }
         for (auto& cached : rows) {
             if (!QueryCurrent(epoch, query.sequence)) return;
-            auto row = Refresh(db, path, fs::u8path(cached.path), epoch, 0, &cached);
+            auto refreshed = Refresh(db, path, fs::u8path(cached.path), epoch, 0, &cached);
+            auto& row=refreshed.row;
             if (!row) continue;
             const auto slot = static_cast<std::size_t>(
                 std::find(query.uris.begin(), query.uris.end(), row->uri) - query.uris.begin());
@@ -546,7 +588,8 @@ void AnswerQuery(Database& db, bool available, CatalogPath& path, const Query& q
 struct RefreshPermit {std::uint64_t epoch,scan;std::wstring root;};
 bool CanRefresh(void* value) {
     const auto& permit=*static_cast<RefreshPermit*>(value);
-    return Current(permit.epoch,permit.scan)&&GetSettings().root==permit.root;
+    const auto settings_root=Normalize(GetSettings().root),permitted_root=Normalize(permit.root);
+    return Current(permit.epoch,permit.scan)&&Equal(settings_root.c_str(),permitted_root.c_str());
 }
 void FinishScan(std::uint64_t epoch, std::uint64_t sequence, const ScanStats& stats) {
     auto& state = Shared();
@@ -581,25 +624,28 @@ DWORD WINAPI Run(void*) {
     CatalogPath path;
     Database db;
     Scan scan;
-    bool open_warning = false;
+    bool open_warning = false, initialize_pending = false;
     for (;;) {
         std::shared_ptr<const Query> query;
-        std::wstring file, next_root;
+        PendingFile file;std::wstring next_root;
         std::uint64_t next_epoch, next_scan;
         {
             std::unique_lock<std::mutex> lock(state.mutex);
-            state.wake.wait(lock, [&] {
-                return state.stopped || state.epoch != epoch || state.query_pending || !state.files.empty() ||
+            const auto work_ready = [&] {
+                return state.stopped || state.epoch != epoch || state.query_pending ||
+                    (!state.files.empty()&&state.files.front().retry_at<=GetTickCount64()) ||
                     state.rebuilding || scan.sequence != 0;
-            });
+            };
+            if (initialize_pending||!state.files.empty()) state.wake.wait_for(lock, std::chrono::seconds(1), work_ready);
+            else state.wake.wait(lock, work_ready);
             if (state.stopped) return 0;
             next_epoch = state.epoch;
-            if (next_epoch != epoch && state.enabled) next_root = state.root;
+            if (next_epoch != epoch) next_root = state.root;
             next_scan = state.rebuilding ? state.scan : 0;
             if (state.query_pending) {
                 query = state.query;
                 state.query_pending = false;
-            } else if (!state.files.empty()) {
+            } else if (!state.files.empty()&&state.files.front().retry_at<=GetTickCount64()) {
                 file = std::move(state.files.front());
                 state.files.pop_front();
             }
@@ -614,25 +660,81 @@ DWORD WINAPI Run(void*) {
                 path.Reset(normalized.native());
                 root = std::move(normalized);
                 open_warning = false;
+                initialize_pending = !root.empty();
             }
             if (scan.sequence != next_scan) scan.Reset(next_scan);
-            if (root.empty() || (!query && file.empty() && !next_scan) || !Current(epoch)) continue;
+            if (root.empty() || (!initialize_pending && !query && file.path.empty() && !next_scan) || !Current(epoch)) continue;
             const bool available = db.Open(root);
+            initialize_pending = !available;
             if (!available && !open_warning) Warn("could not open the save root database");
             open_warning = !available;
             if (query) {
                 AnswerQuery(db, available, path, *query, epoch);
-            } else if (!file.empty()) {
-                const auto relative = RelativeTo(root, Normalize(file));
-                if (available && !relative.empty()) Refresh(db, path, relative, epoch, 0);
-            } else if (!available || !scan.Step(db, path, epoch)) {
+            } else if (!file.path.empty()) {
+                const auto relative = RelativeTo(root, Normalize(file.path));
+                if(relative.empty())continue;
+                std::optional<MarkedReadStatus> read_status;
+                if(file.index_pending&&available) {
+                    const auto refreshed=Refresh(db,path,relative,epoch,0);
+                    file.index_pending=refreshed.status==RefreshStatus::Retry;
+                    read_status=refreshed.read_status;
+                }
+                RefreshPermit permit{epoch,0,root.wstring()};
+                Stamp playlist_stamp;
+                // A replaced/deleted publication cannot update a playlist. Access
+                // failures remain pending until the recording can be checked.
+                if(file.playlist_pending&&available) {
+                    if(read_status==MarkedReadStatus::Invalid)file.playlist_pending=false;
+                    else if(read_status!=MarkedReadStatus::Unavailable) {
+                        const auto status=path.Check(relative,&playlist_stamp);
+                        if(status==FileStatus::Missing)file.playlist_pending=false;
+                        else if(status==FileStatus::Available&&!read_status) {
+                            // Index work may already have completed before a playlist
+                            // retry. Recheck metadata so corruption ends that retry too.
+                            MarkedRecording record;std::string error;
+                            read_status=ReadMarkedRecordingStatus(path.Native(),record,error);
+                            if(read_status==MarkedReadStatus::Invalid) {
+                                Stamp after;
+                                if(CanRefresh(&permit)&&path.Check(relative,&after)==FileStatus::Available&&
+                                   playlist_stamp==after) {
+                                    const auto removed=db.Erase(relative.u8string());
+                                    Changed(epoch,removed);
+                                    file.index_pending=removed==Mutation::Failed;
+                                    file.playlist_pending=false;
+                                }
+                            }
+                        }
+                    }
+                }
+                if(file.playlist_pending&&available&&read_status==MarkedReadStatus::Read) {
+                    std::wstring error;
+                    // Publication carries its own Catalog, including episodes.
+                    // Each operation retains its own retry state: a playlist write
+                    // can succeed after the date index's shorter SQLite timeout.
+                    const bool refreshed=RefreshSavedPlaylistsForTrack(
+                        permit.root,file.path,*file.saved_track,error,CanRefresh,&permit);
+                    if(refreshed) {
+                        file.playlist_pending=false;
+                        InvalidatePlaylistDetails();
+                    }
+                }
+                if((file.index_pending||file.playlist_pending)&&CanRefresh(&permit)) {
+                    if(!file.warned)Warn(file.playlist_pending ? "saved playlist update deferred; will retry" :
+                                                               "saved date index update deferred; will retry");
+                    file.warned=true;file.retry_at=GetTickCount64()+1000;
+                    std::lock_guard<std::mutex> lock(state.mutex);
+                    if(state.epoch==epoch&&std::none_of(state.files.begin(),state.files.end(),[&](const auto& pending){
+                        return pending.path==file.path;
+                    }))state.files.push_back(std::move(file));
+                }
+            } else if (next_scan && (!available || !scan.Step(db, path, epoch))) {
                 if (!available) ++scan.stats.errors;
                 FinishScan(epoch, next_scan, scan.stats);
             }
         } catch (const std::exception&) {
             Warn("could not process catalog work");
             if (query) ReleaseFailedQuery(epoch, query->sequence);
-            else if (file.empty() && next_scan) {
+            else if (file.path.empty() && next_scan) {
                 ++scan.stats.errors;
                 FinishScan(epoch, next_scan, scan.stats);
             }
@@ -655,7 +757,7 @@ void ConfigureMarkedCatalog(const std::wstring& root, bool enabled) {
     enabled = enabled && !root.empty();
     if (state.stopped) return;
     if (state.root == root && state.enabled == enabled) {
-        if (enabled && !state.worker) Start(state);
+        if (!root.empty() && !state.worker) Start(state);
         return;
     }
     state.root = root;
@@ -663,18 +765,34 @@ void ConfigureMarkedCatalog(const std::wstring& root, bool enabled) {
     state.ClearWork();
     ++state.epoch;
     ++state.revision;
-    if (enabled) Start(state);
+    if (!root.empty()) Start(state);
     state.wake.notify_one();
 }
 
-void QueueMarkedFile(const std::wstring& root, const std::wstring& path) {
+void QueueMarkedFile(const std::wstring& root, const std::wstring& path,const Catalog* saved_track) {
     auto& state = Shared();
     {
         std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.stopped || !state.enabled || state.root != root || !Start(state)) return;
-        if (std::find(state.files.begin(), state.files.end(), path) != state.files.end()) return;
+        if (state.stopped || (!state.enabled&&!saved_track) || state.root != root || !Start(state)) return;
+        const auto existing=std::find_if(state.files.begin(),state.files.end(),[&](const auto& pending){return pending.path==path;});
+        if(existing!=state.files.end()) {
+            existing->index_pending=true;
+            if(saved_track) {
+                existing->saved_track=*saved_track;
+                existing->playlist_pending=ValidSpotifyMediaUri(saved_track->spotify_uri);
+            }
+            existing->retry_at=0;
+            state.wake.notify_one();
+            return;
+        }
         if (state.files.size() < kFileQueueLimit) {
-            state.files.push_back(path);
+            PendingFile file;
+            file.path=path;
+            if(saved_track) {
+                file.saved_track=*saved_track;
+                file.playlist_pending=ValidSpotifyMediaUri(saved_track->spotify_uri);
+            }
+            state.files.push_back(std::move(file));
             state.wake.notify_one();
             return;
         }

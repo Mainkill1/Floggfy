@@ -1,6 +1,5 @@
 #pragma once
 #include "../media/library_layout.h"
-#include <string_view>
 #include <unordered_set>
 #include "playlist_options.h"
 
@@ -10,16 +9,6 @@ struct PlaylistSnapshot {
     std::wstring name;
     std::vector<Catalog> tracks;
     std::unordered_set<size_t> unavailable;
-};
-enum class PlaylistMessage { Accepted, Complete, Rejected, Unrelated, Error };
-class PlaylistExportAssembly {
-    std::uint64_t request_;
-    size_t expected_=0,bytes_=0;
-    bool begun_=false,ended_=false;
-public:
-    PlaylistSnapshot snapshot;
-    explicit PlaylistExportAssembly(std::uint64_t request):request_(request){}
-    PlaylistMessage Accept(std::wstring_view message,std::wstring& error);
 };
 struct PlaylistExportOptions {
     std::wstring root,extension=L".flac",path_template;
@@ -37,6 +26,23 @@ using PlaylistExportPermit=bool(*)(void*);
 bool WritePlaylistExport(const PlaylistSnapshot&,const PlaylistExportOptions&,
                         PlaylistExportResult&,std::wstring& error,
                         PlaylistExportPermit permit=nullptr,void* context=nullptr);
+struct PlaylistDetails {
+    std::string uri;
+    std::wstring name,path,saved_utc;
+    size_t total=0,local=0,unavailable=0;
+    bool saved=false;
+};
+// Worker-only SQLite reads and library refreshes; Update never writes an M3U8.
+bool ReadPlaylistDetails(const std::wstring& root,const std::string& uri,
+                         PlaylistDetails&,std::wstring& error);
+bool UpdatePlaylistDetails(const PlaylistSnapshot&,const PlaylistExportOptions&,
+                           PlaylistDetails&,std::wstring& error,
+                           PlaylistExportPermit permit=nullptr,void* context=nullptr);
+// Worker-only: update existing saved playlists containing this verified recording.
+// Membership comes from SQLite; no library or playlist-folder scan is needed.
+bool RefreshSavedPlaylistsForTrack(const std::wstring& root,const std::wstring& audio_path,
+                                  const Catalog& track,std::wstring& error,
+                                  PlaylistExportPermit permit=nullptr,void* context=nullptr);
 struct PlaylistRefreshResult {size_t inspected=0,updated=0,failed=0;};
 // Refresh URI-marked generated playlists after a complete catalog rebuild.
 // Preserves labels/comments and unresolved paths; audio is only read.

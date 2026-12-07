@@ -21,11 +21,15 @@ struct Input {
     const MarkedReadAt& read;
     uint64_t budget=metadata_limit;
     unsigned calls=operation_limit;
+    bool unavailable=false;
     bool Get(uint64_t at,void* dest,size_t length) {
         if(at>size || length>size-at || length>budget || !calls)return false;
         budget-=length;
         --calls;
-        return !length || read(at,dest,length);
+        if(!length)return true;
+        if(read(at,dest,length))return true;
+        unavailable=true;
+        return false;
     }
 };
 enum Field { Uri,SavedUtc,CaptureSource,CompleteStream,CompleteListen,Unknown,Comment,Description };
@@ -302,7 +306,7 @@ bool Mp4(Input& input,uint64_t at,uint64_t end,unsigned level,Fields& fields) {
     return level==0?seen && media:seen || level==4;
 }
 }
-bool ReadMarkedRecording(uint64_t bytes,const MarkedReadAt& read,MarkedRecording& out,std::string& error) {
+MarkedReadStatus ReadMarkedRecordingStatus(uint64_t bytes,const MarkedReadAt& read,MarkedRecording& out,std::string& error) {
     out={};
     error.clear();
     Input input{bytes,read};
@@ -326,12 +330,12 @@ bool ReadMarkedRecording(uint64_t bytes,const MarkedReadAt& read,MarkedRecording
     }
     if(!valid) {
         error="unsupported or invalid recording metadata";
-        return false;
+        return input.unavailable?MarkedReadStatus::Unavailable:MarkedReadStatus::Invalid;
     }
     const auto& saved=fields.values[SavedUtc];
     if(saved && !ValidMarkedDate(*saved)) {
         error="invalid HISTORY_SAVED_UTC";
-        return false;
+        return MarkedReadStatus::Invalid;
     }
     auto uri=std::move(fields.values[Uri]).value_or(std::string{});
     if(!ValidSpotifyMediaUri(uri))uri.clear();
@@ -340,6 +344,9 @@ bool ReadMarkedRecording(uint64_t bytes,const MarkedReadAt& read,MarkedRecording
     const bool owned=complete && source && MatchesRecordingCapture(codec,*source);
     out={std::move(uri),std::move(fields.values[SavedUtc]).value_or(std::string{}),bytes,0,complete,owned,
          std::move(fields.soggfy_track_id),fields.soggfy_identity_conflict};
-    return true;
+    return MarkedReadStatus::Read;
+}
+bool ReadMarkedRecording(uint64_t bytes,const MarkedReadAt& read,MarkedRecording& out,std::string& error) {
+    return ReadMarkedRecordingStatus(bytes,read,out,error)==MarkedReadStatus::Read;
 }
 }

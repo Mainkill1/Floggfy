@@ -5,7 +5,7 @@
 namespace history {
 static bool marked_enabled=false,marked_rebuilding=false;
 void ConfigureMarkedCatalog(const std::wstring&,bool enabled){marked_enabled=enabled;if(!enabled)marked_rebuilding=false;}
-void QueueMarkedFile(const std::wstring&,const std::wstring&){}
+void QueueMarkedFile(const std::wstring&,const std::wstring&,const Catalog*){}
 bool ToggleMarkedRebuild(){if(!marked_enabled)return false;marked_rebuilding=!marked_rebuilding;return true;}
 bool MarkedRebuildRunning(){return marked_rebuilding;}
 uint64_t MarkedCatalogRevision(){return 0;}
@@ -14,6 +14,8 @@ bool TakeMarkedReply(MarkedQueryReply&){return false;}
 void StopMarkedCatalog(){marked_rebuilding=false;}
 bool BeginPlaylistExport(const Settings&){return false;}
 bool BeginPlaylistRebuild(const Settings&){return false;}
+bool ReadPlayingPlaylistDetails(PlaylistDetails& details){details={};return false;}
+void InvalidatePlaylistDetails(){}
 std::wstring PlaylistExportPollScript(){return {};}
 void ConsumePlaylistExportMessage(std::wstring_view) noexcept {}
 }

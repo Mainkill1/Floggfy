@@ -33,8 +33,8 @@ class PackageReleaseTests(unittest.TestCase):
         self.dist = self.root / 'dist'
         self.dist.mkdir()
         self.dll = self.dist / 'version.dll'
-        version = (self.root / 'VERSION').read_text(encoding='ascii').strip()
-        self.archive = self.dist / f'Floggfy-v{version}-Launcher-Windows-x64.zip'
+        self.version = (self.root / 'VERSION').read_text(encoding='ascii').strip()
+        self.archive = self.dist / f'Floggfy-v{self.version}-Launcher-Windows-x64.zip'
         self.old_files = {
             self.archive.name: b'previous same-version launcher archive',
             'Floggfy-v1.3-Launcher-Windows-x64.zip': b'previous launcher archive',
@@ -81,7 +81,7 @@ class PackageReleaseTests(unittest.TestCase):
             self.assertEqual(archive.read('Floggfy.dll'), b'new build')
             self.assertEqual(archive.read('SpotifyHistory.ini'), (self.root / 'SpotifyHistory.ini').read_bytes())
             readme = archive.read('README.md').decode('utf-8')
-            for text in ('Floggfy 1.4', 'Spotify 1.3.9.2055', 'Spotify.exe', '%APPDATA%\\Spotify',
+            for text in (f'Floggfy {self.version}', 'Spotify 1.3.9.2055', 'Spotify.exe', '%APPDATA%\\Spotify',
                          'Rafiuth/Soggfy', '## Licenses and notices'):
                 self.assertIn(text, readme)
             self.assertIn((self.root / 'LICENSE').read_text(encoding='utf-8').strip(), readme)

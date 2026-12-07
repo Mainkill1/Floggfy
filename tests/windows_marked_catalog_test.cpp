@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstring>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -17,6 +18,7 @@ using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 namespace {
 const std::string uri = "spotify:track:0123456789abcdefghijAB";
+const std::string episode_uri = "spotify:episode:0123456789abcdefghijAB";
 const std::string early = "2025-01-01T10:00:01Z";
 const std::string late = "2025-02-01T10:00:01Z";
 std::atomic<bool> block_reader{false}, reader_entered{false}, fail_reader{false}, backfill{false};
@@ -24,7 +26,15 @@ std::atomic<unsigned> starts{0}, finishes{0}, cancels{0}, read_warnings{0}, read
 std::wstring test_data_root,test_library_root;
 std::mutex test_settings_mutex;
 std::wstring TestLibraryRoot(){std::lock_guard<std::mutex> guard(test_settings_mutex);return test_library_root;}
-std::atomic<unsigned> playlist_refreshes{0};
+std::atomic<unsigned> playlist_refreshes{0},saved_playlist_updates{0},episode_updates{0};
+std::atomic<unsigned> deferred_playlist_updates{0};
+std::atomic<unsigned> playlist_invalidations{0},playlist_update_attempts{0},index_write_failures{0};
+std::atomic<bool> playlist_writer{false};
+std::atomic<unsigned> playlist_writer_waits{0};
+int PlaylistWriterBusy(void*,int attempt) {
+    ++playlist_writer_waits;Sleep(10);return attempt<500;
+}
+std::atomic<bool> defer_playlist_update{false};
 void Configure(const std::wstring& root,bool enabled) {
     {std::lock_guard<std::mutex> guard(test_settings_mutex);test_library_root=root;}
     history::ConfigureMarkedCatalog(root,enabled);
@@ -37,16 +47,28 @@ void ReplyReady() {
     assert(history::TakeMarkedReply(reply) && reply.request == "notify");
     ++replies_ready;
 }
-template<class Predicate> void WaitFor(Predicate predicate) {
+template<class Predicate> void WaitFor(Predicate predicate,const char* condition="condition") {
     for (int attempt = 0; attempt != 2000; ++attempt) {
         if (predicate()) return;
         std::this_thread::sleep_for(5ms);
     }
+    std::fprintf(stderr,"Timed out waiting for %s\n",condition);
     assert(false);
 }
 void Write(const fs::path& path, const std::string& date) {
     std::ofstream out(path);
     out << date << '\n';
+}
+bool Indexed(const fs::path& database,const char* path) {
+    sqlite3* connection=nullptr;sqlite3_stmt* statement=nullptr;
+    assert(sqlite3_open_v2(database.u8string().c_str(),&connection,SQLITE_OPEN_READONLY,nullptr)==SQLITE_OK);
+    assert(sqlite3_busy_timeout(connection,1000)==SQLITE_OK);
+    assert(sqlite3_prepare_v2(connection,"SELECT 1 FROM marked_files WHERE path=?",-1,&statement,nullptr)==SQLITE_OK);
+    assert(sqlite3_bind_text(statement,1,path,-1,SQLITE_TRANSIENT)==SQLITE_OK);
+    const auto status=sqlite3_step(statement);
+    assert(status==SQLITE_ROW||status==SQLITE_DONE);
+    sqlite3_finalize(statement);assert(sqlite3_close(connection)==SQLITE_OK);
+    return status==SQLITE_ROW;
 }
 std::string Query() {
     assert(history::QueueMarkedQuery("request_1", {uri}));
@@ -83,10 +105,36 @@ Settings GetSettings() {
 }
 bool RefreshPlaylistExports(const std::wstring& root,PlaylistRefreshResult& result,std::wstring&,
                             PlaylistExportPermit permit,void* context) {
-    assert(root==TestLibraryRoot()&&permit&&permit(context));
+    assert(fs::equivalent(fs::path(root),fs::path(TestLibraryRoot()))&&permit&&permit(context));
     ++playlist_refreshes;result={};return true;
 }
+bool RefreshSavedPlaylistsForTrack(const std::wstring& root,const std::wstring& path,const Catalog& track,
+                                  std::wstring&,PlaylistExportPermit permit,void* context) {
+    ++playlist_update_attempts;
+    if(!permit||!permit(context)||!ValidSpotifyMediaUri(track.spotify_uri))return false;
+    assert(fs::equivalent(fs::path(root),fs::path(TestLibraryRoot()))&&!path.empty()&&
+           (track.spotify_uri==uri||track.spotify_uri==episode_uri));
+    if(defer_playlist_update)return false;
+    // Preserve the production updater's recording identity check. The worker's
+    // date index accepts only tracks, while saved playlist membership includes episodes.
+    MarkedRecording recording;std::string error;
+    if(!ReadMarkedRecording(path,recording,error)||!recording.complete||recording.uri!=track.spotify_uri)return false;
+    if(playlist_writer) {
+        sqlite3* writer=nullptr;
+        const auto database=MarkedCatalogPath(test_data_root,root);
+        assert(sqlite3_open(database.u8string().c_str(),&writer)==SQLITE_OK);
+        assert(sqlite3_busy_handler(writer,PlaylistWriterBusy,nullptr)==SQLITE_OK);
+        assert(sqlite3_exec(writer,"BEGIN IMMEDIATE; INSERT INTO playlist_writer_evidence VALUES('updated'); COMMIT",
+                            nullptr,nullptr,nullptr)==SQLITE_OK);
+        assert(sqlite3_close(writer)==SQLITE_OK);
+    }
+    if(track.spotify_uri==episode_uri)++episode_updates;
+    ++saved_playlist_updates;return true;
+}
+void InvalidatePlaylistDetails(){++playlist_invalidations;}
 void LogEvent(LogKind kind, const char*, const std::string& detail) {
+    if (kind == LogKind::Warning && detail.find("could not change file evidence") != std::string::npos) ++index_write_failures;
+    if (kind == LogKind::Warning && detail == "saved playlist update deferred; will retry") ++deferred_playlist_updates;
     if (kind == LogKind::Warning && detail == "could not read saved dates; query can be retried") ++query_failures;
     if (kind == LogKind::Activity && detail == "rebuild started") ++starts;
     if (kind == LogKind::Activity && detail == "rebuild cancelled") ++cancels;
@@ -96,7 +144,7 @@ void LogEvent(LogKind kind, const char*, const std::string& detail) {
     if (kind == LogKind::Warning && detail.find("older.ogg") != std::string::npos &&
         detail.find("transient test error") != std::string::npos) ++read_warnings;
 }
-bool ReadMarkedRecording(const std::wstring& path, MarkedRecording& record, std::string& error) {
+MarkedReadStatus ReadMarkedRecordingStatus(const std::wstring& path, MarkedRecording& record, std::string& error) {
     ++reads;
     if (block_reader) {
         reader_entered = true;
@@ -104,15 +152,20 @@ bool ReadMarkedRecording(const std::wstring& path, MarkedRecording& record, std:
     }
     if (fail_reader) {
         error = "transient test error";
-        return false;
+        return MarkedReadStatus::Unavailable;
     }
     std::ifstream in{fs::path(path)};
-    if (!std::getline(in, record.saved_utc)) return false;
+    if (!in.is_open()) return MarkedReadStatus::Unavailable;
+    if (!std::getline(in, record.saved_utc))
+        return in.bad() ? MarkedReadStatus::Unavailable : MarkedReadStatus::Invalid;
     std::string replacement_uri;
-    std::getline(in, replacement_uri);
-    record.uri = history::ValidSpotifyTrackUri(replacement_uri) ? replacement_uri : uri;
+    const bool explicit_uri=bool(std::getline(in, replacement_uri));
+    record.uri = explicit_uri&&(replacement_uri.empty()||history::ValidSpotifyMediaUri(replacement_uri)) ? replacement_uri : uri;
     record.complete = record.owned = true;
-    return true;
+    return MarkedReadStatus::Read;
+}
+bool ReadMarkedRecording(const std::wstring& path, MarkedRecording& record, std::string& error) {
+    return ReadMarkedRecordingStatus(path,record,error)==MarkedReadStatus::Read;
 }
 bool BackfillMarkedDate(const std::wstring& path, unsigned) {
     if (!backfill) return false;
@@ -122,6 +175,8 @@ bool BackfillMarkedDate(const std::wstring& path, unsigned) {
 }
 
 int main() {
+    SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
+    _set_error_mode(_OUT_TO_STDERR);
     const auto base = fs::temp_directory_path() /
         (L"floggfy-marked-test-" + std::to_wstring(GetCurrentProcessId()));
     test_data_root=(base/L"Spotify"/L"Floggfy").wstring();
@@ -276,8 +331,10 @@ int main() {
     fs::copy_file(a,migrated/a.filename());
     const auto original_audio_size=fs::file_size(migrated/a.filename());
     Configure(migrated.wstring(),true);
-    assert(Query()==early);
     const auto migrated_db=history::MarkedCatalogPath(test_data_root,migrated.wstring());
+    // Changing libraries prepares and migrates the DB without a renderer query.
+    WaitFor([&] { return fs::is_regular_file(migrated_db); });
+    assert(Query()==early);
     assert(fs::is_regular_file(migrated_db));
     assert(!fs::exists(migrated/L"Floggfy-marked.db"));
     assert(fs::is_regular_file(migrated_db.parent_path()/L"Legacy-marked.db"));
@@ -316,6 +373,162 @@ int main() {
     assert(sqlite3_prepare_v2(migrated_connection,"SELECT value FROM migration_evidence WHERE value='committed WAL'",-1,&evidence,nullptr)==SQLITE_OK);
     assert(sqlite3_step(evidence)==SQLITE_ROW);
     sqlite3_finalize(evidence);sqlite3_close(migrated_connection);sqlite3_close(wal_source);
+
+    // Playlist metadata also needs legacy migration while Saved marking is off.
+    const auto disabled_library=base/L"disabled-legacy";
+    fs::create_directory(disabled_library);
+    fs::copy_file(migrated_db,disabled_library/L"Floggfy-marked.db");
+    Configure(disabled_library.wstring(),false);
+    const auto disabled_db=history::MarkedCatalogPath(test_data_root,disabled_library.wstring());
+    WaitFor([&] { return fs::is_regular_file(disabled_db); });
+    assert(!history::QueueMarkedQuery("still_disabled",{uri})&&!history::ToggleMarkedRebuild());
+
+    assert(saved_playlist_updates==0); // Index-only queries and scans never schedule this hook.
+    const auto saved_file=disabled_library/a.filename();Write(saved_file,early);
+    history::Catalog saved_track;saved_track.spotify_uri=uri;
+    const auto full_refreshes=playlist_refreshes.load();
+    defer_playlist_update=true;
+    history::QueueMarkedFile(disabled_library.wstring(),saved_file.wstring(),&saved_track);
+    WaitFor([] { return deferred_playlist_updates.load()>0; },"disabled Saved update deferral");
+    assert(playlist_invalidations==0);
+    defer_playlist_update=false;
+    WaitFor([] { return saved_playlist_updates.load()==1&&playlist_invalidations.load()==1; },"disabled Saved update invalidation");
+    assert(playlist_refreshes==full_refreshes&&!history::MarkedRebuildRunning());
+
+    // Publication must update saved playlist episodes even though they never
+    // qualify for the track-only Saved date index. No seeded index row is used.
+    const auto episode_file=disabled_library/L"episode.ogg";
+    Write(episode_file,early+"\n"+episode_uri);
+    history::Catalog saved_episode;saved_episode.spotify_uri=episode_uri;
+    history::QueueMarkedFile(disabled_library.wstring(),episode_file.wstring(),&saved_episode);
+    WaitFor([] { return episode_updates.load()==1&&playlist_invalidations.load()==2; },"disabled Saved episode update");
+    Configure(disabled_library.wstring(),true);
+    history::QueueMarkedFile(disabled_library.wstring(),episode_file.wstring(),&saved_episode);
+    WaitFor([] { return episode_updates.load()==2&&playlist_invalidations.load()==3; },"enabled Saved episode update");
+    assert(Query()==early);
+
+    // A temporary metadata read failure must retain the publication in the
+    // existing queue, so the update completes when the recording can be read.
+    const auto deferred_before_read_failure=deferred_playlist_updates.load();
+    const auto updates_before_read_failure=saved_playlist_updates.load();
+    const auto invalidations_before_read_failure=playlist_invalidations.load();
+    const auto locked_audio=CreateFileW(saved_file.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    assert(locked_audio!=INVALID_HANDLE_VALUE);
+    history::QueueMarkedFile(disabled_library.wstring(),saved_file.wstring(),&saved_track);
+    WaitFor([&] { return deferred_playlist_updates.load()>deferred_before_read_failure; },"locked recording update deferral");
+    assert(saved_playlist_updates==updates_before_read_failure&&playlist_invalidations==invalidations_before_read_failure);
+    assert(CloseHandle(locked_audio));
+    WaitFor([&] { return saved_playlist_updates.load()==updates_before_read_failure+1&&
+                        playlist_invalidations.load()==invalidations_before_read_failure+1; },"unlocked recording update invalidation");
+    assert(playlist_refreshes==full_refreshes&&!history::MarkedRebuildRunning());
+
+    // Empty publication URIs and recordings deleted before queue processing
+    // must leave no playlist or index work retrying forever.
+    const auto no_uri_file=disabled_library/L"fallback-no-uri.ogg";
+    Write(no_uri_file,early+"\n");
+    history::MarkedRecording no_uri_record;std::string no_uri_error;
+    assert(history::ReadMarkedRecording(no_uri_file.wstring(),no_uri_record,no_uri_error)&&no_uri_record.uri.empty());
+    history::Catalog no_uri_track;
+    const auto deleted_file=disabled_library/L"replaced-before-processing.ogg";
+    Write(deleted_file,early);
+    assert(fs::remove(deleted_file)&&!fs::exists(deleted_file));
+    const auto attempts_before_no_uri=playlist_update_attempts.load();
+    const auto reads_before_no_uri=reads.load();
+    history::QueueMarkedFile(disabled_library.wstring(),deleted_file.wstring(),&saved_track);
+    history::QueueMarkedFile(disabled_library.wstring(),no_uri_file.wstring(),&no_uri_track);
+    WaitFor([&] { return reads.load()>reads_before_no_uri; },"empty-URI metadata read");
+    std::this_thread::sleep_for(2200ms); // Observe more than two worker retry intervals.
+    assert(playlist_update_attempts==attempts_before_no_uri&&reads==reads_before_no_uri+1);
+
+    // Completed reads that confirm corrupt metadata prune stale evidence and
+    // finish both kinds of publication, including an already deferred playlist.
+    const auto corrupt_index=disabled_library/L"corrupt-index.ogg";
+    const auto corrupt_saved=disabled_library/L"corrupt-saved.ogg";
+    const auto corrupt_deferred=disabled_library/L"corrupt-deferred.ogg";
+    const auto corrupt_db=history::MarkedCatalogPath(test_data_root,disabled_library.wstring());
+    Write(corrupt_index,early);Write(corrupt_saved,early);Write(corrupt_deferred,early);
+    history::QueueMarkedFile(disabled_library.wstring(),corrupt_index.wstring());
+    history::QueueMarkedFile(disabled_library.wstring(),corrupt_saved.wstring());
+    WaitFor([&] { return Indexed(corrupt_db,"corrupt-index.ogg")&&Indexed(corrupt_db,"corrupt-saved.ogg"); },
+            "seed corrupt recording evidence");
+    const auto deferred_before_corruption=deferred_playlist_updates.load();
+    defer_playlist_update=true;
+    history::QueueMarkedFile(disabled_library.wstring(),corrupt_deferred.wstring(),&saved_track);
+    WaitFor([&] { return deferred_playlist_updates.load()>deferred_before_corruption; },"deferred recording before corruption");
+    assert(Indexed(corrupt_db,"corrupt-deferred.ogg"));
+    std::ofstream(corrupt_index,std::ios::trunc).close();
+    std::ofstream(corrupt_saved,std::ios::trunc).close();
+    std::ofstream(corrupt_deferred,std::ios::trunc).close();
+    const auto attempts_before_corruption=playlist_update_attempts.load();
+    const auto reads_before_corruption=reads.load();
+    const auto updates_before_corruption=saved_playlist_updates.load();
+    const auto invalidations_before_corruption=playlist_invalidations.load();
+    defer_playlist_update=false;
+    history::QueueMarkedFile(disabled_library.wstring(),corrupt_index.wstring());
+    history::QueueMarkedFile(disabled_library.wstring(),corrupt_saved.wstring(),&saved_track);
+    WaitFor([&] { return !Indexed(corrupt_db,"corrupt-index.ogg")&&!Indexed(corrupt_db,"corrupt-saved.ogg")&&
+                        !Indexed(corrupt_db,"corrupt-deferred.ogg"); },"corrupt recording evidence removal");
+    std::this_thread::sleep_for(2200ms);
+    assert(reads==reads_before_corruption+3&&playlist_update_attempts==attempts_before_corruption);
+    assert(saved_playlist_updates==updates_before_corruption&&playlist_invalidations==invalidations_before_corruption);
+    const auto refreshes_before_corrupt_scan=playlist_refreshes.load();
+    assert(history::ToggleMarkedRebuild());
+    WaitFor([] { return !history::MarkedRebuildRunning(); });
+    assert(playlist_refreshes==refreshes_before_corrupt_scan+1); // Corruption is not an I/O failure.
+
+    // The index has a 100ms busy timeout. A separate playlist connection can
+    // still wait for the same writer, succeed, and leave only index work to retry.
+    const auto write_locked_file=disabled_library/L"writer-locked.ogg";
+    Write(write_locked_file,late);
+    const auto write_locked_db=history::MarkedCatalogPath(test_data_root,disabled_library.wstring());
+    assert(sqlite3_open(write_locked_db.u8string().c_str(),&competing)==SQLITE_OK);
+    assert(sqlite3_exec(competing,"CREATE TABLE playlist_writer_evidence(value TEXT); BEGIN IMMEDIATE",
+                        nullptr,nullptr,nullptr)==SQLITE_OK);
+    const auto failures_before_writer=index_write_failures.load();
+    const auto updates_before_writer=saved_playlist_updates.load();
+    const auto attempts_before_writer=playlist_update_attempts.load();
+    const auto invalidations_before_writer=playlist_invalidations.load();
+    playlist_writer=true;playlist_writer_waits=0;
+    history::QueueMarkedFile(disabled_library.wstring(),write_locked_file.wstring(),&saved_track);
+    WaitFor([] { return playlist_writer_waits.load()>0; },"playlist connection waiting for writer");
+    assert(index_write_failures==failures_before_writer+1);
+    assert(sqlite3_exec(competing,"ROLLBACK",nullptr,nullptr,nullptr)==SQLITE_OK);
+    assert(sqlite3_close(competing)==SQLITE_OK);competing=nullptr;
+    WaitFor([&] { return saved_playlist_updates.load()==updates_before_writer+1&&
+                        playlist_invalidations.load()==invalidations_before_writer+1; },"playlist connection completed after writer release");
+    sqlite3* observer=nullptr;sqlite3_stmt* indexed_recording=nullptr;
+    assert(sqlite3_open_v2(write_locked_db.u8string().c_str(),&observer,SQLITE_OPEN_READONLY,nullptr)==SQLITE_OK);
+    assert(sqlite3_prepare_v2(observer,"SELECT 1 FROM marked_files WHERE path='writer-locked.ogg'",-1,&indexed_recording,nullptr)==SQLITE_OK);
+    const auto indexed=[&] {
+        const auto status=sqlite3_step(indexed_recording);
+        assert(status==SQLITE_ROW||status==SQLITE_DONE);
+        assert(sqlite3_reset(indexed_recording)==SQLITE_OK);return status==SQLITE_ROW;
+    };
+    WaitFor(indexed,"independent index write retry after playlist success");
+    sqlite3_finalize(indexed_recording);assert(sqlite3_close(observer)==SQLITE_OK);
+    playlist_writer=false;
+    assert(playlist_update_attempts==attempts_before_writer+1&&saved_playlist_updates==updates_before_writer+1&&
+           playlist_invalidations==invalidations_before_writer+1);
+
+    // Settings retain the user's trailing slash; worker paths are normalized.
+    // Both rebuild publication and deferred targeted updates need the same permit.
+    const auto slashed_root=disabled_library.wstring()+L"\\";
+    Configure(slashed_root,true);
+    const auto refreshes_before_slash=playlist_refreshes.load();
+    assert(history::ToggleMarkedRebuild());
+    WaitFor([] { return !history::MarkedRebuildRunning(); });
+    assert(playlist_refreshes==refreshes_before_slash+1);
+    const auto deferred_before_slash=deferred_playlist_updates.load();
+    const auto updates_before_slash=saved_playlist_updates.load();
+    const auto invalidations_before_slash=playlist_invalidations.load();
+    defer_playlist_update=true;
+    history::QueueMarkedFile(slashed_root,saved_file.wstring(),&saved_track);
+    WaitFor([&] { return deferred_playlist_updates.load()>deferred_before_slash; },"trailing-slash update deferral");
+    assert(playlist_invalidations==invalidations_before_slash);
+    defer_playlist_update=false;
+    WaitFor([&] { return saved_playlist_updates.load()==updates_before_slash+1&&
+                        playlist_invalidations.load()==invalidations_before_slash+1; },"trailing-slash update invalidation");
+    assert(playlist_refreshes==refreshes_before_slash+1);
 
     assert(!history::QueueMarkedQuery("invalid token", {uri}));
     assert(!history::QueueMarkedQuery("large", std::vector<std::string>(257, uri)));

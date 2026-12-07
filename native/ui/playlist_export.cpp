@@ -1,53 +1,24 @@
 #define WIN32_LEAN_AND_MEAN
 #include "playlist_export.h"
+#include "playlist_store.h"
 #include "../media/marked_recording.h"
 #include "../media/recording_formats.h"
 #include "../media/soggfy_lookup.h"
-#include "../tooling/windows_utf8.h"
+#include "../tooling/text_encoding.h"
+#include "../tooling/history_settings.h"
+#include <algorithm>
 #include "../tooling/windows_file_write.h"
 #include "../tooling/windows_handle.h"
-#include <algorithm>
-#include <atomic>
+#include <cwctype>
+#include <cstdio>
 #include <filesystem>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace history { namespace {
 namespace fs=std::filesystem;
-bool Number(std::wstring_view text,std::uint64_t& value,std::uint64_t maximum) {
-    if(text.empty()||text.size()>16)return false;
-    value=0;
-    for(auto c:text) {
-        if(c<L'0'||c>L'9'||value>(maximum-unsigned(c-L'0'))/10)return false;
-        value=value*10+unsigned(c-L'0');
-    }
-    return value<=maximum;
-}
-bool Decode(std::wstring_view text,std::wstring& result) {
-    std::string bytes;
-    auto hex=[](wchar_t c)->int {
-        if(c>=L'0'&&c<=L'9')return c-L'0';
-        if(c>=L'a'&&c<=L'f')return c-L'a'+10;
-        if(c>=L'A'&&c<=L'F')return c-L'A'+10;
-        return -1;
-    };
-    if(text.size()>24576)return false;
-    for(size_t i=0;i<text.size();++i) {
-        auto c=text[i];
-        if(c==L'%') {
-            if(i+2>=text.size()||hex(text[i+1])<0||hex(text[i+2])<0)return false;
-            c=wchar_t(hex(text[i+1])*16+hex(text[i+2]));i+=2;
-        } else if(c>127)return false;
-        if(!c)return false;
-        bytes+=char(c);
-    }
-    result.clear();
-    return win32::AppendUtf8(result,bytes)&&result.size()<=4096;
-}
-std::string Ascii(std::wstring_view value) {
-    if(std::any_of(value.begin(),value.end(),[](wchar_t c){return c>127;}))return {};
-    return {value.begin(),value.end()};
-}
 std::wstring SingleLine(std::wstring text) {
     for(auto& c:text)if(c<32||c==127)c=L' ';
     return text;
@@ -61,6 +32,32 @@ std::string Utf8Text(const std::wstring& text) {
         throw std::runtime_error("cannot encode playlist");
     return result;
 }
+std::wstring WideText(const std::string& text) {
+    if(text.empty())return {};
+    const int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),int(text.size()),nullptr,0);
+    if(!count)throw std::runtime_error("invalid playlist name");
+    std::wstring result(count,L'\0');
+    MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),int(text.size()),result.data(),count);
+    return result;
+}
+std::string UtcNow() {
+    SYSTEMTIME now{};GetSystemTime(&now);char value[32];
+    std::snprintf(value,sizeof(value),"%04u-%02u-%02uT%02u:%02u:%02uZ",now.wYear,now.wMonth,now.wDay,
+                  now.wHour,now.wMinute,now.wSecond);
+    return value;
+}
+std::wstring PlaylistFilename(std::wstring name) {
+    for(auto& c:name)if(c<32||std::wstring_view(L"<>:\"/\\|?*").find(c)!=std::wstring_view::npos)c=L'-';
+    if(name.size()>240)name.resize(240);
+    if(!name.empty()&&name.back()>=0xd800&&name.back()<=0xdbff)name.pop_back();
+    while(!name.empty()&&(name.back()==L'.'||name.back()==L' '))name.pop_back();
+    if(name.empty())name=L"Playlist";
+    auto base=name.substr(0,name.find(L'.'));
+    for(auto& c:base)c=wchar_t(towupper(c));
+    if(base==L"CON"||base==L"PRN"||base==L"AUX"||base==L"NUL"||
+       (base.size()==4&&(base.substr(0,3)==L"COM"||base.substr(0,3)==L"LPT")&&base[3]>=L'1'&&base[3]<=L'9'))name=L"_"+name;
+    return name;
+}
 bool PlainDirectory(const fs::path& path) {
     const auto attributes=GetFileAttributesW(WindowsPath(path.native()).c_str());
     return attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&FILE_ATTRIBUTE_DIRECTORY)&&!(attributes&FILE_ATTRIBUTE_REPARSE_POINT);
@@ -68,11 +65,6 @@ bool PlainDirectory(const fs::path& path) {
 bool PlainFile(const fs::path& path) {
     const auto attributes=GetFileAttributesW(WindowsPath(path.native()).c_str());
     return win32::IsFile(attributes)&&!(attributes&FILE_ATTRIBUTE_REPARSE_POINT);
-}
-int FormatRank(const fs::path& path) {
-    for(size_t i=0;i<kRecordingFormats.size();++i)
-        if(!_wcsicmp(path.extension().c_str(),kRecordingFormats[i].extension))return int(i);
-    return -1;
 }
 bool MatchesPlaylistFile(const fs::path& path,const Catalog& track,bool require_identity) {
     if(!PlainFile(path))return false;
@@ -85,105 +77,89 @@ bool MatchesPlaylistFile(const fs::path& path,const Catalog& track,bool require_
         return ValidSpotifyTrackUri(track.spotify_uri)&&track.spotify_uri.compare(14,22,recording.soggfy_track_id)==0;
     return !require_identity;
 }
-bool Excluded(const fs::path& path) {
-    const auto name=path.filename().native();
-    for(const auto* excluded:{L"PlayLists",L"DumpStreams",L"Unmatched"})
-        if(!_wcsicmp(name.c_str(),excluded))return true;
-    return false;
-}
-bool Scan(const fs::path& root,const std::unordered_set<std::string>& wanted,
-          std::unordered_map<std::string,fs::path>& found,std::wstring& error,
-          PlaylistExportPermit permit=nullptr,void* context=nullptr) {
-    if(wanted.empty())return true;
-    std::error_code ec;
-    fs::recursive_directory_iterator iterator(root,ec),end;
-    size_t count=0;
-    for(;!ec&&iterator!=end;iterator.increment(ec)) {
-        if(permit&&!permit(context)){error=L"The save location changed.";return false;}
-        if(++count>250000||iterator.depth()>32) {error=L"The local library exceeds the playlist scan limit.";return false;}
-        const auto path=iterator->path();
-        const auto attributes=GetFileAttributesW(WindowsPath(path.native()).c_str());
-        if(attributes==INVALID_FILE_ATTRIBUTES) {error=L"A library path could not be inspected. Try exporting again.";return false;}
-        if(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) {
-            if((attributes&FILE_ATTRIBUTE_REPARSE_POINT)||Excluded(path))iterator.disable_recursion_pending();
-            continue;
-        }
-        const auto rank=FormatRank(path);
-        if(rank<0)continue;
-        MarkedRecording recording;std::string detail;
-        if(!ReadMarkedRecording(path.native(),recording,detail)||!recording.complete||!wanted.count(recording.uri))continue;
-        auto current=found.find(recording.uri);
-        if(current==found.end())found.emplace(recording.uri,path);
-        else if(rank<FormatRank(current->second)||
-                (rank==FormatRank(current->second)&&_wcsicmp(path.c_str(),current->second.c_str())<0))current->second=path;
-    }
-    if(ec){error=L"The local library could not be scanned. Check folder access and try again.";return false;}
-    return true;
-}
-} // namespace
 
-PlaylistMessage PlaylistExportAssembly::Accept(std::wstring_view message,std::wstring& error) {
-    error.clear();
-    if(message.size()>65536)return PlaylistMessage::Rejected;
-    auto result=PlaylistMessage::Unrelated;
-    while(!message.empty()) {
-        const auto end=message.find(L'\n');
-        auto line=message.substr(0,end);
-        const auto line_bytes=(line.size()+1)*sizeof(wchar_t);
-        message=end==message.npos?std::wstring_view{}:message.substr(end+1);
-        std::vector<std::wstring_view> fields;
-        for(;;) {
-            const auto pipe=line.find(L'|');fields.push_back(line.substr(0,pipe));
-            if(pipe==line.npos)break;
-            if(fields.size()>13)return PlaylistMessage::Rejected;
-            line.remove_prefix(pipe+1);
-        }
-        std::uint64_t id=0,number=0;
-        if(fields.size()<2||!Number(fields[0],id,1000000000000ULL))return PlaylistMessage::Rejected;
-        if(id!=request_)continue;
-        if(ended_||(bytes_+=line_bytes)>8*1024*1024)return PlaylistMessage::Rejected;
-        result=PlaylistMessage::Accepted;
-        if(fields[1]==L"error"&&fields.size()==3) {
-            if(!Decode(fields[2],error))return PlaylistMessage::Rejected;
-            ended_=true;return PlaylistMessage::Error;
-        }
-        if(fields[1]==L"begin"&&fields.size()==5&&!begun_) {
-            snapshot.uri=Ascii(fields[2]);
-            if(!ValidSpotifyUri(snapshot.uri,"spotify:playlist:")||!Decode(fields[3],snapshot.name)||
-               snapshot.name.empty()||!Number(fields[4],number,10000))return PlaylistMessage::Rejected;
-            expected_=size_t(number);snapshot.tracks.reserve(expected_);begun_=true;
-        } else if(fields[1]==L"item"&&(fields.size()>=11&&fields.size()<=13)&&begun_&&snapshot.tracks.size()<expected_) {
-            Catalog item;
-            item.spotify_uri=Ascii(fields[3]);
-            if(!Number(fields[2],number,10000)||number!=snapshot.tracks.size()||!ValidSpotifyMediaUri(item.spotify_uri)||
-               !Decode(fields[4],item.title)||item.title.empty()||!Decode(fields[5],item.artist)||
-               !Decode(fields[6],item.album)||!Decode(fields[7],item.folder_artist))return PlaylistMessage::Rejected;
-            if(!Number(fields[8],number,10000000))return PlaylistMessage::Rejected;
-            item.track=unsigned(number);
-            if(!Number(fields[9],number,10000000))return PlaylistMessage::Rejected;
-            item.disc=unsigned(number);
-            if(!Number(fields[10],number,10000000))return PlaylistMessage::Rejected;
-            item.duration=double(number);
-            item.track_artist=item.artist;
-            if(fields.size()>=12) {
-                if(!Number(fields[11],number,9999))return PlaylistMessage::Rejected;
-                item.year=unsigned(number);
-            }
-            if(fields.size()==13) {
-                if(!Number(fields[12],number,1))return PlaylistMessage::Rejected;
-                if(!number)snapshot.unavailable.insert(snapshot.tracks.size());
-            }
-            snapshot.tracks.push_back(std::move(item));
-        } else if(fields[1]==L"end"&&fields.size()==2&&begun_&&snapshot.tracks.size()==expected_) {
-            ended_=true;result=PlaylistMessage::Complete;
-        } else return PlaylistMessage::Rejected;
+fs::path LocalPath(const Catalog& source,const PlaylistExportOptions& options,
+                   const std::unordered_map<std::string,fs::path>& found) {
+    const auto match=found.find(source.spotify_uri);
+    if(match!=found.end()&&PlainFile(match->second))return match->second;
+    auto item=source;item.music_layout=options.layout;item.path_template=options.path_template;
+    if(ValidSpotifyUri(item.spotify_uri,"spotify:episode:")){item.kind=MediaKind::Podcast;item.show=item.album;}
+    else if(!_wcsicmp(item.folder_artist.c_str(),L"Various Artists"))item.kind=MediaKind::VariousArtists;
+    for(const auto& format:kRecordingFormats) {
+        const auto candidate=OutputPath(options.root,item,format.extension,options.music_folder,options.track_numbers);
+        if(MatchesPlaylistFile(candidate,item,false))return candidate;
+        for(const auto& alias:SoggfyRecordingAliases(candidate,item,options.track_numbers))
+            if(MatchesPlaylistFile(alias,item,true))return alias;
     }
-    return result;
+    return {};
 }
+fs::path VerifiedPlaylistAudio(const fs::path& root,const std::wstring& path,const Catalog& track) {
+    const auto audio=fs::path(path).lexically_normal();
+    const auto relative=audio.lexically_relative(root);
+    if(!audio.is_absolute()||relative.empty()||relative.has_root_path())throw std::runtime_error("invalid audio path");
+    auto ancestor=root;
+    for(const auto& part:relative) {
+        if(part==L".."||part==L"."||part.native().find(L':')!=std::wstring::npos)throw std::runtime_error("invalid audio path");
+        ancestor/=part;
+        if(ancestor!=audio&&!PlainDirectory(ancestor))throw std::runtime_error("invalid audio directory");
+    }
+    MarkedRecording recording;std::string reason;
+    if(!PlainFile(audio)||!ReadMarkedRecording(audio.native(),recording,reason)||!recording.complete||recording.uri!=track.spotify_uri)
+        throw std::runtime_error("recording identity unavailable");
+    return audio;
+}
+bool ReadPlaylistBytes(HANDLE file,std::string& text);
+
+// Keep both file handles through SQLite commit. Rollback removes only our new
+// file, and restores the displaced original without replacing a racing edit.
+class PlaylistPublication {
+    StagingFile output_;
+    win32::Handle previous_;
+    std::wstring temporary_,destination_;
+    bool displaced_=false,published_=false,finished_=false;
+public:
+    ~PlaylistPublication(){if(!finished_)Rollback();}
+    bool Prepare(const fs::path& path,const std::string& text,const std::string* expected,
+                 PlaylistExportPermit permit,void* context) {
+        destination_=path.native();
+        temporary_=UniqueSibling((path.parent_path()/L".floggfy-playlist").native(),L".refresh-")+L".tmp";
+        if(!output_.WriteNew(temporary_,text.data(),text.size(),FILE_ATTRIBUTE_TEMPORARY)||
+           (permit&&!permit(context))||!PlainDirectory(path.parent_path()))return false;
+        const auto attributes=GetFileAttributesW(WindowsPath(destination_).c_str());
+        if(attributes!=INVALID_FILE_ATTRIBUTES) {
+            previous_.value=CreateFileW(WindowsPath(destination_).c_str(),GENERIC_READ|DELETE,FILE_SHARE_READ,
+                                       nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+            BY_HANDLE_FILE_INFORMATION info{};std::string current;
+            if(previous_.value==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(previous_.value,&info)||
+               (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||
+               (expected&&(!ReadPlaylistBytes(previous_.value,current)||current!=*expected))||
+               !RenameWithoutReplacing(previous_.value,temporary_+L".previous"))return false;
+            displaced_=true;
+        }else if(expected||!win32::PathMissing(GetLastError()))return false;
+        published_=output_.Publish(destination_);
+        return published_;
+    }
+    bool Rollback() noexcept {
+        try {
+            if(published_) {
+                if(!output_.Retract(temporary_))return false;
+                published_=false;
+            }
+            if(displaced_&&!RenameWithoutReplacing(previous_.value,destination_))return false;
+            finished_=true;
+            return true;
+        }catch(...){return false;}
+    }
+    void Accept() noexcept {
+        if(displaced_)win32::DeleteOnClose(previous_.value);
+        finished_=true;
+    }
+};
+} // namespace
 
 bool WritePlaylistExport(const PlaylistSnapshot& snapshot,const PlaylistExportOptions& options,
                         PlaylistExportResult& result,std::wstring& error,PlaylistExportPermit permit,void* context) {
-    result={};error.clear();std::wstring temporary;bool temporary_created=false;
+    result={};error.clear();
     try {
         const auto root=fs::path(options.root).lexically_normal();
         if(!ValidSpotifyUri(snapshot.uri,"spotify:playlist:")||snapshot.tracks.size()>10000||
@@ -194,15 +170,23 @@ bool WritePlaylistExport(const PlaylistSnapshot& snapshot,const PlaylistExportOp
         if(!EnsureDirectory(directory.native())||!PlainDirectory(directory)) {error=L"Cannot create the PlayLists folder.";return false;}
         std::unordered_set<std::string> wanted;
         for(size_t index=0;index<snapshot.tracks.size();++index)
-            if(options.include_unavailable||!snapshot.unavailable.count(index))wanted.insert(snapshot.tracks[index].spotify_uri);
+            wanted.insert(snapshot.tracks[index].spotify_uri);
         std::unordered_map<std::string,fs::path> found;
-        if(!Scan(root,wanted,found,error,permit,context))return false;
-        Catalog filename;filename.music_layout=MusicLayout::Flat;
-        filename.title=snapshot.name.substr(0,70);
-        if(!filename.title.empty()&&filename.title.back()>=0xd800&&filename.title.back()<=0xdbff)filename.title.pop_back();
-        filename.title+=L" ["+std::wstring(snapshot.uri.end()-22,snapshot.uri.end())+L"]";
-        result.path=OutputPath(directory.native(),filename,L".m3u8");
-        std::string content="#EXTM3U\r\n#FLOGGFY-PLAYLIST:"+snapshot.uri+"\r\n#PLAYLIST:"+Utf8Text(SingleLine(snapshot.name))+"\r\n";
+        // Serialize the first path snapshot/registration with save notifications.
+        // A notification arriving now must wait until this membership is visible.
+        PlaylistDatabase database;
+        if(!database.Open(root)||!database.Begin()||!database.Lookup(root,wanted,found,permit,context))
+            throw std::runtime_error("cannot read playlist recordings");
+        std::vector<fs::path> paths;paths.reserve(snapshot.tracks.size());
+        for(const auto& track:snapshot.tracks) {
+            if(permit&&!permit(context))throw std::runtime_error("save location changed");
+            paths.push_back(LocalPath(track,options,found));
+        }
+        result.path=(directory/(PlaylistFilename(snapshot.name)+L".m3u8")).native();
+        const auto saved_utc=UtcNow();
+        std::string content="#EXTM3U\r\n#FLOGGFY-PLAYLIST:"+snapshot.uri+"\r\n#FLOGGFY-SAVED:"+saved_utc+
+            "\r\n#PLAYLIST:"+Utf8Text(SingleLine(snapshot.name))+"\r\n#FLOGGFY-INCLUDE-UNAVAILABLE:"+
+            (options.include_unavailable?"1":"0")+"\r\n";
         for(size_t index=0;index<snapshot.tracks.size();++index) {
             if(!options.include_unavailable&&snapshot.unavailable.count(index)){++result.unavailable;continue;}
             auto item=snapshot.tracks[index];
@@ -210,21 +194,7 @@ bool WritePlaylistExport(const PlaylistSnapshot& snapshot,const PlaylistExportOp
             item.path_template=options.path_template;
             if(ValidSpotifyUri(item.spotify_uri,"spotify:episode:")) {item.kind=MediaKind::Podcast;item.show=item.album;}
             else if(!_wcsicmp(item.folder_artist.c_str(),L"Various Artists"))item.kind=MediaKind::VariousArtists;
-            fs::path path;
-            const auto match=found.find(item.spotify_uri);
-            if(match!=found.end()&&PlainFile(match->second))path=match->second;
-            else {
-                // Existing exports and external files can lack Floggfy tags.
-                // Probe the selected layout across formats without editing them.
-                for(const auto& format:kRecordingFormats) {
-                    const auto candidate=OutputPath(root.native(),item,format.extension,options.music_folder,options.track_numbers);
-                    if(MatchesPlaylistFile(candidate,item,false)){path=candidate;break;}
-                    for(const auto& alias:SoggfyRecordingAliases(candidate,item,options.track_numbers)) {
-                        if(MatchesPlaylistFile(alias,item,true)){path=alias;break;}
-                    }
-                    if(!path.empty())break;
-                }
-            }
+            fs::path path=paths[index];
             const bool local=!path.empty();
             if(!local) {
                 ++result.missing;
@@ -239,32 +209,61 @@ bool WritePlaylistExport(const PlaylistSnapshot& snapshot,const PlaylistExportOp
                 Utf8Text(SingleLine(label))+"\r\n"+(!local&&options.missing_tracks==PlaylistMissingTracks::SpotifyUris?
                 item.spotify_uri:Utf8Text(relative.native()))+"\r\n";
         }
-        static std::atomic<unsigned> serial{0};
-        temporary=result.path+L"."+std::to_wstring(GetCurrentProcessId())+L"."+std::to_wstring(++serial)+L".tmp";
-        {
-            const win32::Handle file{CreateFileW(WindowsPath(temporary).c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_TEMPORARY,nullptr)};
-            if(file.value==INVALID_HANDLE_VALUE)throw std::runtime_error("cannot create playlist");
-            temporary_created=true;
-            if(!WriteAllBytes(file.value,content.data(),content.size())||!FlushFileBuffers(file.value))
-                throw std::runtime_error("cannot write playlist");
-        }
-        const auto target=GetFileAttributesW(WindowsPath(result.path).c_str());
-        if(permit&&!permit(context))throw std::runtime_error("save location changed");
-        if(target!=INVALID_FILE_ATTRIBUTES&&(target&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
-            throw std::runtime_error("playlist destination is not a plain file");
-        if(!MoveFileExW(WindowsPath(temporary).c_str(),WindowsPath(result.path).c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+        if(!database.Store(snapshot,paths,result.path,saved_utc))
+            throw std::runtime_error("cannot persist playlist details");
+        PlaylistPublication publication;
+        if(!publication.Prepare(result.path,content,nullptr,permit,context))
             throw std::runtime_error("cannot replace playlist");
+        if(!database.Commit())throw std::runtime_error("cannot commit playlist details");
+        publication.Accept();
         return true;
     }catch(...) {
-        if(temporary_created)DeleteFileW(WindowsPath(temporary).c_str());
         error=L"The playlist could not be saved. Check folder access or close the existing M3U8 file and try again.";
         return false;
     }
 }
 
+bool ReadPlaylistDetails(const std::wstring& library,const std::string& uri,PlaylistDetails& details,std::wstring& error) {
+    details={};error.clear();
+    try {
+        const auto root=fs::path(library).lexically_normal();
+        if(!root.is_absolute()||!ValidSpotifyUri(uri,"spotify:playlist:"))return false;
+        PlaylistDatabase db;
+        if(!db.Open(root)){error=L"The Saved database could not be read.";return false;}
+        return db.Read(uri,details);
+    }catch(...){error=L"The playlist details could not be read.";return false;}
+}
+bool UpdatePlaylistDetails(const PlaylistSnapshot& snapshot,const PlaylistExportOptions& options,
+                           PlaylistDetails& details,std::wstring& error,PlaylistExportPermit permit,void* context) {
+    details={};error.clear();
+    try {
+        const auto root=fs::path(options.root).lexically_normal();
+        if(!root.is_absolute()||!ValidSpotifyUri(snapshot.uri,"spotify:playlist:")||snapshot.tracks.size()>10000||
+           (permit&&!permit(context)))return false;
+        std::unordered_set<std::string> wanted;
+        for(const auto& track:snapshot.tracks)wanted.insert(track.spotify_uri);
+        std::unordered_map<std::string,fs::path> found;
+        PlaylistDatabase db;
+        // First-time live membership must be visible before an arriving save
+        // notification can finish, just like an explicit extraction.
+        if(!db.Open(root)||!db.Begin()||!db.Lookup(root,wanted,found,permit,context)) {
+            error=L"The Saved database could not be read.";return false;
+        }
+        std::vector<fs::path> paths;paths.reserve(snapshot.tracks.size());
+        for(const auto& track:snapshot.tracks) {
+            if(permit&&!permit(context))return false;
+            paths.push_back(LocalPath(track,options,found));
+        }
+        if(!db.Store(snapshot,paths)||(permit&&!permit(context))||!db.Commit()||!db.Read(snapshot.uri,details)) {
+            error=L"The playlist details could not be saved.";return false;
+        }
+        return true;
+    }catch(...){error=L"The playlist details could not be saved.";return false;}
+}
+
 namespace {
-struct PlaylistPathLine {size_t begin,end;std::string uri;};
-struct RefreshFile {fs::path path;std::string text;std::vector<PlaylistPathLine> paths;};
+struct PlaylistPathLine {size_t begin,end,entry_begin,next;std::string uri;};
+struct RefreshFile {fs::path path;std::string text,uri,saved_utc;std::wstring name;int include_unavailable=-1;std::vector<PlaylistPathLine> paths;};
 bool ReadPlaylistBytes(HANDLE file,std::string& text) {
     constexpr DWORD limit=8*1024*1024;
     LARGE_INTEGER size{};
@@ -279,10 +278,8 @@ bool ReadRefreshFile(const fs::path& path,RefreshFile& file) {
                                          nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
     if(source.value==INVALID_HANDLE_VALUE||!ReadPlaylistBytes(source.value,file.text))return false;
     file.path=path;
-    if(file.text.find('\0')!=std::string::npos)return false;
-    std::wstring unicode;
-    if(!win32::AppendUtf8(unicode,file.text))return false;
-    bool generated=false,header=false;std::string pending;
+    if(!text_encoding::ValidUtf8(file.text,text_encoding::Ascii::NoNull))return false;
+    bool generated=false,header=false;std::string pending;size_t entry_begin=0;
     for(size_t begin=0;begin<file.text.size();) {
         const auto newline=file.text.find('\n',begin);
         auto end=newline==std::string::npos?file.text.size():newline;
@@ -292,61 +289,151 @@ bool ReadRefreshFile(const fs::path& path,RefreshFile& file) {
         constexpr std::string_view generator="#FLOGGFY-PLAYLIST:",identity="#FLOGGFY-URI:";
         if(line.substr(0,generator.size())==generator) {
             if(generated||!ValidSpotifyUri(line.substr(generator.size()),"spotify:playlist:"))return false;
-            generated=true;
+            generated=true;file.uri=std::string(line.substr(generator.size()));
+        }else if(line.substr(0,15)=="#FLOGGFY-SAVED:") {
+            const auto date=std::string(line.substr(15));
+            if(ValidMarkedDate(date))file.saved_utc=date;
+        }else if(line.substr(0,10)=="#PLAYLIST:") {
+            file.name=WideText(std::string(line.substr(10)));
+        }else if(line.substr(0,29)=="#FLOGGFY-INCLUDE-UNAVAILABLE:") {
+            const auto policy=line.substr(29);
+            if(file.include_unavailable!=-1||(policy!="0"&&policy!="1"))return false;
+            file.include_unavailable=policy=="1"?1:0;
         }else if(line.substr(0,identity.size())==identity) {
             if(!pending.empty()||!ValidSpotifyMediaUri(line.substr(identity.size())))return false;
-            pending=std::string(line.substr(identity.size()));
+            pending=std::string(line.substr(identity.size()));entry_begin=begin;
         }else if(!line.empty()&&line.front()!='#'&&!pending.empty()) {
-            file.paths.push_back({begin,end,std::move(pending)});pending.clear();
+            file.paths.push_back({begin,end,entry_begin,newline==std::string::npos?file.text.size():newline+1,std::move(pending)});pending.clear();
             if(file.paths.size()>10000)return false;
         }
         begin=newline==std::string::npos?file.text.size():newline+1;
     }
-    return header&&generated&&!file.paths.empty()&&pending.empty();
+    return header&&generated&&pending.empty();
 }
 enum class RefreshReplacement { Updated,Failed,KeptBackup };
 RefreshReplacement ReplaceRefreshFile(const RefreshFile& file,const std::string& text,
                         PlaylistExportPermit permit,void* context) {
-    static std::atomic<unsigned> serial{0};
-    const auto temporary=file.path.native()+L".refresh-"+std::to_wstring(GetCurrentProcessId())+
-        L"-"+std::to_wstring(++serial)+L".tmp";
-    const auto backup=temporary+L".previous";
-    const win32::Handle output{CreateFileW(WindowsPath(temporary).c_str(),GENERIC_WRITE|DELETE,0,nullptr,
-                                         CREATE_NEW,FILE_ATTRIBUTE_TEMPORARY,nullptr)};
-    if(output.value==INVALID_HANDLE_VALUE)return RefreshReplacement::Failed;
+    PlaylistPublication publication;
     try {
-        if(!WriteAllBytes(output.value,text.data(),text.size())||!FlushFileBuffers(output.value)||
-           (permit&&!permit(context))||!PlainDirectory(file.path.parent_path()))
-            throw std::runtime_error("playlist staging failed");
-        const auto& destination=file.path.native();
-        // Deny writes and moves while verifying the original, then rename that
-        // same open file. Publication must never replace a racing save.
-        const win32::Handle source{CreateFileW(WindowsPath(destination).c_str(),GENERIC_READ|DELETE,FILE_SHARE_READ,
-            nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
-        BY_HANDLE_FILE_INFORMATION info{};
-        std::string current;
-        if(source.value==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(source.value,&info)||
-           (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||
-           !ReadPlaylistBytes(source.value,current)||current!=file.text||
-           !RenameWithoutReplacing(source.value,backup))
-            throw std::runtime_error("playlist changed during rebuild");
-        try {
-            if(RenameWithoutReplacing(output.value,destination)) {
-                win32::DeleteOnClose(source.value);
-                return RefreshReplacement::Updated;
-            }
-        } catch(...) {}
-        win32::DeleteOnClose(output.value);
-        try {
-            if(RenameWithoutReplacing(source.value,destination))return RefreshReplacement::Failed;
-        } catch(...) {}
-        return RefreshReplacement::KeptBackup;
-    }catch(...) {
-        win32::DeleteOnClose(output.value);
-        return RefreshReplacement::Failed;
-    }
+        if(publication.Prepare(file.path,text,&file.text,permit,context)) {
+            publication.Accept();
+            return RefreshReplacement::Updated;
+        }
+    }catch(...) {}
+    return publication.Rollback()?RefreshReplacement::Failed:RefreshReplacement::KeptBackup;
 }
 } // namespace
+
+static bool UpdateSavedPlaylistTrack(const std::wstring& library,const std::string& playlist_uri,
+                             const std::wstring& audio_path,const Catalog& track,
+                             PlaylistDetails& details,std::wstring& error,PlaylistExportPermit permit=nullptr,void* context=nullptr) {
+    details={};error.clear();
+    try {
+        const auto root=fs::path(library).lexically_normal();
+        if(!root.is_absolute()||!PlainDirectory(root)||!ValidSpotifyUri(playlist_uri,"spotify:playlist:")||
+           !ValidSpotifyMediaUri(track.spotify_uri))throw std::runtime_error("invalid playlist update");
+        PlaylistDatabase database;
+        if(!database.Open(root)||!database.Begin())throw std::runtime_error("cannot open playlist details");
+        if(!database.Read(playlist_uri,details,false)||!details.saved){details={};return true;}
+        const auto path=fs::path(details.path).lexically_normal();
+        if(path.parent_path()!=root/L"PlayLists")throw std::runtime_error("invalid playlist path");
+        const auto attributes=GetFileAttributesW(WindowsPath(path.native()).c_str());
+        if(attributes==INVALID_FILE_ATTRIBUTES&&win32::PathMissing(GetLastError())){details={};return true;}
+        if(!win32::IsFile(attributes)||(attributes&FILE_ATTRIBUTE_REPARSE_POINT)||!PlainDirectory(path.parent_path()))
+            throw std::runtime_error("invalid playlist path");
+        std::vector<PlaylistStoredEntry> entries;
+        if(!database.ReadEntries(playlist_uri,entries))throw std::runtime_error("cannot read playlist order");
+        if(std::none_of(entries.begin(),entries.end(),[&](const auto& entry){return entry.uri==track.spotify_uri;})){details={};return true;}
+        if(permit&&!permit(context))throw std::runtime_error("save location changed");
+        const auto audio=VerifiedPlaylistAudio(root,audio_path,track);
+        RefreshFile file;
+        if(!ReadRefreshFile(path,file)||file.uri!=playlist_uri)throw std::runtime_error("playlist identity changed");
+        const bool include_unavailable=file.include_unavailable<0?GetSettings().playlist_include_unavailable:file.include_unavailable!=0;
+        // Existing entries must still follow the persisted full Spotify order.
+        // Only the arriving song may fill gaps in that sequence.
+        constexpr size_t absent=size_t(-1);
+        std::vector<size_t> present(entries.size(),absent);size_t position=0;
+        for(size_t line=0;line<file.paths.size();++line) {
+            while(position<entries.size()&&(entries[position].uri!=file.paths[line].uri||
+                  (!include_unavailable&&entries[position].unavailable)))++position;
+            if(position==entries.size())throw std::runtime_error("playlist order changed");
+            present[position++]=line;
+        }
+        const auto relative=audio.lexically_relative(path.parent_path());
+        if(relative.empty()||relative.is_absolute())throw std::runtime_error("cannot make playlist path");
+        const auto replacement=Utf8Text(relative.native());
+        const auto newline=file.text.find('\n');
+        const std::string eol=newline!=std::string::npos&&newline&&file.text[newline-1]=='\r'?"\r\n":"\n";
+        const auto label=track.artist.empty()?track.title:track.artist+L" - "+track.title;
+        const auto block="#FLOGGFY-URI:"+track.spotify_uri+eol+"#EXTINF:"+
+            (track.duration>0?std::to_string(unsigned(track.duration)):std::string("-1"))+","+
+            Utf8Text(SingleLine(label))+eol+replacement+eol;
+        struct Edit {size_t begin,end;std::string text;};std::vector<Edit> edits;
+        for(size_t index=0;index<entries.size();++index) {
+            if(entries[index].uri!=track.spotify_uri||(!include_unavailable&&entries[index].unavailable))continue;
+            if(present[index]!=absent) {
+                const auto& line=file.paths[present[index]];
+                if(file.text.compare(line.begin,line.end-line.begin,replacement))edits.push_back({line.begin,line.end,replacement});
+            }else {
+                size_t offset=file.text.size();
+                const auto next=std::find_if(present.begin()+index+1,present.end(),[&](size_t line){return line!=absent;});
+                if(next!=present.end())offset=file.paths[*next].entry_begin;
+                else if(!file.paths.empty())offset=file.paths.back().next;
+                edits.push_back({offset,offset,(offset&&file.text[offset-1]!='\n'?eol:std::string())+block});
+            }
+        }
+        std::stable_sort(edits.begin(),edits.end(),[](const auto& a,const auto& b){return a.begin<b.begin;});
+        std::string text;size_t copied=0;
+        for(const auto& edit:edits) {
+            text.append(file.text,copied,edit.begin-copied);text+=edit.text;copied=edit.end;
+        }
+        text.append(file.text,copied,std::string::npos);
+        if(!database.UpdateTrackPath(playlist_uri,track.spotify_uri,audio)||(permit&&!permit(context)))
+            throw std::runtime_error("cannot update playlist details");
+        {
+            PlaylistPublication publication;
+            if(text!=file.text&&!publication.Prepare(file.path,text,&file.text,permit,context))
+                throw std::runtime_error("cannot replace playlist");
+            if(!database.Commit())throw std::runtime_error("cannot commit playlist details");
+            publication.Accept();
+        }
+        if(!database.Read(playlist_uri,details))throw std::runtime_error("cannot read playlist details");
+        return true;
+    }catch(...) {
+        error=L"The saved playlist could not be updated. Check folder access or close the M3U8 file and try again.";
+        return false;
+    }
+}
+
+bool RefreshSavedPlaylistsForTrack(const std::wstring& library,const std::wstring& audio_path,
+                                  const Catalog& track,std::wstring& error,PlaylistExportPermit permit,void* context) {
+    error.clear();
+    try {
+        const auto root=fs::path(library).lexically_normal();
+        if(!root.is_absolute()||!PlainDirectory(root)||!ValidSpotifyMediaUri(track.spotify_uri)||
+           (permit&&!permit(context)))throw std::runtime_error("invalid playlist refresh");
+        PlaylistDatabase database;std::vector<std::string> playlists;bool registered=false;
+        // Wait for an in-flight export to register its membership before reading.
+        // Release this barrier before each update opens its own transaction.
+        if(!database.Open(root)||!database.Begin()||!database.HasMembership(track.spotify_uri,registered))
+            throw std::runtime_error("cannot read playlist memberships");
+        if(registered&&!database.UpdateLiveTrackPath(track.spotify_uri,VerifiedPlaylistAudio(root,audio_path,track)))
+            throw std::runtime_error("cannot update live playlist counts");
+        if(!database.SavedPlaylistsContaining(track.spotify_uri,playlists))throw std::runtime_error("cannot read saved playlists");
+        if((permit&&!permit(context))||!database.Commit())throw std::runtime_error("cannot commit playlist counts");
+        bool success=true;
+        for(const auto& uri:playlists) {
+            if(permit&&!permit(context))throw std::runtime_error("save location changed");
+            PlaylistDetails details;std::wstring detail;
+            if(!UpdateSavedPlaylistTrack(root.native(),uri,audio_path,track,details,detail,permit,context)) {
+                success=false;if(error.empty())error=std::move(detail);
+            }
+        }
+        return success;
+    }catch(...) {
+        error=L"The saved playlists containing this song could not be updated.";return false;
+    }
+}
 
 bool RefreshPlaylistExports(const std::wstring& library,PlaylistRefreshResult& result,std::wstring& error,
                             PlaylistExportPermit permit,void* context) {
@@ -355,7 +442,10 @@ bool RefreshPlaylistExports(const std::wstring& library,PlaylistRefreshResult& r
         const auto root=fs::path(library).lexically_normal(),directory=root/L"PlayLists";
         if(!root.is_absolute()||!PlainDirectory(root)||(permit&&!permit(context)))return false;
         const auto attributes=GetFileAttributesW(WindowsPath(directory.native()).c_str());
-        if(attributes==INVALID_FILE_ATTRIBUTES&&win32::PathMissing(GetLastError()))return true;
+        if(attributes==INVALID_FILE_ATTRIBUTES&&win32::PathMissing(GetLastError())) {
+            PlaylistDatabase db;
+            return db.Open(root)&&db.RefreshCounts(root,permit,context);
+        }
         if(!PlainDirectory(directory))return false;
         std::error_code ec;std::vector<RefreshFile> files;std::unordered_set<std::string> wanted;
         size_t total=0,entries=0;
@@ -372,9 +462,38 @@ bool RefreshPlaylistExports(const std::wstring& library,PlaylistRefreshResult& r
             files.push_back(std::move(file));
         }
         if(ec){error=L"The PlayLists folder could not be read.";return false;}
+        PlaylistDatabase database;
+        if(!database.Open(root)||!database.RefreshCounts(root,permit,context)) {
+            error=L"The playlist details could not be refreshed in the Saved database.";return false;
+        }
         if(files.empty())return true;
         std::unordered_map<std::string,fs::path> found;
-        if(!Scan(root,wanted,found,error,permit,context))return false;
+        if(!database.Begin()||!database.Lookup(root,wanted,found,permit,context)) {
+            error=L"The Saved database could not be read.";return false;
+        }
+        // Older generated files carry enough ordered URI evidence to seed
+        // their details when no persisted Spotify snapshot is available.
+        for(auto& file:files) {
+            // The file was read before this transaction. Another extraction may
+            // have replaced it and registered a new owner while we waited.
+            RefreshFile current;
+            if(!ReadRefreshFile(file.path,current)||current.text!=file.text) {file.paths.clear();continue;}
+            PlaylistDetails existing;
+            if(database.Read(file.uri,existing)&&existing.saved)continue;
+            PlaylistSnapshot snapshot;snapshot.uri=file.uri;
+            snapshot.name=file.name.empty()?file.path.stem().native():file.name;
+            std::vector<fs::path> paths;
+            for(const auto& line:file.paths) {
+                Catalog track;track.spotify_uri=line.uri;snapshot.tracks.push_back(std::move(track));
+                const auto match=found.find(line.uri);paths.push_back(match==found.end()?fs::path{}:match->second);
+            }
+            if(!database.Store(snapshot,paths,file.path.native(),file.saved_utc,PlaylistStoreMode::LegacyImport)) {
+                error=L"The legacy playlist details could not be saved.";return false;
+            }
+        }
+        if((permit&&!permit(context))||!database.Commit()) {
+            error=L"The legacy playlist details could not be saved.";return false;
+        }
         bool kept_backup=false;
         for(const auto& file:files) {
             if(permit&&!permit(context))return false;

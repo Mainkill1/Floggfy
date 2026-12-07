@@ -8,7 +8,7 @@ const uri = "spotify:playlist:" + "P".repeat(22);
 const track = n => ({uri: "spotify:track:" + n.repeat(22), name: "Song " + n,
     artists: [{name: "Artist"}], album: {name: "Album", artists: [{name: "Album Artist"}]},
     trackNumber: 3, discNumber: 1, duration: {milliseconds: 123456}});
-function fixture(items = [track("A"), track("B"), track("A")]) {
+function fixture(items = [track("A"), track("B"), track("A")], clock = Date) {
     const messages = [], calls = [];
     const state = {context: {uri}, item: items[0]};
     const api = {getMetadata: async () => ({name: "Night / café"}),
@@ -19,7 +19,7 @@ function fixture(items = [track("A"), track("B"), track("A")]) {
         }};
     const window = {__floggfyMarkedCurrentPlayer: () => ({getState: () => state}),
         Spicetify: {Platform: {PlaylistAPI: api}}};
-    vm.runInNewContext(source, {window, console: {log: line => messages.push(line)}, setTimeout, clearTimeout});
+    vm.runInNewContext(source, {window, console: {log: line => messages.push(line)}, setTimeout, clearTimeout, Date: clock});
     return {window, state, api, calls, messages};
 }
 test("exports complete playlist order, duplicate occurrences and Unicode metadata", async () => {
@@ -172,4 +172,105 @@ test("checks for changes when the service caps page size below the requested lim
     await f.window.__floggfyExportPlayingPlaylist(13);
     assert.match(f.messages.join("\n"), /13\|error\|/);
     assert.doesNotMatch(f.messages.join("\n"), /13\|begin\|/);
+});
+test("details polling reports playing context and reuses complete export validation", async () => {
+    const f=fixture();
+    f.window.__floggfyPlaylistDetailsPoll(0);
+    assert.equal(f.calls.length,0);
+    assert.match(f.messages.join("\n"),new RegExp("0\\|context\\|"+uri));
+    await f.window.__floggfyPlaylistDetailsPoll(21);
+    assert.match(f.messages.join("\n"),/21\|item\|2\|spotify:track:A{22}/);
+    assert.match(f.messages.join("\n"),/21\|end/);
+    const calls=f.calls.length;
+    await f.window.__floggfyPlaylistDetailsPoll(21);
+    assert.equal(f.calls.length,calls);
+});
+test("details polling immediately clears non-playlist and absent contexts", async () => {
+    const f=fixture();
+    f.state.context.uri="spotify:album:"+"X".repeat(22);
+    await f.window.__floggfyPlaylistDetailsPoll(22);
+    assert.deepEqual(f.messages,["FLOGGFY_PLAYLIST_V1:0|context|"]);
+    assert.equal(f.calls.length,0);
+    delete f.state.context;
+    await f.window.__floggfyPlaylistDetailsPoll(23);
+    assert.equal(f.messages[1],"FLOGGFY_PLAYLIST_V1:0|context|");
+});
+test("details snapshots reject same-count page edits and context switches", async () => {
+    for(const changeContext of [false,true]) {
+        const items=Array.from({length:251},(_,i)=>({...track("A"),uid:"row-"+i})),f=fixture(items);
+        const read=f.api.getContents.bind(f.api);let reads=0;
+        f.api.getContents=async(...args)=>{
+            if(++reads===2) {
+                if(changeContext)f.state.context.uri="spotify:album:"+"X".repeat(22);
+                else items.unshift(items.pop());
+            }
+            return read(...args);
+        };
+        await f.window.__floggfyPlaylistDetailsPoll(24);
+        assert.match(f.messages.join("\n"),/24\|error\|/);
+        assert.doesNotMatch(f.messages.join("\n"),/24\|(?:begin|end)\|?/);
+    }
+});
+
+test("unchanged details use cheap metadata probes and a revision edit signals one refresh", async () => {
+    let now=1000,revision="one",metadataReads=0;
+    const f=fixture(Array.from({length:10000},(_,i)=>({...track("A"),uid:"row-"+i})),{now:()=>now});
+    f.api.getMetadata=async()=>{++metadataReads;return {name:"Large",unfilteredTotalLength:10000,revision};};
+    await f.window.__floggfyPlaylistDetailsPoll(30);
+    assert.equal(f.calls.length,80);
+    for(let i=0;i<4;++i) {
+        now+=60001;await f.window.__floggfyPlaylistDetailsPoll(0);
+    }
+    assert.equal(metadataReads,5,"only one metadata query per refresh interval");
+    assert.equal(f.calls.length,80,"unchanged details must not page through 10,000 entries again");
+    assert.equal(f.messages.filter(line=>line.includes("0|changed|")).length,0);
+    revision="two";now+=60001;await f.window.__floggfyPlaylistDetailsPoll(0);
+    assert.equal(f.messages.filter(line=>line=="FLOGGFY_PLAYLIST_V1:0|changed|"+uri).length,1);
+    await f.window.__floggfyPlaylistDetailsPoll(0);
+    now+=60001;await f.window.__floggfyPlaylistDetailsPoll(0);
+    assert.equal(f.messages.filter(line=>line.includes("0|changed|")).length,1);
+    assert.equal(f.calls.length,80);
+    await f.window.__floggfyPlaylistDetailsPoll(31);
+    assert.equal(f.calls.length,160,"native refresh requests still read the changed playlist");
+});
+test("late metadata probes cannot invalidate a different playback context", async () => {
+    let now=1000,finish;
+    const f=fixture(undefined,{now:()=>now});
+    f.api.getMetadata=async()=>({name:"First",revision:"one"});
+    await f.window.__floggfyPlaylistDetailsPoll(32);
+    now+=60001;
+    f.api.getMetadata=()=>new Promise(resolve=>{finish=resolve;});
+    const pending=f.window.__floggfyPlaylistDetailsPoll(0);
+    f.state.context.uri="spotify:playlist:"+"Q".repeat(22);
+    f.api.getMetadata=async()=>({name:"Second",revision:"two"});
+    await f.window.__floggfyPlaylistDetailsPoll(0);
+    finish({name:"First changed",revision:"three"});await pending;
+    assert.equal(f.messages.filter(line=>line.includes("0|changed|")).length,0);
+    assert.equal(f.calls.length,1);
+});
+
+test("details detect count and name changes when metadata has no revision", async () => {
+    let now=1000,metadata={name:"First",unfilteredTotalLength:3};
+    const f=fixture(undefined,{now:()=>now});
+    f.api.getMetadata=async()=>metadata;
+    await f.window.__floggfyPlaylistDetailsPoll(33);
+    metadata={name:"Renamed",unfilteredTotalLength:3};
+    now+=60001;await f.window.__floggfyPlaylistDetailsPoll(0);
+    metadata={name:"Renamed",unfilteredTotalLength:4};
+    now+=60001;await f.window.__floggfyPlaylistDetailsPoll(0);
+    assert.equal(f.messages.filter(line=>line.includes("0|changed|")).length,2);
+    assert.equal(f.calls.length,1);
+});
+test("failed or empty metadata probes preserve the previous snapshot", async () => {
+    let now=1000;
+    const f=fixture(undefined,{now:()=>now});
+    await f.window.__floggfyPlaylistDetailsPoll(34);
+    for(const value of [null,undefined,{}]) {
+        f.api.getMetadata=async()=>value;
+        now+=60001;await f.window.__floggfyPlaylistDetailsPoll(0);
+    }
+    f.api.getMetadata=async()=>{throw Error("temporary service failure");};
+    now+=60001;await f.window.__floggfyPlaylistDetailsPoll(0);
+    assert.equal(f.messages.filter(line=>line.includes("0|changed|")).length,0);
+    assert.equal(f.calls.length,1);
 });

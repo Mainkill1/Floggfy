@@ -40,7 +40,8 @@ constexpr int HexDigit(unsigned c) noexcept {
 }
 
 // On success, consume two characters after a percent sign.
-inline bool ReadPercentByte(std::string_view text, std::size_t& at, char& byte) noexcept {
+template<class Char>
+inline bool ReadPercentByte(std::basic_string_view<Char> text, std::size_t& at, char& byte) noexcept {
     if (at >= text.size() || text.size() - at < 3) return false;
     const int high = HexDigit(text[at + 1]), low = HexDigit(text[at + 2]);
     if (high < 0 || low < 0) return false;

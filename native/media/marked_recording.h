@@ -29,6 +29,10 @@ inline bool ValidMarkedDate(const std::string& date) {
 
 // A successful header read reports tag claims only. It does not validate audio.
 using MarkedReadAt=std::function<bool(uint64_t,void*,size_t)>;
+// Invalid is a definitive metadata rejection; Unavailable means an I/O failure.
+enum class MarkedReadStatus { Read,Invalid,Unavailable };
+MarkedReadStatus ReadMarkedRecordingStatus(uint64_t bytes,const MarkedReadAt& read,MarkedRecording& out,std::string& error);
+MarkedReadStatus ReadMarkedRecordingStatus(const std::wstring& path,MarkedRecording& out,std::string& error);
 bool ReadMarkedRecording(uint64_t bytes,const MarkedReadAt& read,MarkedRecording& out,std::string& error);
 bool ReadMarkedRecording(const std::wstring& path,MarkedRecording& out,std::string& error);
 bool BackfillMarkedDate(const std::wstring& path,unsigned expected_generation);

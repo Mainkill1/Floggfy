@@ -7,6 +7,7 @@
     const playlistUri = /^spotify:playlist:[A-Za-z0-9]{22}$/;
     const mediaUri = /^spotify:(?:track|episode):[A-Za-z0-9]{22}$/;
     let service, serviceRank=0, lastRequest = 0;
+    let metadataView = {uri:"", signature:"", next:0}, probeSequence=0;
     const compatible = api => method(api, "getContents") && method(api, "getMetadata");
     const rememberService=(api,rank)=>{
         if(compatible(api)&&rank>serviceRank){service=api;serviceRank=rank;}
@@ -56,6 +57,54 @@
     const expectedPageSize=(page,offset,total)=>{
         const limit=own(page,"limit");
         return Math.min(Number.isSafeInteger(limit)&&limit>0&&limit<=250?limit:250,total-offset);
+    };
+    // A metadata revision detects same-length edits without paging the playlist.
+    // Count/name still catch additions/removals/renames on older API versions.
+    const metadataSignature = metadata => {
+        const nested=own(metadata,"metadata"), fields=[];
+        for(const key of ["revision","snapshotId","snapshot_id"]) {
+            const value=own(metadata,key)??own(nested,key);
+            fields.push(typeof value==="string"?text(value):Number.isSafeInteger(value)?String(value):"");
+        }
+        const unfilteredLength=own(metadata,"unfilteredTotalLength");
+        const length=validCount(unfilteredLength)?unfilteredLength:own(metadata,"totalLength");
+        const label=name(metadata)||name(nested);
+        if(!fields.some(Boolean)&&!validCount(length)&&!label)return "";
+        fields.push(validCount(length)?length:null,label);
+        return JSON.stringify(fields);
+    };
+    const rememberMetadata = (uri,metadata) => {
+        metadataView={uri,signature:metadataSignature(metadata),next:Date.now()+60000};
+        ++probeSequence; // Ignore an older metadata query still in flight.
+    };
+    const probeMetadata = async uri => {
+        const api=window.Spicetify?.Platform?.PlaylistAPI||service;
+        if(!compatible(api)||Date.now()<metadataView.next)return;
+        metadataView.next=Date.now()+60000;
+        const sequence=++probeSequence;
+        try {
+            const metadata=await api.getMetadata(uri);
+            if(sequence!==probeSequence||metadataView.uri!==uri||
+                own(own(window.__floggfyMarkedCurrentPlayer?.()?.getState?.(),"context"),"uri")!==uri)return;
+            const signature=metadataSignature(metadata),previous=metadataView.signature;
+            if(!signature)return;
+            metadataView.signature=signature;
+            if(previous&&signature!==previous)console.log("FLOGGFY_PLAYLIST_V1:0|changed|"+uri);
+        }catch(_) {} // A failed probe preserves the last usable snapshot.
+    };
+    // Context reports are cheap and continue while a user export owns the native
+    // worker. Only native-assigned positive requests fetch the complete list.
+    window.__floggfyPlaylistDetailsPoll = request => {
+        let uri;
+        try {uri=own(own(window.__floggfyMarkedCurrentPlayer?.()?.getState?.(), "context"), "uri");} catch (_) {}
+        const playing=playlistUri.test(uri)?uri:"";
+        console.log("FLOGGFY_PLAYLIST_V1:0|context|"+playing);
+        if(metadataView.uri!==playing) {
+            metadataView={uri:playing,signature:"",next:0};++probeSequence;
+        }
+        if(playing&&Number.isSafeInteger(request)&&request>0)
+            return window.__floggfyExportPlayingPlaylist(request);
+        if(playing)return probeMetadata(playing);
     };
     window.__floggfyExportPlayingPlaylist = async request => {
         if (!Number.isSafeInteger(request) || request <= 0 || request === lastRequest) return;
@@ -131,6 +180,7 @@
                 if (own(own(player.getState(), "context"), "uri") !== uri)
                     throw Error("The playing playlist changed during export. Try again.");
                 if (lastRequest !== request) return;
+                rememberMetadata(uri,metadata);
                 const label = name(snapshot) || name(metadata) || text(own(own(metadata, "metadata"), "name")) ||
                     text(own(own(state,"context")?.metadata,"context_description")) || "Playlist";
                 emit([request, "begin", uri, encodeURIComponent(label), total]);
