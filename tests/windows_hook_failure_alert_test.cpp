@@ -72,6 +72,6 @@ int main(int argc,char** argv) {
     fail_dispatch=true;PollHookFailures(snapshot,1001);assert(!alerts);
     fail_dispatch=false;PollHookFailures(snapshot,1002);assert(alerts==1);
     assert(last_alert.find(L"Audio capture: failed")!=last_alert.npos);
-    assert(last_alert==L"Floggfy 1.4.3\r\nHook Status Alert\r\n\r\nAudio capture: failed\r\n");
+    assert(last_alert==L"Floggfy " FLOGGFY_VERSION_W L"\r\nHook Status Alert\r\n\r\nAudio capture: failed\r\n");
     snapshot.status.fill(Status::Unsupported);PollHookFailures(snapshot,999999);assert(alerts==1);
 }
