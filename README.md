@@ -66,7 +66,11 @@ old locations contain a database, select the intended source before migrating.
 After returning to an older destination, **Rebuild Saved DB** refreshes its index.
 
 Choose mode 1 or an external custom folder to keep data outside Spotify's uninstall
-folder. External logs use `Logs/<computer>-<process>` to keep instances separate.
+folder. Logs use their normal filenames directly in the selected folder. Writers
+lock each file while checking its size, trimming old lines and appending a batch,
+then release it. `[Debug] LogMaxMiB=5` controls the per-file cap (1–1024 MiB).
+Standard logs trim old lines at the limit; the optional telemetry log stops when full.
+Busy writers retry in the background without blocking capture.
 Update-permission recovery state and the normal-exit log stay beside Spotify.
 Network database sharing requires working filesystem locks and rollback journaling;
 an existing WAL database must be converted while all clients are closed.

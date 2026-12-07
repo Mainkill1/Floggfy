@@ -68,13 +68,17 @@ int main(int argc,char** argv) {
     const auto ini=beside/L"SpotifyHistory.ini";
     assert(settings_file::Write(ini,L"[To Disk]\r\nSave Location="+music.native()+
         L"\r\n[Storage]\r\nFloggfyDataLocation=2\r\n"
-        L"FloggfyLogDir=\"%FLOGGFY_STORAGE_TEST%/state with spaces\"\r\n",true));
+        L"FloggfyLogDir=\"%FLOGGFY_STORAGE_TEST%/state with spaces\"\r\n"
+        L"[Debug]\r\nLogMaxMiB=1\r\n",true));
     InitSettings(GetModuleHandleW(nullptr));
     const auto configured=GetSettings();
+    assert(configured.log_max_mib==1&&LogMaxBytes()==1024u*1024);
+    assert(FlushSettings(5000));
+    assert(WritePrivateProfileStringW(L"Debug",L"LogMaxMiB",L"8",ini.c_str()));
     const auto selected=beside/L"state with spaces";
     assert(FloggfyDataRoot(configured,music.native())==selected);
     assert(CatalogDatabasePath(configured,music.native())==MarkedCatalogPath(selected.native(),music.native()));
-    assert(fs::path(LogDirectory(configured)).parent_path()==selected/L"Logs");
+    assert(fs::path(LogDirectory(configured))==selected);
     assert(configured.data_root==defaults.data_root&&!fs::exists(selected));
     assert(configured.floggfy_log_dir.find(L"%FLOGGFY_STORAGE_TEST%")!=std::wstring::npos);
     assert(SetSaveLocation((beside/L"another").native()));
@@ -84,6 +88,12 @@ int main(int argc,char** argv) {
     assert(FlushSettings(5000));
     std::wstring text;bool unicode=false;assert(settings_file::Read(ini,text,unicode));
     assert(settings_file::Find(text,L"FloggfyLogDir",L"[Storage]").value==L"\"%FLOGGFY_STORAGE_TEST%/state with spaces\"");
+    assert(settings_file::Find(text,L"LogMaxMiB",L"[Debug]").value==L"8");
+    for(const auto& fixture:std::array<std::pair<std::wstring,unsigned>,7>{{
+        {L"",5},{L"LogMaxMiB=1\n",1},{L"LogMaxMiB=1024\n",1024},{L"LogMaxMiB=0\n",5},
+        {L"LogMaxMiB=1025\n",5},{L"LogMaxMiB=bad\n",5},{L"LogMaxMiB=8\nLogMaxMiB=1\n",5}}}) {
+        Settings limit;ReadLogMaxMiB(limit,L"[Debug]\n"+fixture.first);assert(limit.log_max_mib==fixture.second);
+    }
     for(const auto* value:{L"",L"3",L"-1",L"2\nFloggfyDataLocation=0"}) {
         auto invalid=defaults;
         ReadStorageOptions(invalid,L"[Storage]\nFloggfyDataLocation="+std::wstring(value)+L"\n");

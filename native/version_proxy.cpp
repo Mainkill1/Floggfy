@@ -390,12 +390,13 @@ static void LogHelperNetworkFailure() noexcept {
         const int legacy_log=GetPrivateProfileIntW(L"To Disk",L"LogLevel",1,ini.c_str());
         if(GetPrivateProfileIntW(L"Debug",L"LogLevel",legacy_log,ini.c_str())==0)return;
         const auto root=history::RuntimeDataRoot(ini);
+        const auto log_cap=history::ReadLogMaxBytesSetting(proxy_module);
         SYSTEMTIME t{};GetSystemTime(&t);char line[320];
         std::snprintf(line,sizeof(line),"%04u-%02u-%02uT%02u:%02u:%02uZ warning pid=%lu Network Kill Switch hooks unavailable in Spotify helper; coverage is partial\r\n",
             t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,GetCurrentProcessId());
         if(history::EnsureDirectory(root))
             for(unsigned attempt=0;attempt<3;++attempt) {
-                if(history::WriteCappedLog(root+L"\\Floggfy.log",line))break;
+                if(history::WriteCappedLog(root+L"\\Floggfy.log",line,log_cap))break;
                 Sleep(20);
             }
     } catch(...) {/* A failed diagnostic must not terminate a Spotify helper. */}

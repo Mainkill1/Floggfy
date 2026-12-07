@@ -6,6 +6,7 @@
 
 static std::wstring helper_warning_path;
 static std::string helper_warning_text;
+static std::size_t helper_warning_cap=0;
 namespace network { bool Initialize(HMODULE,bool,int) {return true;} bool Enabled() {return false;} bool Available(){return false;} }
 namespace updates {
 bool Initialize(bool){return true;}
@@ -42,6 +43,7 @@ void StartLogger(){}
 void QueueDiagnostic(const char*){}
 void LogEvent(LogKind,const char*,const std::string&){}
 bool WriteCappedLog(const std::wstring& path,const std::string& text){helper_warning_path=path;helper_warning_text=text;return true;}
+bool WriteCappedLog(const std::wstring& path,const std::string& text,std::size_t cap){helper_warning_cap=cap;return WriteCappedLog(path,text);}
 }
 namespace {
 template<class T> void Put(std::vector<BYTE>& image,size_t offset,T value) {
@@ -108,7 +110,10 @@ void Settings() {
     wchar_t kept[16];assert(GetPrivateProfileStringW(L"Other",L"Keep",L"",kept,16,path.c_str())==2&&std::wstring(kept)==L"\u97f3\u697d");
     const auto folder=exe.substr(0,exe.find_last_of(L'\\'));
     assert(WritePrivateProfileStringW(L"To Disk",L"Save Location",folder.c_str(),path.c_str()));
+    assert(WritePrivateProfileStringW(L"Debug",L"LogMaxMiB",L"8",path.c_str()));
+    assert(history::LogMaxBytes()==5u*1024*1024);
     LogHelperNetworkFailure();
+    assert(helper_warning_cap==8u*1024*1024);
     assert(helper_warning_path==folder+L"\\Floggfy\\Floggfy.log");
     assert(helper_warning_text.find("coverage is partial")!=std::string::npos);
     assert(helper_warning_text.find("pid=")!=std::string::npos);

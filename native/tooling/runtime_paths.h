@@ -81,10 +81,7 @@ inline std::filesystem::path CatalogDatabasePath(const Settings& settings,const 
     return MarkedCatalogPath(FloggfyDataRoot(settings,library_root).native(),library_root);
 }
 inline std::wstring LogDirectory(const Settings& settings) {
-    auto selected=FloggfyDataRoot(settings,settings.root);
-    if(selected.empty()||LibraryIdentity(selected.native())==LibraryIdentity(settings.data_root))return settings.data_root;
-    wchar_t computer[MAX_COMPUTERNAME_LENGTH+1]{};DWORD length=MAX_COMPUTERNAME_LENGTH+1;
-    if(!GetComputerNameW(computer,&length))wcscpy_s(computer,L"local");
-    return (selected/L"Logs"/(std::wstring(computer)+L"-"+std::to_wstring(GetCurrentProcessId()))).native();
+    const auto selected=FloggfyDataRoot(settings,settings.root);
+    return selected.empty()?settings.data_root:selected.native();
 }
 }

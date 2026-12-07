@@ -266,7 +266,7 @@ static void SustainedAppends() {
     for(unsigned i=0;i<10000;++i)assert(WriteCappedLog(path,line));
     const auto contents=ReadLog(path);assert(contents.size()<=5*1024*1024&&contents.substr(contents.size()-line.size())==line);
     assert(contents.size()%line.size()==0&&contents.substr(0,line.size())==line);
-    assert(compactions<=6&&reads==compactions&&read_bytes<30ULL*1024*1024);
+    assert(compactions<=6&&read_bytes<30ULL*1024*1024);
     // The old cap-minus-incoming policy compacted after every append once full:
     // 10,000 x 1 KiB lines have 4,880 overflowing appends, versus measured I/O here.
     const unsigned legacy_compactions=10000-5*1024;
@@ -274,8 +274,87 @@ static void SustainedAppends() {
         reads,writes,compactions,read_bytes,written_bytes,legacy_compactions);
     assert(compactions*100<legacy_compactions);assert(DeleteFileW(path.c_str()));
 }
+static void ConfiguredLogCaps() {
+    using namespace history;
+    wchar_t temporary[2048];assert(GetTempPathW(2048,temporary));
+    const auto path=std::wstring(temporary)+L"floggfy-log-cap-"+std::to_wstring(GetCurrentProcessId())+L".txt";
+    const auto original=InterlockedCompareExchange(&log_max_mib_value,0,0);
+    for(const LONG mib:{1L,8L}) {
+        InterlockedExchange(&log_max_mib_value,mib);
+        const auto cap=size_t(mib)*1024*1024;
+        assert(LogMaxBytes()==cap);
+        std::string at_cap(cap-1,'a');at_cap+='\n';
+        assert(!WriteCappedLog(path,"x"+at_cap));
+        assert(WriteCappedLog(path,at_cap));
+        // The trim window starts inside a line longer than the copy buffer.
+        std::string seed(cap/2-2,'z');seed+="\r\n";
+        const std::string line="α "+std::string(1019,'x')+"\r\n";
+        for(size_t i=seed.size();i<cap;i+=line.size())seed+=line;
+        log_fixture::SeedLog(path,seed);
+        assert(WriteCappedLog(path,"new\r\n"));
+        assert(ReadLog(path)==seed.substr(cap/2)+"new\r\n");
+        assert(DeleteFileW(path.c_str()));
+    }
+    InterlockedExchange(&log_max_mib_value,original);
+    puts("PASS: configured 1 MiB and 8 MiB log caps retain complete UTF-8 records");
+}
+static void SharedLogRetries() {
+    using namespace history;
+    assert(signal);
+    const auto local=GetSettings().data_root;
+    const auto selected=local+L"\\shared-logger";
+    const auto path=selected+L"\\Floggfy.log";
+    const auto local_path=local+L"\\Floggfy.log";
+    assert(EnsureDirectory(selected));
+    AcquireSRWLockExclusive(&history::lock);
+    settings.floggfy_data_location=2;
+    settings.floggfy_log_dir=selected;
+    ReleaseSRWLockExclusive(&history::lock);
+    DeleteFileW(local_path.c_str());
+    {
+        win32::Handle holder{CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,
+            nullptr,CREATE_ALWAYS,0,nullptr)};
+        OVERLAPPED range{};
+        log_fixture::StartLock(holder.value,range);
+        InterlockedExchange(&log_level_value,2);
+        LogEvent(LogKind::Activity,"finished","shared-lock-first");
+        const auto deadline=GetTickCount64()+5000;
+        for(;;) {
+            AcquireSRWLockShared(&activity_queue.lock);
+            const auto waiting=activity_queue.count;
+            ReleaseSRWLockShared(&activity_queue.lock);
+            if(!waiting)break;
+            assert(GetTickCount64()<deadline);
+            Sleep(5);
+        }
+        LogEvent(LogKind::Activity,"finished","shared-lock-second");
+        Sleep(750);
+        assert(UnlockFileEx(holder.value,0,MAXDWORD,0,&range));
+    }
+    const auto deadline=GetTickCount64()+5000;
+    std::string contents;
+    do {
+        win32::Handle reader{CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+            nullptr,OPEN_EXISTING,0,nullptr)};
+        if(reader.value!=INVALID_HANDLE_VALUE) {
+            char text[1024];
+            DWORD read=0;
+            if(ReadFile(reader.value,text,sizeof(text),&read,nullptr))contents.assign(text,read);
+            else assert(GetLastError()==ERROR_LOCK_VIOLATION);
+        }
+        if(contents.find("shared-lock-second")!=contents.npos)break;
+        Sleep(10);
+    } while(GetTickCount64()<deadline);
+    assert(GetFileAttributesW(local_path.c_str())==INVALID_FILE_ATTRIBUTES);
+    const auto first=contents.find("shared-lock-first");
+    const auto second=contents.find("shared-lock-second");
+    assert(first!=contents.npos&&second!=contents.npos&&first<second);
+    assert(contents.find("shared-lock-first",first+1)==contents.npos);
+    assert(contents.find("shared-lock-second",second+1)==contents.npos);
+    puts("PASS: logger retries a sustained shared-file lock and preserves ordered delivery");
+}
 int wmain() {
-    ClientPrivacy();TestCappedLog();QueueAndSettings();SustainedAppends();
+    ClientPrivacy();TestCappedLog();QueueAndSettings();SustainedAppends();ConfiguredLogCaps();SharedLogRetries();
     puts("PASS: explicit outcomes, diagnostic isolation/saturation, sanitized renderer fields, opt-outs, bounded batches/omissions, Unicode settings and amortized cap");
     return 0;
 }

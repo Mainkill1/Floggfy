@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <string>
 #include <string_view>
 namespace history {
@@ -16,4 +17,6 @@ bool QueueRendererDiagnostic(std::wstring_view message) noexcept;
 // Never pass bodies, URLs, headers, credentials or media to this function.
 void QueueNetworkingDiagnostic(const char* message) noexcept;
 bool WriteCappedLog(const std::wstring& path,const std::string& line);
+// For early writers that read the cap before the process initializes settings.
+bool WriteCappedLog(const std::wstring& path,const std::string& line,std::size_t max_bytes);
 }

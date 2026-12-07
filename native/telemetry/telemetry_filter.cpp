@@ -1,5 +1,5 @@
 #define WIN32_LEAN_AND_MEAN
-#include "../tooling/windows_handle.h"
+#include "../tooling/log_file_lock.h"
 #include "telemetry_filter.h"
 #include "../tooling/base64.h"
 #include "../tooling/srw_guard.h"
@@ -89,9 +89,9 @@ Rule RequestRule(Request* request) noexcept {
  return Selected(rule)?rule:Rule::Allow;
 }
 // Dumping is an explicit, restart-only diagnostic. Callbacks only copy bounded
-// in-memory data; the existing startup worker drains the queue to one local log.
+// in-memory data; the existing startup worker drains the queue to one log.
 using Post=Object<7>;using Element=Object<8>;
-constexpr size_t kDumpBytes=256*1024,kDumpQueue=8,kDumpElements=64,kDumpLogBytes=5*1024*1024;
+constexpr size_t kDumpBytes=256*1024,kDumpQueue=8,kDumpElements=64;
 struct DumpElement {int type=-1;size_t reported=0,offset=0,copied=0;};
 struct DumpRecord {
  unsigned id=0;SYSTEMTIME utc{};Rule rule=Rule::Allow;const char* hook="unknown";
@@ -105,9 +105,11 @@ struct DumpState {
  bool enabled=false;std::wstring location;SYSTEMTIME started{};
  SRWLOCK lock=SRWLOCK_INIT;
  std::array<std::unique_ptr<DumpRecord>,kDumpQueue> queue{};size_t head=0,count=0;
+ std::unique_ptr<DumpRecord> pending;
  std::atomic<unsigned> captured{0},queue_drops{0},limit_drops{0},busy_drops{0},allocation_drops{0};
  std::atomic<unsigned> truncated{0},unsupported{0},files{0},excluded{0},revision{0};
  unsigned written=0,write_failed=0,log_full=0,last_summary=0,last_failure=0;
+ unsigned pending_failure=0;
 };
 DumpState dump;
 template<size_t N> bool Method(Object<N>* object,size_t index) noexcept {
@@ -327,44 +329,56 @@ std::string FormatDump(const DumpRecord& record){
  else out+=std::string("Payload (base64; ")+(identity?"binary/empty":"content encoding not decoded")+"):\n"+WrappedBase64(bytes);
  return out+"\n=== End request "+std::to_string(record.id)+" ===\n";
 }
-// Open without write sharing so size checking and appending are one transaction
-// across processes. Existing logs are retained; a full log stops accepting data.
-template<class Format> bool AppendDump(Format&& format,bool& full){
- std::error_code error;std::filesystem::create_directories(dump.location,error);if(error)return false;
+// Keep the size check, append and any rollback under one lock. Existing
+// records are retained, so a full log cannot accept another record.
+enum class DumpWrite {Written,Busy,Full,Failed};
+template<class Format> DumpWrite AppendDump(Format&& format){
+ if(!history::EnsureDirectory(dump.location))return DumpWrite::Failed;
  const auto path=std::filesystem::path(dump.location)/L"Floggfy-telemetry.log";
- HANDLE file=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
- if(file==INVALID_HANDLE_VALUE)return false;
- win32::Handle close{file};
- LARGE_INTEGER size{};bool success=GetFileSizeEx(file,&size)!=0;
- if(!success)return false;
+ const win32::LockedLogFile locked{history::WindowsPath(path.native()).c_str(),0};
+ if(!locked)return locked.busy()?DumpWrite::Busy:DumpWrite::Failed;
+ const auto file=locked.get();
+ LARGE_INTEGER size{};
+ if(!GetFileSizeEx(file,&size))return DumpWrite::Failed;
  // Decode only after the destination can accept data. Recheck on each drain
  // so deleting/truncating a full log restores dumping without a restart.
- if(size.QuadPart<0||static_cast<unsigned long long>(size.QuadPart)>=kDumpLogBytes){full=true;return false;}
+ const auto cap=history::LogMaxBytes();
+ if(size.QuadPart<0||static_cast<unsigned long long>(size.QuadPart)>=cap)return DumpWrite::Full;
  const auto text=format();
- if(text.size()>kDumpLogBytes-static_cast<size_t>(size.QuadPart)){full=true;return false;}
- if(success){
-  success=SetFilePointerEx(file,size,nullptr,FILE_BEGIN)!=0;DWORD written=0;
-  if(success){success=WriteFile(file,text.data(),DWORD(text.size()),&written,nullptr)&&written==text.size();
-   if(!success){SetFilePointerEx(file,size,nullptr,FILE_BEGIN);SetEndOfFile(file);}}
- }
- return success;
+ if(text.size()>cap-static_cast<size_t>(size.QuadPart))return DumpWrite::Full;
+ if(!SetFilePointerEx(file,size,nullptr,FILE_BEGIN))return DumpWrite::Failed;
+ DWORD written=0;
+ if(WriteFile(file,text.data(),DWORD(text.size()),&written,nullptr)&&written==text.size())return DumpWrite::Written;
+ if(SetFilePointerEx(file,size,nullptr,FILE_BEGIN))SetEndOfFile(file);
+ return DumpWrite::Failed;
 }
 void DrainDumps() noexcept {
  if(!dump.enabled)return;
  try{
-  unsigned failure=0;
   for(unsigned batch=0;batch<2;++batch){
-   std::unique_ptr<DumpRecord> record;
-   if(!TryAcquireSRWLockExclusive(&dump.lock))break;
-   if(dump.count){record=std::move(dump.queue[dump.head]);dump.head=(dump.head+1)%kDumpQueue;--dump.count;}
-   ReleaseSRWLockExclusive(&dump.lock);if(!record)break;
-   bool full=false;
-   try{if(AppendDump([&]{return FormatDump(*record);},full))++dump.written;else if(full){++dump.log_full;failure=2;}else{++dump.write_failed;failure=1;}}catch(...){++dump.write_failed;failure=1;}
+   if(!dump.pending){
+    if(!TryAcquireSRWLockExclusive(&dump.lock))break;
+    if(dump.count){dump.pending=std::move(dump.queue[dump.head]);dump.head=(dump.head+1)%kDumpQueue;--dump.count;}
+    ReleaseSRWLockExclusive(&dump.lock);
+    if(!dump.pending)break;
+   }
+   auto result=DumpWrite::Failed;
+   try{result=AppendDump([&]{return FormatDump(*dump.pending);});}catch(...){}
+   // The startup worker retries this record before taking another from the queue.
+   if(result==DumpWrite::Busy)return;
+   if(result==DumpWrite::Written)++dump.written;
+   else if(result==DumpWrite::Full){++dump.log_full;dump.pending_failure=2;}
+   else{++dump.write_failed;dump.pending_failure=1;}
+   dump.pending.reset();
    ++dump.revision;
   }
-  const auto revision=dump.revision.load();if(revision==dump.last_summary)return;dump.last_summary=revision;
+  const auto revision=dump.revision.load();if(revision==dump.last_summary)return;
   char summary[600];std::snprintf(summary,sizeof(summary),"Telemetry dump summary: captured=%u written=%u write_failed=%u log_full=%u queue_dropped=%u limit_dropped=%u busy_dropped=%u allocation_dropped=%u truncated=%u unsupported=%u file_requests=%u excluded_requests=%u\n",dump.captured.load(),dump.written,dump.write_failed,dump.log_full,dump.queue_drops.load(),dump.limit_drops.load(),dump.busy_drops.load(),dump.allocation_drops.load(),dump.truncated.load(),dump.unsupported.load(),dump.files.load(),dump.excluded.load());
-  bool full=false;if(!AppendDump([&]{return std::string(summary);},full))failure=full?2:1;
+  const auto result=AppendDump([&]{return std::string(summary);});
+  if(result==DumpWrite::Busy)return;
+  dump.last_summary=revision;
+  if(result!=DumpWrite::Written)dump.pending_failure=result==DumpWrite::Full?2:1;
+  const auto failure=dump.pending_failure;dump.pending_failure=0;
   if(failure&&failure!=dump.last_failure)history::LogEvent(history::LogKind::Warning,"privacy-dump",failure==2?"Telemetry dump log is full; capture/write/drop counters are available in diagnostic logging.":"Telemetry dump write failed; capture/write/drop counters are available in diagnostic logging.");
   dump.last_failure=failure;
   history::QueueDiagnostic(summary);

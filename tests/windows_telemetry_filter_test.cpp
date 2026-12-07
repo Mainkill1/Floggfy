@@ -22,6 +22,7 @@ static PayloadDecode CountingDecode(std::string_view body,std::string_view type,
 namespace history {
 Settings dump_settings;
 Settings GetSettings(){return dump_settings;}
+size_t LogMaxBytes() noexcept{return size_t(dump_settings.log_max_mib)*1024*1024;}
 std::vector<std::string> telemetry_messages;
 int privacy_warnings=0;
 int dump_warnings=0;
@@ -75,6 +76,34 @@ void SetupBody(){
  for(auto* e:{&element.api,&file_element.api}){e->methods[4]=reinterpret_cast<void*>(ElementType);e->methods[5]=reinterpret_cast<void*>(FileName);e->methods[6]=reinterpret_cast<void*>(ByteCount);e->methods[7]=reinterpret_cast<void*>(Bytes);}
 }
 std::string ReadLog(const std::filesystem::path& path){std::ifstream stream(path,std::ios::binary);return {std::istreambuf_iterator<char>(stream),std::istreambuf_iterator<char>()};}
+
+template<class Capture> void TestContendedDump(const std::filesystem::path& path,Capture capture){
+ const auto before=ReadLog(path);
+ const auto written=privacy::dump.written,failed=privacy::dump.write_failed;
+ {
+  win32::Handle file{CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+      nullptr,OPEN_EXISTING,0,nullptr)};
+  assert(file.value!=INVALID_HANDLE_VALUE);
+  OVERLAPPED range{};
+  assert(LockFileEx(file.value,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,MAXDWORD,0,&range));
+  const auto before_decode=decode_attempts;
+  capture();
+  Sleep(750);
+  privacy::DrainStatus();
+  assert(decode_attempts==before_decode);
+  assert(UnlockFileEx(file.value,0,MAXDWORD,0,&range));
+ }
+ privacy::DrainStatus();
+ privacy::DrainStatus();
+ assert(privacy::dump.written==written+1&&privacy::dump.write_failed==failed);
+ const auto after=ReadLog(path);
+ assert(after.compare(0,before.size(),before)==0);
+ const auto appended=after.substr(before.size());
+ const auto begin=appended.find("=== Blocked request");
+ const auto end=appended.find("=== End request");
+ assert(begin!=appended.npos&&end!=appended.npos&&begin<end);
+ assert(appended.find("=== Blocked request",begin+1)==appended.npos);
+}
 
 std::wstring url;
 int forwarded=0,freed=0,resource_calls=0,before_calls=0;
@@ -169,15 +198,17 @@ int main(int argc,char** argv){
    capture();capture();assert(history::dump_warnings==1&&"persistent write errors must not repeat default warnings");
    assert(std::filesystem::remove(log));
    HANDLE file=CreateFileW(log.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);assert(file!=INVALID_HANDLE_VALUE);
-   LARGE_INTEGER end{};end.QuadPart=5*1024*1024;assert(SetFilePointerEx(file,end,nullptr,FILE_BEGIN)&&SetEndOfFile(file));CloseHandle(file);
+   history::dump_settings.log_max_mib=1;
+   LARGE_INTEGER end{};end.QuadPart=1024*1024;assert(SetFilePointerEx(file,end,nullptr,FILE_BEGIN)&&SetEndOfFile(file));CloseHandle(file);
    const auto before_full=decode_attempts;
-   capture();capture();assert(history::dump_warnings==2&&std::filesystem::file_size(log)==5*1024*1024);
+   capture();capture();assert(history::dump_warnings==2&&std::filesystem::file_size(log)==1024*1024);
    assert(decode_attempts==before_full&&"a full dump must not decode discarded payloads");
    bool failed=false,full=false;for(const auto& line:history::telemetry_messages){failed=failed||line.find("write_failed=2")!=line.npos;full=full||line.find("log_full=2")!=line.npos;}
    assert(failed&&full&&post.refs==1&&element.refs==1&&file_reads==0);
    assert(std::filesystem::remove(log));capture();
    assert(decode_attempts==before_full+1&&ReadLog(log).find("Payload (JSON, formatted):")!=std::string::npos);
-   assert(MH_Uninitialize()==MH_OK);std::puts("PASS: write failure and existing 5 MiB cap preserve cancellation and deduplicate warnings");return 0;
+   TestContendedDump(log,capture);
+   assert(MH_Uninitialize()==MH_OK);std::puts("PASS: shared dump retries its lock, respects the configured 1 MiB cap and deduplicates write warnings");return 0;
   }
   url=L"https://name:secret@spclient.wg.spotify.com/gabo-receiver-service/v3/events?token=secret#secret";SetLastError(42);
   assert(create(&request.api,&url_client.api,&context.api)==nullptr&&GetLastError()==42);
