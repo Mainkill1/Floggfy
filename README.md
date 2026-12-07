@@ -1,4 +1,4 @@
-# <img width="32" height="32" alt="Floggfy - icon" src="https://github.com/user-attachments/assets/421873ec-b178-4fc2-898c-5b59f1d0047a" /> Floggfy 
+# <img width="32" height="32" alt="Floggfy - icon" src="https://github.com/user-attachments/assets/421873ec-b178-4fc2-898c-5b59f1d0047a" /> Floggfy
 
 
 Save the music you play in Spotify on Windows.
@@ -66,6 +66,3 @@ Output is intended for personal use and should not be shared.
 
 - Based on [Soggfy](https://github.com/Rafiuth/Soggfy).
 - [MIT license](LICENSE). Not affiliated with Spotify.
-
-
-
