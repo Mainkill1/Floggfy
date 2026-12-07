@@ -66,7 +66,6 @@ Output is intended for personal use and should not be shared.
 ## Credits
 
 - Based on [Soggfy](https://github.com/Rafiuth/Soggfy).
-- Additional references: [Soggfy-Fixed](https://github.com/SuperSecretEyeball/Soggfy-Fixed) and [Spicetify](https://github.com/spicetify/cli).
 - [MIT license](LICENSE). Not affiliated with Spotify.
 
 
