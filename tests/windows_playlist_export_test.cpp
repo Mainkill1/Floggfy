@@ -182,6 +182,13 @@ int wmain(int argc,wchar_t** argv) {
     assert(options.missing_tracks==PlaylistMissingTracks::LocalOnly);
     options.missing_tracks=PlaylistMissingTracks::FuturePaths;
     PlaylistExportResult result;
+    {
+        const auto path=MarkedCatalogPath(current_settings.data_root,options.root);
+        auto db=sqlite::Open(path.u8string(),SQLITE_OPEN_READWRITE,"win32-longpath");assert(db);
+        assert(sqlite3_exec(db.get(),"CREATE TABLE playlist_entries(playlist_uri TEXT NOT NULL,position INTEGER NOT NULL,media_uri TEXT NOT NULL,local_path TEXT NOT NULL,PRIMARY KEY(playlist_uri,position))",nullptr,nullptr,nullptr)==SQLITE_OK);
+        auto insert=sqlite::Prepare(db,"INSERT INTO playlist_entries VALUES(?,0,?,'')");assert(insert);
+        sqlite::Execution row(insert);assert(row.BindText(1,"spotify:playlist:"+std::string(22,'R'))&&row.BindText(2,a)&&row.Step()==SQLITE_DONE);
+    }
     assert(WritePlaylistExport(good.snapshot,options,result,error));
     assert(result.local==2&&result.missing==1);
     auto content=Read(result.path);
@@ -194,12 +201,22 @@ int wmain(int argc,wchar_t** argv) {
     const auto initial_date=persisted.saved_utc;
     const auto db_path=MarkedCatalogPath(current_settings.data_root,options.root);
     assert(fs::exists(db_path)&&!fs::exists(root/L"Floggfy-marked.db"));
+    {
+        auto db=sqlite::Open(db_path.u8string(),SQLITE_OPEN_READONLY,"win32-longpath");assert(db);
+        auto old=sqlite::Prepare(db,"SELECT unavailable FROM playlist_entries WHERE playlist_uri=?");assert(old);
+        sqlite::Execution row(old);assert(row.BindText(1,"spotify:playlist:"+std::string(22,'R'))&&row.Step()==SQLITE_ROW&&row.Integer(0)==0);
+    }
     // Snapshot updates reopen SQLite and never create a playlist for an unsaved URI.
-    auto playing=good.snapshot;playing.uri="spotify:playlist:"+std::string(22,'U');playing.name=L"Playing only";
+    auto playing=good.snapshot;playing.uri="spotify:playlist:"+std::string(22,'U');playing.name=L"Playing only";playing.unavailable.insert(1);
     assert(UpdatePlaylistDetails(playing,options,persisted,error));
-    assert(!persisted.saved&&persisted.total==3&&persisted.local==2&&persisted.path.empty());
+    assert(!persisted.saved&&persisted.total==3&&persisted.local==2&&persisted.path.empty()&&persisted.unavailable==1);
+    {
+        auto db=sqlite::Open(db_path.u8string(),SQLITE_OPEN_READONLY,"win32-longpath");assert(db);
+        auto count=sqlite::Prepare(db,"SELECT count(*) FROM playlist_entries WHERE playlist_uri=? AND unavailable=1");assert(count);
+        sqlite::Execution rows(count);assert(rows.BindText(1,playing.uri)&&rows.Step()==SQLITE_ROW&&rows.Integer(0)==1);
+    }
     assert(!fs::exists(root/L"PlayLists"/L"Playing only.m3u8"));
-    assert(ReadPlaylistDetails(options.root,playing.uri,persisted,error)&&persisted.name==L"Playing only");
+    assert(ReadPlaylistDetails(options.root,playing.uri,persisted,error)&&persisted.name==L"Playing only"&&persisted.unavailable==1);
     // Cancel after SQLite writes its transaction journal: neither the name nor
     // counts may leak into the reopened database.
     playing.name=L"Cancelled snapshot";playing.tracks.clear();

@@ -582,7 +582,7 @@ also rebuilds playlist paths. The dedicated playlist rebuild uses those indexed
 locations across folders and formats and reports the number of updated files.
 
 The playing playlist appears in **To Disk → Playlist Extractor**, with track
-and local-file counts. Click its name to reveal the saved M3U8 in Explorer.
+and local-file counts. Open the playlist name submenu for **On Disk Playlist** or **Copy Playlist URL**. The last details row shows the unavailable-track count.
 Playlist records share the per-library Saved database under `Floggfy` beside
 Spotify. Background workers refresh the menu details from that database.
 Export checks indexed paths and selected-layout filename aliases without

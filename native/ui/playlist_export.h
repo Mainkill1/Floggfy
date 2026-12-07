@@ -29,7 +29,7 @@ bool WritePlaylistExport(const PlaylistSnapshot&,const PlaylistExportOptions&,
 struct PlaylistDetails {
     std::string uri;
     std::wstring name,path,saved_utc;
-    size_t total=0,local=0;
+    size_t total=0,local=0,unavailable=0;
     bool saved=false;
 };
 // Worker-only SQLite reads and library refreshes; Update never writes an M3U8.

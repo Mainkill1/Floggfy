@@ -86,7 +86,7 @@ bool PlaylistDatabase::Open(const fs::path& root) {
     }
     db_=sqlite::Open(path.u8string(),SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_NOMUTEX,"win32-longpath");
     if(!db_||sqlite3_busy_timeout(db_.get(),1000)!=SQLITE_OK)return false;
-    return Exec("CREATE TABLE IF NOT EXISTS marked_files("
+    if(!Exec("CREATE TABLE IF NOT EXISTS marked_files("
                 "path TEXT PRIMARY KEY COLLATE NOCASE,uri TEXT NOT NULL,saved_utc TEXT NOT NULL,"
                 "bytes INTEGER NOT NULL,write_time INTEGER NOT NULL);"
                 "CREATE INDEX IF NOT EXISTS marked_files_uri_path ON marked_files(uri,path);"
@@ -95,7 +95,12 @@ bool PlaylistDatabase::Open(const fs::path& root) {
                 "saved_utc TEXT NOT NULL DEFAULT '',total INTEGER NOT NULL,local INTEGER NOT NULL);"
                 "CREATE TABLE IF NOT EXISTS playlist_entries("
                 "playlist_uri TEXT NOT NULL,position INTEGER NOT NULL,media_uri TEXT NOT NULL,"
-                "local_path TEXT NOT NULL,PRIMARY KEY(playlist_uri,position));");
+                "local_path TEXT NOT NULL,unavailable INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(playlist_uri,position));"))return false;
+    constexpr auto column="SELECT unavailable FROM playlist_entries LIMIT 0";
+    if(sqlite::Prepare(db_,column))return true;
+    if(Exec("ALTER TABLE playlist_entries ADD COLUMN unavailable INTEGER NOT NULL DEFAULT 0"))return true;
+    // Another worker may have added the column while this connection waited.
+    return bool(sqlite::Prepare(db_,column));
 }
 
 bool PlaylistDatabase::Exec(const char* sql) {return sqlite3_exec(db_.get(),sql,nullptr,nullptr,nullptr)==SQLITE_OK;}
@@ -135,12 +140,13 @@ bool PlaylistDatabase::Lookup(const fs::path& root,const std::unordered_set<std:
 }
 
 bool PlaylistDatabase::Read(const std::string& uri,PlaylistDetails& detail) {
-    auto query=sqlite::Prepare(db_,"SELECT name,path,saved_utc,total,local FROM playlist_details WHERE uri=?");
+    auto query=sqlite::Prepare(db_,"SELECT name,path,saved_utc,total,local,(SELECT count(*) FROM playlist_entries WHERE playlist_uri=playlist_details.uri AND unavailable=1) FROM playlist_details WHERE uri=?");
     if(!query)return false;
     sqlite::Execution row(query);
     if(!row.BindText(1,uri)||row.Step()!=SQLITE_ROW)return false;
     detail.uri=uri;detail.name=WideText(row.Text(0));detail.path=WideText(row.Text(1));
     detail.saved_utc=WideText(row.Text(2));detail.total=size_t(row.Integer(3));detail.local=size_t(row.Integer(4));
+    detail.unavailable=size_t(row.Integer(5));
     detail.saved=!detail.path.empty()&&SavedPlaylistIdentity(detail.path,uri);
     if(!detail.saved){detail.path.clear();detail.saved_utc.clear();}
     return true;
@@ -168,12 +174,12 @@ bool PlaylistDatabase::Store(const PlaylistSnapshot& snapshot,const std::vector<
     auto erase=sqlite::Prepare(db_,"DELETE FROM playlist_entries WHERE playlist_uri=?");
     if(!erase)return false;
     {sqlite::Execution row(erase);if(!row.BindText(1,snapshot.uri)||row.Step()!=SQLITE_DONE)return false;}
-    auto insert=sqlite::Prepare(db_,"INSERT INTO playlist_entries(playlist_uri,position,media_uri,local_path) VALUES(?,?,?,?)");
+    auto insert=sqlite::Prepare(db_,"INSERT INTO playlist_entries(playlist_uri,position,media_uri,local_path,unavailable) VALUES(?,?,?,?,?)");
     if(!insert)return false;
     for(size_t i=0;i<snapshot.tracks.size();++i) {
         sqlite::Execution row(insert);
         if(!row.BindText(1,snapshot.uri)||!row.BindInteger(2,i)||!row.BindText(3,snapshot.tracks[i].spotify_uri)||
-           !row.BindText(4,Utf8Text(paths[i].native()))||row.Step()!=SQLITE_DONE)return false;
+           !row.BindText(4,Utf8Text(paths[i].native()))||!row.BindInteger(5,snapshot.unavailable.count(i)?1:0)||row.Step()!=SQLITE_DONE)return false;
     }
     return true;
 }
