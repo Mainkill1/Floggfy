@@ -1,9 +1,9 @@
 # <img width="32" height="32" alt="Floggfy - icon" src="https://github.com/user-attachments/assets/421873ec-b178-4fc2-898c-5b59f1d0047a" /> Floggfy
 
 
-Save the music you play in Spotify on Windows.
+Save the music you play in Spotify
 
-Development testing covered Spotify 1.2.97, 1.3.9, 1.3.10, 1.3.11 and 1.3.12 on Windows x64. Spotify 1.3.12.2781 was used for live startup, FLAC capture and playlist extraction checks. Final cross-version checks used telemetry blocking disabled.
+Development testing covered Spotify 1.2.97, 1.3.9, 1.3.10, 1.3.11 and 1.3.12 on Windows x64
 
 - Saves fully played songs with available artwork, metadata and lyrics.
 - Creates local versions of your playlists on demand.
@@ -45,11 +45,8 @@ Development testing covered Spotify 1.2.97, 1.3.9, 1.3.10, 1.3.11 and 1.3.12 on 
 
 - **Doesn't load:** check that Spotify is x64 and try the launcher option.
 - **Songs aren't saved:** check **Downloads**, play a complete song and disable Automix.
-- **Playback problems:** set **Capture Speed** to **1x** first. Then try `Menu=0`,
-  followed by `Metadata=0`, restarting after each change.
 - **Need help:** [report an issue](https://github.com/Mainkill1/Floggfy/issues) with your Spotify version and relevant log entries.
 - Spotify updates may require a newer Floggfy release.
-- Before updating or uninstalling, quit Spotify, set `BlockUpdates=0` under `[Misc]`, then run Floggfy once to remove its managed update-folder restrictions. After cleanup succeeds, quit Spotify and remove the Floggfy files you installed.
 - View in-depth settings at [Settings](Settings.md)
 
 ## Support development
