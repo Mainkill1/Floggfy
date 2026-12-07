@@ -51,8 +51,9 @@ The organized layout separates artists, compilations, soundtracks and
 various-artist albums. When saving within the Windows Music folder, the
 additional `Music` directory is omitted.
 
-Existing recordings can be reused and upgraded in place. Changing the
-layout does not automatically reorganize the existing library.
+Existing matching recordings can be reused. Floggfy-owned recordings can
+receive verified quality upgrades, including higher-bitrate Ogg and
+Ogg-to-FLAC. Changing the layout does not automatically reorganize the library.
 
 #### Custom Path Templates
 
@@ -202,6 +203,10 @@ persistent Windows folder permissions.
 Folder protection applies to `%LOCALAPPDATA%\Spotify\Update`, including
 a parent-folder deletion guard intended to prevent Spotify from deleting
 and recreating the protected directory.
+
+The parent guard also prevents bypassing deletion permissions on other
+immediate children. Ordinary file deletion remains available through each
+file's own permissions.
 
 To update Spotify:
 
@@ -376,9 +381,10 @@ Floggfy separates the recording library from its internal runtime data.
 | `Save Location\Unmatched\` | Complete unidentified recordings |
 | `Save Location\Duplicates\` | Recordings requiring collision-safe filenames |
 
-Individual runtime log files are capped at 5 MiB. Known legacy runtime
-files are migrated when possible. Locked files and destination
-conflicts are retained for recovery.
+Individual runtime log files are capped at 5 MiB. Startup migration moves
+known legacy logs and verified dump sessions when possible. Dump sessions
+move only within the same volume. Unrelated files, locked files and
+destination conflicts remain in place for recovery.
 
 See [Audio History](AUDIO-HISTORY.md)
 for implementation details and compatibility information.
