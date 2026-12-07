@@ -24,7 +24,8 @@ std::atomic<unsigned> starts{0}, finishes{0}, cancels{0}, read_warnings{0}, read
 std::wstring test_data_root,test_library_root;
 std::mutex test_settings_mutex;
 std::wstring TestLibraryRoot(){std::lock_guard<std::mutex> guard(test_settings_mutex);return test_library_root;}
-std::atomic<unsigned> playlist_refreshes{0};
+std::atomic<unsigned> playlist_refreshes{0},saved_playlist_updates{0},playlist_update_attempts{0};
+std::atomic<bool> defer_playlist_update{false};
 void Configure(const std::wstring& root,bool enabled) {
     {std::lock_guard<std::mutex> guard(test_settings_mutex);test_library_root=root;}
     history::ConfigureMarkedCatalog(root,enabled);
@@ -85,6 +86,13 @@ bool RefreshPlaylistExports(const std::wstring& root,PlaylistRefreshResult& resu
                             PlaylistExportPermit permit,void* context) {
     assert(root==TestLibraryRoot()&&permit&&permit(context));
     ++playlist_refreshes;result={};return true;
+}
+bool RefreshSavedPlaylistsForTrack(const std::wstring& root,const std::wstring& path,const Catalog& track,
+                                  std::wstring&,PlaylistExportPermit permit,void* context) {
+    assert(root==TestLibraryRoot()&&!path.empty()&&track.spotify_uri==uri&&permit&&permit(context));
+    ++playlist_update_attempts;
+    if(defer_playlist_update)return false;
+    ++saved_playlist_updates;return true;
 }
 void LogEvent(LogKind kind, const char*, const std::string& detail) {
     if (kind == LogKind::Warning && detail == "could not read saved dates; query can be retried") ++query_failures;
@@ -327,6 +335,17 @@ int main() {
     const auto disabled_db=history::MarkedCatalogPath(test_data_root,disabled_library.wstring());
     WaitFor([&] { return fs::is_regular_file(disabled_db); });
     assert(!history::QueueMarkedQuery("still_disabled",{uri})&&!history::ToggleMarkedRebuild());
+
+    assert(saved_playlist_updates==0); // Index-only queries and scans never schedule this hook.
+    const auto saved_file=disabled_library/a.filename();Write(saved_file,early);
+    history::Catalog saved_track;saved_track.spotify_uri=uri;
+    const auto full_refreshes=playlist_refreshes.load();
+    defer_playlist_update=true;
+    history::QueueMarkedFile(disabled_library.wstring(),saved_file.wstring(),&saved_track);
+    WaitFor([] { return playlist_update_attempts.load()>0; });
+    defer_playlist_update=false;
+    WaitFor([] { return saved_playlist_updates.load()==1; });
+    assert(playlist_refreshes==full_refreshes&&!history::MarkedRebuildRunning());
 
     assert(!history::QueueMarkedQuery("invalid token", {uri}));
     assert(!history::QueueMarkedQuery("large", std::vector<std::string>(257, uri)));

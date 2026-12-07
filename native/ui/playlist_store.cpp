@@ -95,7 +95,8 @@ bool PlaylistDatabase::Open(const fs::path& root) {
                 "saved_utc TEXT NOT NULL DEFAULT '',total INTEGER NOT NULL,local INTEGER NOT NULL);"
                 "CREATE TABLE IF NOT EXISTS playlist_entries("
                 "playlist_uri TEXT NOT NULL,position INTEGER NOT NULL,media_uri TEXT NOT NULL,"
-                "local_path TEXT NOT NULL,unavailable INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(playlist_uri,position));"))return false;
+                "local_path TEXT NOT NULL,unavailable INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(playlist_uri,position));"
+                "CREATE INDEX IF NOT EXISTS playlist_entries_media ON playlist_entries(media_uri,playlist_uri);"))return false;
     constexpr auto column="SELECT unavailable FROM playlist_entries LIMIT 0";
     if(sqlite::Prepare(db_,column))return true;
     if(Exec("ALTER TABLE playlist_entries ADD COLUMN unavailable INTEGER NOT NULL DEFAULT 0"))return true;
@@ -139,7 +140,7 @@ bool PlaylistDatabase::Lookup(const fs::path& root,const std::unordered_set<std:
     return true;
 }
 
-bool PlaylistDatabase::Read(const std::string& uri,PlaylistDetails& detail) {
+bool PlaylistDatabase::Read(const std::string& uri,PlaylistDetails& detail,bool validate_saved) {
     auto query=sqlite::Prepare(db_,"SELECT name,path,saved_utc,total,local,(SELECT count(*) FROM playlist_entries WHERE playlist_uri=playlist_details.uri AND unavailable=1) FROM playlist_details WHERE uri=?");
     if(!query)return false;
     sqlite::Execution row(query);
@@ -147,9 +148,44 @@ bool PlaylistDatabase::Read(const std::string& uri,PlaylistDetails& detail) {
     detail.uri=uri;detail.name=WideText(row.Text(0));detail.path=WideText(row.Text(1));
     detail.saved_utc=WideText(row.Text(2));detail.total=size_t(row.Integer(3));detail.local=size_t(row.Integer(4));
     detail.unavailable=size_t(row.Integer(5));
-    detail.saved=!detail.path.empty()&&SavedPlaylistIdentity(detail.path,uri);
+    detail.saved=!detail.path.empty()&&(!validate_saved||SavedPlaylistIdentity(detail.path,uri));
     if(!detail.saved){detail.path.clear();detail.saved_utc.clear();}
     return true;
+}
+
+bool PlaylistDatabase::PlaylistsContaining(const std::string& media_uri,std::vector<std::string>& playlists) {
+    auto query=sqlite::Prepare(db_,"SELECT DISTINCT details.uri FROM playlist_entries AS entries "
+        "JOIN playlist_details AS details ON details.uri=entries.playlist_uri "
+        "WHERE entries.media_uri=? AND details.path<>'' ORDER BY details.uri");
+    if(!query)return false;
+    sqlite::Execution rows(query);if(!rows.BindText(1,media_uri))return false;
+    int status;
+    while((status=rows.Step())==SQLITE_ROW)playlists.push_back(rows.Text(0));
+    return status==SQLITE_DONE;
+}
+
+bool PlaylistDatabase::ReadEntries(const std::string& uri,std::vector<PlaylistStoredEntry>& entries) {
+    auto query=sqlite::Prepare(db_,"SELECT media_uri,unavailable FROM playlist_entries WHERE playlist_uri=? ORDER BY position");
+    if(!query)return false;
+    sqlite::Execution rows(query);if(!rows.BindText(1,uri))return false;
+    int status;
+    while((status=rows.Step())==SQLITE_ROW) {
+        if(entries.size()>=10000)return false;
+        entries.push_back({rows.Text(0),rows.Integer(1)!=0});
+    }
+    return status==SQLITE_DONE;
+}
+
+bool PlaylistDatabase::UpdateTrackPath(const std::string& playlist_uri,const std::string& media_uri,const fs::path& path) {
+    auto update=sqlite::Prepare(db_,"UPDATE playlist_entries SET local_path=? WHERE playlist_uri=? AND media_uri=?");
+    if(!update)return false;
+    {sqlite::Execution row(update);
+        if(!row.BindText(1,Utf8Text(path.native()))||!row.BindText(2,playlist_uri)||!row.BindText(3,media_uri)||row.Step()!=SQLITE_DONE)return false;
+    }
+    auto count=sqlite::Prepare(db_,"UPDATE playlist_details SET local=(SELECT count(*) FROM playlist_entries WHERE playlist_uri=? AND local_path<>'') WHERE uri=?");
+    if(!count)return false;
+    sqlite::Execution row(count);
+    return row.BindText(1,playlist_uri)&&row.BindText(2,playlist_uri)&&row.Step()==SQLITE_DONE;
 }
 
 bool PlaylistDatabase::Store(const PlaylistSnapshot& snapshot,const std::vector<fs::path>& paths,

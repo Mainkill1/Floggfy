@@ -5,6 +5,7 @@
 #include <unordered_map>
 
 namespace history {
+struct PlaylistStoredEntry {std::string uri;bool unavailable=false;};
 // Worker-owned persistence alongside the Saved index. No audio or M3U8 writes.
 class PlaylistDatabase {
     sqlite::Connection db_;
@@ -17,7 +18,11 @@ public:
     bool Commit();
     bool Lookup(const std::filesystem::path& root,const std::unordered_set<std::string>& wanted,
                 std::unordered_map<std::string,std::filesystem::path>& found,PlaylistExportPermit permit,void* context);
-    bool Read(const std::string& uri,PlaylistDetails& detail);
+    bool Read(const std::string& uri,PlaylistDetails& detail,bool validate_saved=true);
+    bool PlaylistsContaining(const std::string& media_uri,std::vector<std::string>& playlists);
+    bool ReadEntries(const std::string& uri,std::vector<PlaylistStoredEntry>& entries);
+    bool UpdateTrackPath(const std::string& playlist_uri,const std::string& media_uri,
+                         const std::filesystem::path& audio_path);
     bool Store(const PlaylistSnapshot& snapshot,const std::vector<std::filesystem::path>& paths,
                const std::wstring& saved_path={},const std::string& date={});
     bool RefreshCounts(const std::filesystem::path& root,PlaylistExportPermit permit,void* context);

@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <cassert>
 #include <cwchar>
+#include <atomic>
+static std::atomic<unsigned> saved_playlist_updates{0};
 static unsigned listings=0,attribute_checks=0,recording_opens=0,signature_checks=0;
 static bool deny_listing=false,interrupt_listing=false,endless_listing=false;
 static HANDLE WINAPI CountFindFirst(LPCWSTR path,FINDEX_INFO_LEVELS level,LPVOID data,
@@ -34,7 +36,10 @@ static HANDLE WINAPI CountOpen(LPCWSTR path,DWORD access,DWORD sharing,LPSECURIT
 #undef FindNextFileW
 #undef FindFirstFileExW
 #define CreateFileW CountOpen
+#define QueueMarkedFile QueueMarkedFileForTest
 #include "../native/media/audio_history.cpp"
+#undef QueueMarkedFile
+namespace history {void QueueMarkedFileForTest(const std::wstring&,const std::wstring&,const Catalog* track) {if(track)++saved_playlist_updates;}}
 #undef CreateFileW
 #include "../native/tooling/history_settings.cpp"
 static BOOL WINAPI CountSignature(LPCWSTR path,GET_FILEEX_INFO_LEVELS level,LPVOID data) {
@@ -524,8 +529,10 @@ void MusicLayoutFixture(const std::wstring& root,const std::wstring& option,cons
         assert(ResolveRecordingDestination(path,other).state==RecordingDestinationState::Vacant);
         assert(DeleteFileW(WindowsPath(old_name).c_str()));
     }
+    const auto updates_before=saved_playlist_updates.load();
     const auto low=NativeCapture(Codec::Vorbis,96000);
     assert(Publish(*low,heard,CaptureEpoch())==Publication::Saved);
+    assert(saved_playlist_updates==updates_before+1);
     RecordingFile saved;
     assert(ReadRecording(path,saved)&&saved.complete&&saved.owned&&MatchesRecording(saved,catalog));
     assert(saved.quality.codec==Codec::Vorbis && saved.quality.bitrate==96000);
@@ -547,14 +554,17 @@ void MusicLayoutFixture(const std::wstring& root,const std::wstring& option,cons
     }
     const auto high=NativeCapture(Codec::Vorbis,320000);
     assert(Publish(*high,heard,CaptureEpoch())==Publication::Saved);
+    assert(saved_playlist_updates==updates_before+2);
     assert(ReadRecording(path,saved)&&saved.complete&&saved.owned&&MatchesRecording(saved,catalog));
     assert(saved.quality.codec==Codec::Vorbis && saved.quality.bitrate==320000);
     const auto lower_replay=NativeCapture(Codec::Vorbis,96000);
     assert(Publish(*lower_replay,heard,CaptureEpoch())==Publication::AlreadyPresent);
+    assert(saved_playlist_updates==updates_before+2);
     assert(ReadRecording(path,saved)&&saved.quality.bitrate==320000);
 
     const auto lossless=NativeCapture(Codec::Flac);
     assert(Publish(*lossless,heard,CaptureEpoch())==Publication::Saved);
+    assert(saved_playlist_updates==updates_before+3);
     const auto flac_path=path.substr(0,path.size()-4)+L".flac";
     assert(ReadRecording(flac_path,saved)&&saved.complete&&saved.owned&&MatchesRecording(saved,catalog));
     assert(saved.quality.codec==Codec::Flac && GetFileAttributesW(WindowsPath(path).c_str())==INVALID_FILE_ATTRIBUTES);

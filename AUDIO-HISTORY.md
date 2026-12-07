@@ -575,6 +575,12 @@ or incomplete rebuilds do not refresh playlists. Older exports without URI
 comments need to be exported again. The completion message reports local and
 missing entries.
 
+Each completed Floggfy song save updates the existing saved playlists containing
+that track, using the existing Saved DB worker. Previously omitted local-only entries are
+inserted in playlist order, including repeated tracks. Quality and format
+upgrades update the saved path. The operation uses the arriving song and the
+persisted playlist order. Locked files are retried.
+
 Choose **To Disk → Playlist Extractor → Rebuild Playlists** to refresh existing exports
 from the existing Saved database. After moving or adding music outside
 Floggfy, run **Marked DB Rebuild** to index the library. A successful full scan

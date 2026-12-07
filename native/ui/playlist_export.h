@@ -38,6 +38,11 @@ bool ReadPlaylistDetails(const std::wstring& root,const std::string& uri,
 bool UpdatePlaylistDetails(const PlaylistSnapshot&,const PlaylistExportOptions&,
                            PlaylistDetails&,std::wstring& error,
                            PlaylistExportPermit permit=nullptr,void* context=nullptr);
+// Worker-only: update existing saved playlists containing this verified recording.
+// Membership comes from SQLite; no library or playlist-folder scan is needed.
+bool RefreshSavedPlaylistsForTrack(const std::wstring& root,const std::wstring& audio_path,
+                                  const Catalog& track,std::wstring& error,
+                                  PlaylistExportPermit permit=nullptr,void* context=nullptr);
 struct PlaylistRefreshResult {size_t inspected=0,updated=0,failed=0;};
 // Refresh URI-marked generated playlists after a complete catalog rebuild.
 // Preserves labels/comments and unresolved paths; audio is only read.
