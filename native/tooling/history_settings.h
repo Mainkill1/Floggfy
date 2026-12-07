@@ -31,7 +31,7 @@ struct Settings {
     bool block_queued_telemetry=true;
     bool dump_telemetry=false; // Restart-only opt-in readable blocked-request log.
     bool direct_crash_dumps_to_null=true; // Local Spotify Crashpad dumps, restart-only.
-    bool block_updates=true; // Update function hooks and mapped URL redirect; independent of capture.
+    bool block_updates=true; // Update hooks, URL redirect and persistent folder permissions; independent of capture.
     bool marked_when_downloaded=true; // Local saved-date index and playlist column.
     PlaylistMissingTracks playlist_missing_tracks=PlaylistMissingTracks::LocalOnly;
     bool playlist_include_unavailable=false;

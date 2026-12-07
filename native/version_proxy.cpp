@@ -31,7 +31,7 @@
 #include "ui/hook_failure_alert.h"
 #include "tooling/startup_ready.h"
 #include "tooling/network_kill_switch.h"
-#include "tooling/legacy_update_acl.h"
+#include "tooling/update_folder_acl.h"
 #include "tooling/update_blocker.h"
 #include "tooling/spotify_dll_preload.h"
 
@@ -461,13 +461,14 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
         history::LogEvent(cleanup.failed||cleanup.skipped?history::LogKind::Warning:history::LogKind::Activity,"privacy-queue",line);
     }
     history::ConfigureMarkedCatalog(startup_settings.root,startup_settings.marked_when_downloaded);
-    DWORD legacy_acl_error=ERROR_SUCCESS;
-    if(!updates::MigrateLegacyUpdateAcl(&legacy_acl_error)) {
-        char line[160];
-        std::snprintf(line,sizeof(line),"Legacy Update-folder permission cleanup failed; win32_error=%lu",
-            legacy_acl_error);
+    DWORD folder_acl_error=ERROR_SUCCESS;
+    if(!updates::ConfigureUpdateFolderProtection(startup_settings.data_root,startup_settings.block_updates,&folder_acl_error)) {
+        char line[180];
+        std::snprintf(line,sizeof(line),"Update-folder permission protection failed; requested=%u win32_error=%lu",
+            unsigned(startup_settings.block_updates),folder_acl_error);
         history::LogEvent(history::LogKind::Warning,"warning",line);
-    }
+    }else Log(startup_settings.block_updates?"BlockUpdates=1; Update-folder permissions and parent deletion guard active":
+                                           "BlockUpdates=0; Floggfy Update-folder restrictions removed");
     if(!updates::Initialize(startup_settings.block_updates)) {
         char line[180];
         std::snprintf(line,sizeof(line),"Block Updates initialization failed; requested=%u actual=%u win32_error=%lu",

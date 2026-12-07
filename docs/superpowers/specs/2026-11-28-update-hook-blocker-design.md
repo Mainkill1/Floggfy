@@ -16,6 +16,11 @@ Prevent Spotify self-updates without depending on the `%LOCALAPPDATA%\Spotify\Up
 
 ## Non-goals
 
+The ACL decision below is superseded by the December 6 update: folder protection
+now complements the hooks. It denies current-user read/write/delete on Update
+and guards deletion through its parent. Opt-out removes only managed rules using
+ownership recovery state under Floggfy beside Spotify.
+
 - Do not hook the large generic function containing the string `"spawn"`; it is not proven to be updater-only.
 - Do not retain the Update-folder ACL or sentinel mechanism as a fallback.
 - Do not claim compatibility with untested future Spotify builds.

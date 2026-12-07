@@ -6,6 +6,7 @@ bash tests/runners/test-playlist-export.sh
 bash tests/runners/test-hook-alert.sh
 bash tests/runners/test-runtime-paths.sh
 bash tests/runners/test-marked-catalog.sh
+bash tests/runners/test-update-folder-acl.sh
 bash build-artwork-codecs.sh x86_64-w64-mingw32-gcc ar build/artwork-codecs-windows
 # Run from WSL. Use Windows TEMP unless a destination is explicitly supplied.
 if [[ $# -gt 0 ]]; then
@@ -73,16 +74,31 @@ x86_64-w64-mingw32-g++ "${common[@]}" -DFLOGGFY_PUBLICATION_TEST -I native/vendo
 # Synthetic host preloads System32 VERSION.dll before its entry point.
 x86_64-w64-mingw32-g++ "${common[@]}" -municode tests/windows_startup_host.cpp -lws2_32 -o "$floggfy_test_root/Spotify-startup-host.exe"
 x86_64-w64-mingw32-g++ "${common[@]}" -municode tests/windows_startup_test.cpp native/tooling/startup_launcher.cpp native/tooling/process_startup_loader.cpp -ladvapi32 -o "$floggfy_test_root/windows-startup-test.exe"
-# Build the complete proxy so its ordinary startup readiness is tested too.
-bash build-native.sh
-python3 - "$floggfy_test_root" <<'PYFIXTURE'
+# Build the complete proxy with Local AppData isolated from the host's Spotify.
+floggfy_fixture_proxy="$floggfy_test_root/isolated-version.dll"
+FLOGGFY_PROXY_OUTPUT="$floggfy_fixture_proxy" FLOGGFY_TEST_KNOWN_FOLDER=1 bash build-native.sh
+x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" -municode tests/windows_update_folder_acl_test.cpp \
+ native/tooling/update_folder_acl.cpp native/tooling/legacy_update_acl.cpp \
+ -ladvapi32 -lshell32 -lole32 -luuid -o "$floggfy_test_root/update-folder-acl-test.exe"
+floggfy_restore_fixture_acls() {
+    local result=$? fixture
+    trap - EXIT
+    for fixture in startup-fixture update-preload; do
+        "$floggfy_test_root/update-folder-acl-test.exe" --restore \
+            "$(wslpath -w "$floggfy_test_root/$fixture/TestLocalAppData/Spotify")" \
+            "$(wslpath -w "$floggfy_test_root/$fixture/Floggfy")" || result=1
+    done
+    exit "$result"
+}
+trap floggfy_restore_fixture_acls EXIT
+python3 - "$floggfy_test_root" "$floggfy_fixture_proxy" <<'PYFIXTURE'
 from pathlib import Path
 import shutil,sys,subprocess
 root=Path(sys.argv[1]);fixture=root/'startup-fixture';fixture.mkdir(exist_ok=True)
 # Remove the prior suite's automatic-mode fixture before launcher-mode tests.
 (fixture/'version.dll').unlink(missing_ok=True)
 shutil.copy2(root/'Spotify-startup-host.exe',fixture/'Spotify.exe')
-shutil.copy2('build/version.dll',fixture/'Floggfy.dll')
+shutil.copy2(sys.argv[2],fixture/'Floggfy.dll')
 location=subprocess.check_output(['wslpath','-w',str(fixture/'Media')],text=True).strip()
 (fixture/'SpotifyHistory.ini').write_text('[To Disk]\nDownloads=0\nMenu=0\nMetadata=0\nLog=0\nSave Location='+location+'\n[Misc]\nBlockUpdates=0\n')
 PYFIXTURE
@@ -112,7 +128,7 @@ x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" -municode tests/windows_update_p
 floggfy_update_preload_root="$floggfy_test_root/update-preload"
 mkdir -p "$floggfy_update_preload_root"
 cp "$floggfy_test_root/Spotify-update-preload-host.exe" "$floggfy_update_preload_root/Spotify.exe"
-cp build/version.dll "$floggfy_update_preload_root/version.dll"
+cp "$floggfy_fixture_proxy" "$floggfy_update_preload_root/version.dll"
 x86_64-w64-mingw32-g++ -shared -Wl,--export-all-symbols tests/fixtures/update_hook_fixture.S \
  -o "$floggfy_update_preload_root/Spotify-good.dll"
 cp "$floggfy_update_preload_root/Spotify-good.dll" "$floggfy_update_preload_root/Spotify-bad.dll"

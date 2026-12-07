@@ -32,7 +32,10 @@ late-loaded components. The kill switch applies to supported networking in
 participating Spotify processes. Block Updates discovers two update-specific
 functions through their string references and x64 unwind entries, hooks them,
 and reversibly redirects the mapped update URL without modifying Spotify.dll on
-disk.
+disk. Main-process startup also applies a persistent current-user read/write/delete
+deny to the local Update folder and a parent delete-child guard. Setting
+`BlockUpdates=0` and launching Floggfy removes its managed rules; the recovery
+record beside Spotify preserves pre-existing parent permissions.
 
 Startup and [operations](operations-and-safety.md) are described in
 [version_proxy.cpp](../../native/version_proxy.cpp) and

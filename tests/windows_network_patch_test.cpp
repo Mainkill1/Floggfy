@@ -14,7 +14,7 @@ bool InstallSpotifyDllPreload(HMODULE) noexcept {return false;}
 void ConfigureSpotifyDllPreload(bool) noexcept {}
 bool SpotifyDllPreloadInstalled() noexcept {return false;}
 bool SpotifyDllExecutableLoadComplete() noexcept {return false;}
-bool MigrateLegacyUpdateAcl(DWORD*) noexcept {return true;}
+bool ConfigureUpdateFolderProtection(const std::wstring&,bool,DWORD*) noexcept {return true;}
 bool Attach(HMODULE){return true;}
 bool Blocked(){return false;}
 DWORD LastError(){return 0;}
