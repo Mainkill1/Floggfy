@@ -45,7 +45,18 @@ and settings remain in the project [README](../../README.md).
 
 ## Component map
 
-The first-party source has four directories. [Telemetry](../../native/telemetry) owns the privacy settings map, request rules, counters and dumps. [Media](../../native/media) owns capture, matching, recording and metadata. [UI](../../native/ui) owns the To Disk menu, Saved playlists, audio labels and file shortcuts. [Tooling](../../native/tooling) holds shared Windows, settings, filesystem, SQLite and LevelDB access, hashing and hook support. The DLL and launcher entry points are at the root of `native/`.
+First-party source is grouped by responsibility:
+
+| Directory | Responsibility |
+| --- | --- |
+| [Media](../../native/media) | Capture, matching, recording inspection, metadata, layouts and publication. |
+| [UI](../../native/ui) | The To Disk menu, Saved catalog, playlists, audio labels and file shortcuts. |
+| [Telemetry](../../native/telemetry) | Privacy settings, request rules, counters and dumps. |
+| [Tooling](../../native/tooling) | Windows, settings, filesystem, SQLite and LevelDB helpers, hashing, hooks and startup support. |
+| [Reorganizer](../../native/reorganizer) | The standalone executable: `main` for entry point/resources, `console` for interaction, `library` for file moves and consolidation, and `links` for playlist/catalog repair. |
+| [Vendor](../../native/vendor) | Third-party source and its license/upstream notices. |
+
+The DLL and launcher entry points remain at the root of `native/`. Reorganizer code uses the shared media and tooling implementations; executable-specific code stays in its own directory. Its Windows tests are grouped in [tests/reorganizer](../../tests/reorganizer) and run with `bash tests/runners/test-reorganizer.sh`. Build scripts stay at the repository root. Shared compiler inputs live in [tools/windows-build.sh](../../tools/windows-build.sh); test runners add their fixture setup separately.
 
 | Responsibility | Primary implementation |
 | --- | --- |
@@ -62,4 +73,6 @@ The first-party source has four directories. [Telemetry](../../native/telemetry)
 | Metadata merge and codec-specific tagging | [`metadata_update_core.cpp`](../../native/media/metadata_update_core.cpp) |
 | Staged, no-overwrite file publication | [`file_publication.cpp`](../../native/media/file_publication.cpp) |
 | Folder and filename layout | [`library_layout.cpp`](../../native/media/library_layout.cpp) |
+| Standalone library reorganization | [`library.cpp`](../../native/reorganizer/library.cpp) |
+| Playlist and catalog repair after reorganization | [`links.cpp`](../../native/reorganizer/links.cpp) |
 

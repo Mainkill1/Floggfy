@@ -100,6 +100,7 @@ database follow moved files. Unmatched recordings and stream dumps stay separate
 
 Use `Floggfy-Reorganizer.exe "C:\Music" --preview` to inspect a proposed run.
 `--layout 0` through `--layout 4`, `--template "..."`, and `--numbered` select naming.
+Its source lives in [`native/reorganizer`](native/reorganizer), with shared audio and path handling in `native/media` and `native/tooling`.
 Build it with `bash build-reorganizer.sh`. Release packaging uses
 `bash build-native.sh`, `bash build-reorganizer.sh`, then `python3 package-release.py`.
 

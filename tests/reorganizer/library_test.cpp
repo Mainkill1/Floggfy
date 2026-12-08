@@ -1,7 +1,7 @@
-#include "../native/tooling/library_reorganizer.h"
-#include "../native/media/existing_quality.h"
-#include "../native/media/flac_history_core.h"
-#include "recording_fixture.h"
+#include "../../native/reorganizer/library.h"
+#include "../../native/media/existing_quality.h"
+#include "../../native/media/flac_history_core.h"
+#include "../recording_fixture.h"
 #include <algorithm>
 #include <cassert>
 #include <fstream>

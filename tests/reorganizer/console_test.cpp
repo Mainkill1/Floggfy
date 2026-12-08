@@ -1,5 +1,5 @@
 // Exercise the real Windows console/input APIs with a deterministic progress source.
-#include "../native/tooling/reorganizer_console.h"
+#include "../../native/reorganizer/console.h"
 #include <windows.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -88,7 +88,7 @@ bool Run(const Options& options,Result& result,std::wstring&) {
 // Keep browser launches inside this fixture; production calls the Windows shell.
 #define ShellExecuteW OpenFundPage
 #define WriteConsoleOutputW PaintConsole
-#include "../native/tooling/reorganizer_console.cpp"
+#include "../../native/reorganizer/console.cpp"
 #undef ShellExecuteW
 #undef WriteConsoleOutputW
 void PaintFrame(reorganizer::Console& console,std::vector<reorganizer::Row> rows) {

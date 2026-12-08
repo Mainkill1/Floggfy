@@ -8,13 +8,13 @@ build_windows_audio_objects build/reorganizer-tests
 x86_64-w64-mingw32-gcc -std=c11 -Os -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DQS=0 \
     -c native/vendor/sqlite/sqlite3.c -o build/reorganizer-tests/sqlite.o
 x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" -municode -I native/vendor/libogg/include \
-    tests/windows_reorganizer_test.cpp native/tooling/library_reorganizer.cpp native/tooling/reorganizer_links.cpp \
+    tests/reorganizer/library_test.cpp native/reorganizer/library.cpp native/reorganizer/links.cpp \
     "${recording_sources[@]}" "${quality_sources[@]}" native/media/library_layout.cpp native/media/existing_quality.cpp \
     native/media/file_publication.cpp native/media/metadata_update_core.cpp build/reorganizer-tests/*.o \
     -lole32 -luuid -lshell32 -o "$floggfy_reorganizer_tests/reorganizer-test.exe"
 "$floggfy_reorganizer_tests/reorganizer-test.exe" "$(wslpath -w "$floggfy_reorganizer_tests/Library")"
 x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" -municode \
-    tests/windows_reorganizer_links_test.cpp native/tooling/reorganizer_links.cpp \
+    tests/reorganizer/links_test.cpp native/reorganizer/links.cpp \
     build/reorganizer-tests/sqlite.o -lole32 -luuid -lshell32 -o "$floggfy_reorganizer_tests/links-test.exe"
 for mode in 0 1 2; do
     mkdir -p "$floggfy_reorganizer_tests/mode-$mode"
@@ -22,7 +22,7 @@ for mode in 0 1 2; do
     "$floggfy_reorganizer_tests/mode-$mode/test.exe" "$(wslpath -w "$floggfy_reorganizer_tests/mode-$mode/Library")" "$mode"
 done
 x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" -municode \
-    tests/windows_reorganizer_console_test.cpp native/media/library_layout.cpp \
+    tests/reorganizer/console_test.cpp native/media/library_layout.cpp \
     -lole32 -luuid -lshell32 -o "$floggfy_reorganizer_tests/console-test.exe"
 python3 - "$(wslpath -w "$floggfy_reorganizer_tests/console-test.exe")" \
     "$(wslpath -w "$floggfy_reorganizer_tests")" "$(wslpath -w "$floggfy_reorganizer_tests/console-test.log")" \

@@ -1,10 +1,10 @@
-#include "reorganizer_links.h"
-#include "runtime_paths.h"
-#include "settings_file.h"
-#include "sqlite.h"
-#include "text_encoding.h"
-#include "windows_file_read.h"
-#include "windows_file_write.h"
+#include "links.h"
+#include "../tooling/runtime_paths.h"
+#include "../tooling/settings_file.h"
+#include "../tooling/sqlite.h"
+#include "../tooling/text_encoding.h"
+#include "../tooling/windows_file_read.h"
+#include "../tooling/windows_file_write.h"
 #include <shlobj.h>
 #include <map>
 #include <memory>

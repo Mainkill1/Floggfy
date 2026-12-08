@@ -1,7 +1,7 @@
-#include "../native/tooling/reorganizer_links.h"
-#include "../native/tooling/runtime_paths.h"
-#include "../native/tooling/settings_file.h"
-#include "../native/tooling/sqlite.h"
+#include "../../native/reorganizer/links.h"
+#include "../../native/tooling/runtime_paths.h"
+#include "../../native/tooling/settings_file.h"
+#include "../../native/tooling/sqlite.h"
 #include <cassert>
 #include <fstream>
 #include <iostream>
