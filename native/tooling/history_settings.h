@@ -7,6 +7,7 @@
 #include "../media/library_layout.h"
 #include "../ui/playlist_options.h"
 namespace history {
+inline constexpr unsigned kDefaultMatcherDurationMs=5;
 struct Settings {
     bool downloads=true,ogg=true,flac=true,aac=false,podcasts=true,menu=true,music_folder=false;
     bool read_spotify_disk_cache=true;
@@ -22,7 +23,7 @@ struct Settings {
     std::wstring music_path_template;
     bool dump_streams=false; // Continuous raw input and metadata files; restart-only.
     bool save_unmatched=true; // Save complete unidentified recordings after matcher_max_queue new starts.
-    unsigned matcher_max_queue=5,matcher_time_offset_ms=10000,matcher_duration_ms=25;
+    unsigned matcher_max_queue=5,matcher_time_offset_ms=10000,matcher_duration_ms=kDefaultMatcherDurationMs;
     bool debug_hook_diagnostics=false; // Extra bounded activity/stall diagnostics, restart-only.
     bool debug_networking=false; // Master deep-diagnostics hook + separate log; restart-only.
     bool debug_connect=false; // Requires LogLevel=4; observes cached Connect state/local actions.

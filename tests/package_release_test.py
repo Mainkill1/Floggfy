@@ -21,24 +21,28 @@ class PackageReleaseTests(unittest.TestCase):
         shutil.copyfile(source / self.script.name, self.script)
         for name in ('LICENSE', 'SpotifyHistory.ini', 'VERSION'):
             shutil.copyfile(source / name, self.root / name)
-        template = Path('docs/releases/launcher-readme.md')
-        (self.root / template.parent).mkdir(parents=True)
-        shutil.copyfile(source / template, self.root / template)
+        for name in ('launcher-readme.md', 'reorganizer-readme.md'):
+            template = Path('docs/releases') / name
+            (self.root / template.parent).mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / template, self.root / template)
         shutil.copytree(source / 'native/vendor', self.root / 'native/vendor')
 
         self.build = self.root / 'build'
         self.build.mkdir()
         (self.build / 'version.dll').write_bytes(b'new build')
         (self.build / 'Floggfy.exe').write_bytes(b'new launcher')
+        (self.build / 'Floggfy-Reorganizer.exe').write_bytes(b'new reorganizer')
         self.dist = self.root / 'dist'
         self.dist.mkdir()
         self.dll = self.dist / 'version.dll'
         self.version = (self.root / 'VERSION').read_text(encoding='ascii').strip()
         self.archive = self.dist / f'Floggfy-v{self.version}-Launcher-Windows-x64.zip'
+        self.reorganizer = self.dist / f'Floggfy-v{self.version}-Reorganizer-Windows-x64.zip'
         self.old_files = {
             self.archive.name: b'previous same-version launcher archive',
             'Floggfy-v1.3-Launcher-Windows-x64.zip': b'previous launcher archive',
             self.dll.name: b'previous packaged dll',
+            self.reorganizer.name: b'previous reorganizer archive',
         }
         for name, contents in self.old_files.items():
             (self.dist / name).write_bytes(contents)
@@ -99,6 +103,30 @@ class PackageReleaseTests(unittest.TestCase):
     def test_failed_dll_replacement_preserves_previous_release(self):
         with self.assertRaisesRegex(PermissionError, 'injected sharing violation'):
             self.run_with_blocked_replacements(self.dll)
+        self.assert_previous_files_preserved()
+
+    def test_missing_reorganizer_preserves_previous_release(self):
+        (self.build / 'Floggfy-Reorganizer.exe').unlink()
+        result = subprocess.run([sys.executable, str(self.script)], capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'Floggfy-Reorganizer.exe', result.stderr)
+        self.assert_previous_files_preserved()
+
+    def test_reorganizer_archive_contains_exe_and_readme_notices(self):
+        subprocess.run([sys.executable, str(self.script)], check=True, capture_output=True)
+        with zipfile.ZipFile(self.reorganizer) as archive:
+            self.assertCountEqual(archive.namelist(), ('Floggfy-Reorganizer.exe', 'README.md'))
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(archive.read('Floggfy-Reorganizer.exe'), b'new reorganizer')
+            readme = archive.read('README.md').decode('utf-8')
+            for text in ('Reorganizer', self.version, 'Reorganize library',
+                         'Mainkill1', '## Licenses and notices'):
+                self.assertIn(text, readme)
+            self.assertIn((self.root / 'LICENSE').read_text(encoding='utf-8').strip(), readme)
+
+    def test_failed_reorganizer_replacement_restores_previous_release(self):
+        with self.assertRaisesRegex(PermissionError, 'injected sharing violation'):
+            self.run_with_blocked_replacements(self.reorganizer)
         self.assert_previous_files_preserved()
 
     def test_failed_archive_replacement_restores_previous_dll(self):

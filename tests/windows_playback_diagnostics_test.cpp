@@ -1541,20 +1541,24 @@ void PrefetchCannotSupplyCurrentIdentity() {
         "unknown current-stream duration cannot make the prefetched source a unique identity match");
 }
 void MatcherToleranceAndLogs() {
+    const auto default_tolerance=Settings{}.matcher_duration_ms;
+    assert(!DurationMismatch(1.0,1.005,default_tolerance));
+    assert(DurationMismatch(1.0,1.006,default_tolerance));
     const auto prior=history::settings;const auto pump=playback_identity_available.load();playback_identity_available=false;
-    for(unsigned scenario=0;scenario<4;++scenario) {
+    for(unsigned scenario=0;scenario<6;++scenario) {
         history::settings.matcher_time_offset_ms=scenario==1?1000:scenario==2?0:10000;
-        history::settings.matcher_duration_ms=scenario==3?100:250;
+        history::settings.matcher_duration_ms=scenario>=4?default_tolerance:scenario==3?100:250;
         CaptureBuffers buffers;auto recording=CompleteOggCapture(100,100.3);recording->retention_start=1;
         buffers.ready.push_back(std::move(recording));Media current;
         diagnostic_lines.clear();
-        ObserveRecordingMetadata(RecordingMedia("delayed-metadata",1.2),buffers,current,109);
+        const double expected_duration=scenario==4?1.005:scenario==5?1.006:1.2;
+        ObserveRecordingMetadata(RecordingMedia("delayed-metadata",expected_duration),buffers,current,109);
         assert(!buffers.ready[0]->association&&"metadata collection never performs the join");
         AssociateRetainedRecordings(buffers);
-        assert(bool(buffers.ready[0]->association)==(scenario==0));
+        assert(bool(buffers.ready[0]->association)==(scenario==0||scenario==4));
         if(scenario==0)assert(Contains("matched-unique-evidence")&&Contains("duration_delta_ms=-200.0")&&Contains("end_delta_ms="));
         if(scenario==1)assert(Contains("outside-start-window"));
-        if(scenario==3)assert(Contains("duration-mismatch"));
+        if(scenario==3||scenario==5)assert(Contains("duration-mismatch"));
     }
     history::settings=prior;playback_identity_available=pump;
 }

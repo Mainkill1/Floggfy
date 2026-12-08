@@ -260,10 +260,14 @@ playback information. All require an INI edit and restart.
 |---|---|---|---|
 | `MaxMatchQueue` | `5` | 1–100 | Number of subsequent media starts before an unmatched stream is retired. |
 | `TimeOffsetToleranceMs` | `10000` | 0–120000 ms | Permitted timing difference when correlating captured audio with playback. |
-| `DurationToleranceMs` | `25` | 0–2000 ms | Permitted duration difference during matching. |
+| `DurationToleranceMs` | `5` | 0–2000 ms | Permitted duration difference during matching. |
 | `SaveUnmatched` | `1` | 0, 1 | Saves complete, validated streams that cannot be identified. |
 
 Exact playback identifiers can match outside the normal timing window.
+
+With `WindowsPlaybackFallback`, `TimeOffsetToleranceMs=100` is a trial start
+window to verify against matcher logs. `DurationToleranceMs=5` controls duration
+differences independently.
 
 Unmatched recordings are saved under `Save Location\Unmatched`.
 Incomplete or corrupt streams are discarded regardless of the

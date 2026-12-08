@@ -296,7 +296,7 @@ struct MatcherOption {const wchar_t* key;unsigned Settings::*member;unsigned ini
 static constexpr std::array<MatcherOption,3> matcher_options{{
     {L"MaxMatchQueue",&Settings::matcher_max_queue,5,1,100},
     {L"TimeOffsetToleranceMs",&Settings::matcher_time_offset_ms,10000,0,120000},
-    {L"DurationToleranceMs",&Settings::matcher_duration_ms,25,0,2000}
+    {L"DurationToleranceMs",&Settings::matcher_duration_ms,kDefaultMatcherDurationMs,0,2000}
 }};
 static bool ReadMatcherOptionsText(Settings& target,std::wstring_view text) {
     const auto legacy=settings_file::Find(text,L"TimingToleranceSeconds",L"[Matcher]");

@@ -131,7 +131,7 @@ MaxMatchQueue=5
 ; Time offset tolerance in milliseconds (0-120000).
 TimeOffsetToleranceMs=10000
 ; Duration tolerance in milliseconds (0-2000).
-DurationToleranceMs=25
+DurationToleranceMs=5
 ; Save complete unidentified streams in Unmatched after MaxMatchQueue new starts.
 SaveUnmatched=1
 
@@ -257,7 +257,7 @@ ConvertNumberedFilenames=0
   Bounds the relative start-time offset for conservative metadata matching;
   `0` requires exact playback IDs. Exact IDs can match outside this window when
   native ownership evidence belongs to the capture lifecycle.
-- **DurationToleranceMs:** `[Matcher]`, default `25`, range 0–2000 ms. Allows
+- **DurationToleranceMs:** `[Matcher]`, default `5`, range 0–2000 ms. Allows
   small differences between measured audio length and metadata duration.
   Neither timing setting can make incomplete audio valid. Restart after edits;
   legacy `TimingToleranceSeconds` migrates to milliseconds when the new key is absent.

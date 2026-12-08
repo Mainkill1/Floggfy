@@ -25,9 +25,10 @@ int main() {
         if(kill&&lock)for(const auto& category:privacy::kTelemetryOptions)
             if(category.IsCategory())assert(effective.*category.member);
     }
-    assert(Settings{}.log_level==1&&Settings{}.matcher_duration_ms==25);
+    assert(Settings{}.log_level==1&&Settings{}.matcher_duration_ms==5);
     assert(Settings{}.marked_when_downloaded);
     const std::string defaults=default_ini;
+    assert(defaults.find("DurationToleranceMs=5\r\n")!=std::string::npos);
     assert(defaults.find("CaptureSpeedLimit")==std::string::npos);
     size_t previous=0;
     for(const char* section:{"[To Disk]","[Fallbacks]","[Debug]","[Matcher]","[History]","[Telemetry]","[Misc]"}) {

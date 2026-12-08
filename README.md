@@ -83,6 +83,24 @@ Update-permission recovery state and the normal-exit log stay beside Spotify.
 Network database sharing requires working filesystem locks and rollback journaling;
 an existing WAL database must be converted while all clients are closed.
 
+## Library reorganizer
+
+`Floggfy-Reorganizer.exe` is a standalone Windows tool. Close Spotify, open it
+and choose your music folder and layout in the arrow-key menu. Each layout shows
+an explanation and example. Enter opens or confirms; Left/Right changes options,
+and Escape goes back. Preview or apply with a live progress table; Escape during
+a run stops safely after the current operation and repairs completed moves.
+Resizing redraws the menu in place; windows smaller than 64 columns by 24 rows
+show a resize prompt. Path labels stay visible; long paths trim their start to show the destination.
+Matching recordings retain the better complete audio and merge supported missing
+metadata. Conflicting song identifiers go under `Reorganizer Duplicates`. Playlists and the configured Saved
+database follow moved files. Unmatched recordings and stream dumps stay separate.
+
+Use `Floggfy-Reorganizer.exe "C:\Music" --preview` to inspect a proposed run.
+`--layout 0` through `--layout 4`, `--template "..."`, and `--numbered` select naming.
+Build it with `bash build-reorganizer.sh`. Release packaging uses
+`bash build-native.sh`, `bash build-reorganizer.sh`, then `python3 package-release.py`.
+
 ## Having trouble?
 
 - **Doesn't load:** check that Spotify is x64 and try the launcher option.

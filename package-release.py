@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package the automatic DLL and the separate launcher ZIP."""
+"""Package the automatic DLL, launcher ZIP and standalone reorganizer ZIP."""
 import argparse
 from pathlib import Path
 import shutil
@@ -49,46 +49,67 @@ payloads = {
     'SpotifyHistory.ini': (root / 'SpotifyHistory.ini').read_bytes(),
 }
 path = out / f'Floggfy-v{version}-Launcher-Windows-x64.zip'
-# Complete both outputs before replacing or removing any published files.
-stage = Path(tempfile.mkdtemp(dir=out, prefix='.package-release-'))
-keep_stage = False
-try:
-    dll = stage / 'version.dll'
-    dll.write_bytes(payloads['Floggfy.dll'])
-    archive_path = stage / path.name
-    with zipfile.ZipFile(archive_path, 'w') as archive:
-        for name, data in payloads.items():
+reorganizer_path = out / f'Floggfy-v{version}-Reorganizer-Windows-x64.zip'
+reorganizer_readme = (root / 'docs/releases/reorganizer-readme.md').read_text(encoding='utf-8')
+reorganizer_payloads = {
+    'Floggfy-Reorganizer.exe': (root / 'build/Floggfy-Reorganizer.exe').read_bytes(),
+    'README.md': (reorganizer_readme.format(version=version).strip() + '\n\n' +
+                  '\n\n'.join(readme_sections[1:]) + '\n').encode('utf-8'),
+}
+
+
+def write_zip(target, contents):
+    with zipfile.ZipFile(target, 'w') as archive:
+        for name, data in contents.items():
             info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o100644 << 16
             archive.writestr(info, data)
-    published_dll = out / dll.name
-    previous_dll = stage / 'previous-version.dll'
-    try:
-        shutil.copy2(published_dll, previous_dll)
-    except FileNotFoundError:
-        previous_dll = None
 
-    dll.replace(published_dll)
-    try:
-        archive_path.replace(path)
-    except OSError:
+
+# Build every output before replacing anything. Keep all previous files until
+# the complete set is published so a failed replacement can be rolled back.
+stage = Path(tempfile.mkdtemp(dir=out, prefix='.package-release-'))
+keep_stage = False
+outputs = ('version.dll', path.name, reorganizer_path.name)
+previous = {}
+installed = []
+try:
+    (stage / 'version.dll').write_bytes(payloads['Floggfy.dll'])
+    write_zip(stage / path.name, payloads)
+    write_zip(stage / reorganizer_path.name, reorganizer_payloads)
+    for name in outputs:
+        backup = stage / ('previous-' + name)
         try:
-            if previous_dll is None:
-                published_dll.unlink()
-            else:
-                previous_dll.replace(published_dll)
-        except OSError as error:
+            shutil.copy2(out / name, backup)
+            previous[name] = backup
+        except FileNotFoundError:
+            previous[name] = None
+    try:
+        for name in outputs:
+            (stage / name).replace(out / name)
+            installed.append(name)
+    except OSError:
+        failures = []
+        for name in reversed(installed):
+            try:
+                if previous[name] is None:
+                    (out / name).unlink()
+                else:
+                    previous[name].replace(out / name)
+            except OSError as error:
+                failures.append((name, error))
+        if failures:
             keep_stage = True
-            raise RuntimeError(
-                f'Could not restore {published_dll}. Staging retained at {stage}'
-            ) from error
+            name, error = failures[0]
+            raise RuntimeError(f'Could not restore {out / name}. Staging retained at {stage}') from error
         raise
 finally:
     if not keep_stage:
         shutil.rmtree(stage)
 for old_archive in out.glob('Floggfy-v*-Windows-x64.zip'):
-    if old_archive != path:
+    if old_archive.name not in outputs:
         old_archive.unlink()
 print('Automatic: version.dll')
 print(f'Launcher: {path.name}')
+print(f'Reorganizer: {reorganizer_path.name}')
