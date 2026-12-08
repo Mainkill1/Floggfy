@@ -7,7 +7,7 @@
     const playlistUri = /^spotify:playlist:[A-Za-z0-9]{22}$/;
     const mediaUri = /^spotify:(?:track|episode):[A-Za-z0-9]{22}$/;
     let service, serviceRank=0, lastRequest = 0;
-    let metadataView = {uri:"", signature:"", next:0}, probeSequence=0;
+    let metadataView = {uri:"", signature:"", next:0}, probeSequence=0, wasPlaying=false;
     const compatible = api => method(api, "getContents") && method(api, "getMetadata");
     const rememberService=(api,rank)=>{
         if(compatible(api)&&rank>serviceRank){service=api;serviceRank=rank;}
@@ -103,9 +103,12 @@
     // Context reports are cheap and continue while a user export owns the native
     // worker. Only native-assigned positive requests fetch the complete list.
     window.__floggfyPlaylistDetailsPoll = request => {
-        let uri;
-        try {uri=own(own(window.__floggfyMarkedCurrentPlayer?.()?.getState?.(), "context"), "uri");} catch (_) {}
+        let uri,state;
+        try {state=window.__floggfyMarkedCurrentPlayer?.()?.getState?.();uri=own(own(state,"context"),"uri");} catch (_) {}
         const playing=playlistUri.test(uri)?uri:"";
+        const active=!!playing&&(own(state,"isPaused")===false||own(state,"isPlaying")===true);
+        if(active&&!wasPlaying)metadataView.next=0;
+        wasPlaying=active;
         console.log("FLOGGFY_PLAYLIST_V1:0|context|"+playing);
         if(metadataView.uri!==playing) {
             metadataView={uri:playing,signature:"",next:0};++probeSequence;

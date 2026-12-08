@@ -288,3 +288,32 @@ test("failed or empty metadata probes preserve the previous snapshot", async () 
     assert.equal(f.messages.filter(line=>line.includes("0|changed|")).length,0);
     assert.equal(f.calls.length,1);
 });
+
+test("starting playback checks edits immediately without paging unchanged contents",async()=>{
+    let now=1000,revision="before",metadataReads=0;
+    const f=fixture(undefined,{now:()=>now});f.state.isPaused=true;
+    f.api.getMetadata=async()=>{++metadataReads;return {name:"Playlist",revision};};
+    await f.window.__floggfyPlaylistDetailsPoll(40);
+    revision="after";now+=100;f.state.isPaused=false;
+    await f.window.__floggfyPlaylistDetailsPoll(0);
+    assert.equal(metadataReads,2);
+    assert.equal(f.messages.filter(line=>line=="FLOGGFY_PLAYLIST_V1:0|changed|"+uri).length,1);
+    f.state.item=track("B");now+=100;
+    await f.window.__floggfyPlaylistDetailsPoll(0);
+    assert.equal(metadataReads,2,"ordinary track changes must not refetch playlist metadata");
+    assert.equal(f.calls.length,1,"metadata checks must not repage unchanged contents");
+});
+
+test("restarting a modified playlist discards its old complete Saved snapshot",async()=>{
+    const items=Array.from({length:1000},(_,i)=>({...track("A"),uid:"row-"+i}));
+    const f=fixture(items),old=items.slice();
+    f.api.getMetadata=async()=>({name:"Edited",unfilteredTotalLength:items.length});
+    f.window.__floggfyReadMarkedPlaylistSnapshot=async()=>({uri,items:old});
+    await f.window.__floggfyPlaylistDetailsPoll(41);
+    items.length=800;f.state.context.uri="spotify:playlist:"+"Q".repeat(22);
+    await f.window.__floggfyPlaylistDetailsPoll(0);f.state.context.uri=uri;
+    await f.window.__floggfyPlaylistDetailsPoll(42);
+    assert.match(f.messages.join("\n"),/42\|begin\|[^\n]*\|800(?:\n|$)/);
+    assert.match(f.messages.join("\n"),/42\|item\|799\|/);
+    assert.doesNotMatch(f.messages.join("\n"),/42\|item\|800\|/);
+});

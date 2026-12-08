@@ -153,7 +153,7 @@ static void RunPlaylistStoreConflictingSnapshotTest(const fs::path& parent,int s
     Flac(root/L"B.flac",b.spotify_uri);
     std::wstring error;
     auto matching=current;matching.unavailable.clear();
-    assert(UpdatePlaylistDetails(matching,options,details,error)&&details.total==3&&details.local==2&&details.unavailable==1);
+    assert(UpdatePlaylistDetails(matching,options,details,error)&&details.total==3&&details.local==2&&details.unavailable==0);
     {
         const auto database_path=CatalogDatabasePath(current_settings,root.native());
         auto raw=sqlite::Open(database_path.u8string(),SQLITE_OPEN_READONLY,"win32-longpath");assert(raw);
@@ -353,7 +353,88 @@ static void RunPlaylistStoreBackgroundPathReviewTest(const fs::path& parent) {
     indexed_root=before;
 }
 
+static int RunOtherPlaylistObserver(const fs::path& root,int mode) {
+    indexed_root=root;current_settings.root=root.native();current_settings.floggfy_data_location=mode;
+    current_settings.data_root=(root.parent_path()/L"Floggfy").native();
+    current_settings.floggfy_log_dir=(root.parent_path()/L"Shared start sync catalog").native();
+    Catalog a;a.spotify_uri="spotify:track:"+std::string(22,'A');a.title=L"On disk";
+    Catalog b;b.spotify_uri="spotify:track:"+std::string(22,'B');b.title=L"Missing";
+    PlaylistSnapshot snapshot;snapshot.uri="spotify:playlist:"+std::string(22,'Y');snapshot.name=L"Offline client";
+    snapshot.tracks.assign(400,a);snapshot.tracks.insert(snapshot.tracks.end(),600,b);
+    PlaylistExportOptions options;options.root=root.native();PlaylistDetails detail;std::wstring error;
+    assert(UpdatePlaylistDetails(snapshot,options,detail,error)&&detail.total==1000&&detail.local==400);
+    assert(ReadPlaylistDetails(options.root,snapshot.uri,detail,error)&&detail.total==1000);
+    return 0;
+}
+
+// Starting an edited playlist refreshes the current client's statistics;
+// the saved M3U8 keeps its explicit export-time membership.
+static void RunPlaylistStartSyncReviewTest(const fs::path& parent,int mode) {
+    const auto before=indexed_root;const auto settings_before=current_settings;
+    const auto root=parent/(L"Playlist start sync "+std::to_wstring(mode));
+    fs::create_directories(root);indexed_root=root;current_settings.root=root.native();
+    current_settings.floggfy_data_location=mode;
+    current_settings.floggfy_log_dir=(parent/L"Shared start sync catalog").native();
+    Catalog a;a.spotify_uri="spotify:track:"+std::string(22,'A');a.title=L"On disk";
+    Catalog b;b.spotify_uri="spotify:track:"+std::string(22,'B');b.title=L"Missing";
+    Flac(root/L"A.flac",a.spotify_uri);
+    PlaylistSnapshot original;original.uri="spotify:playlist:"+std::string(22,'Y');
+    original.name=L"Before removal";original.revision=L"before";
+    original.tracks.assign(400,a);original.tracks.insert(original.tracks.end(),600,b);original.unavailable={999};
+    PlaylistExportOptions options;options.root=root.native();options.missing_tracks=PlaylistMissingTracks::SpotifyUris;options.include_unavailable=true;
+    PlaylistExportResult result;std::wstring error;
+    assert(WritePlaylistExport(original,options,result,error));const auto exported=Read(result.path);
+    auto current=original;current.name=L"After removal";current.revision=L"after";
+    current.tracks.resize(800);current.unavailable={799};
+    PlaylistDetails detail;
+    assert(UpdatePlaylistDetails(current,options,detail,error));
+    assert(detail.total==800&&detail.local==400&&detail.unavailable==1&&detail.name==current.name);
+    assert(ReadPlaylistDetails(options.root,current.uri,detail,error)&&detail.total==800&&detail.saved&&detail.path==result.path);
+    assert(Read(result.path)==exported);
+    PlaylistDatabase database;std::vector<PlaylistStoredEntry> entries;
+    assert(database.Open(root)&&database.ReadEntries(current.uri,entries)&&entries.size()==1000);
+    if(mode) {
+        // Another process has its own Spotify cache; it cannot change our view
+        // or the durable exported membership while reporting its own 1,000 rows.
+        assert(database.Exec("DELETE FROM marked_files")); // A fresh client must retain real export paths too.
+        wchar_t exe[32768]{};assert(GetModuleFileNameW(nullptr,exe,32768));
+        std::wstring command=L"\""+std::wstring(exe)+L"\" --observe-client ";
+        command.push_back(L'"');command+=root.native();command+=L"\" "+std::to_wstring(mode);
+        STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION process{};
+        assert(CreateProcessW(exe,command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&process));
+        const auto waited=WaitForSingleObject(process.hProcess,10000);DWORD exit=1;
+        if(waited!=WAIT_OBJECT_0)TerminateProcess(process.hProcess,1);
+        assert(GetExitCodeProcess(process.hProcess,&exit));CloseHandle(process.hThread);CloseHandle(process.hProcess);
+        assert(waited==WAIT_OBJECT_0&&exit==0);
+        assert(ReadPlaylistDetails(options.root,current.uri,detail,error)&&detail.total==800&&detail.local==400);
+        entries.clear();assert(database.ReadEntries(current.uri,entries)&&entries.size()==1000&&Read(result.path)==exported);
+        assert(database.Exec("INSERT INTO playlist_details(uri,name,saved_utc,total,local) VALUES"
+            "('floggfy-view:expired|old','Expired','2020-01-01T00:00:00Z',1,0);"
+            "INSERT INTO playlist_entries VALUES('floggfy-view:expired|old',0,'old','',0);"));
+        assert(UpdatePlaylistDetails(current,options,detail,error)&&detail.total==800);
+        const auto db_path=CatalogDatabasePath(current_settings,root.native());
+        auto raw=sqlite::Open(db_path.u8string(),SQLITE_OPEN_READONLY,"win32-longpath");assert(raw);
+        auto stale=sqlite::Prepare(raw,"SELECT (SELECT count(*) FROM playlist_details WHERE uri='floggfy-view:expired|old')+"
+            "(SELECT count(*) FROM playlist_entries WHERE playlist_uri='floggfy-view:expired|old')");assert(stale);
+        sqlite::Execution rows(stale);assert(rows.Step()==SQLITE_ROW&&rows.Integer(0)==0);
+        PlaylistDetails canonical;assert(database.Read(current.uri,canonical,false)==PlaylistReadResult::Found&&canonical.total==1000);
+    }
+    const auto arrived=root/L"B.flac";Flac(arrived,b.spotify_uri);
+    assert(RefreshSavedPlaylistsForTrack(options.root,arrived.native(),b,error));
+    assert(ReadPlaylistDetails(options.root,current.uri,detail,error)&&detail.total==800&&detail.local==800);
+    const auto old_path=result.path;current.name=original.name;
+    assert(WritePlaylistExport(current,options,result,error)&&result.path==old_path);
+    assert(Occurrences(Read(result.path),"#FLOGGFY-URI:")==800);
+    assert(ReadPlaylistDetails(options.root,current.uri,detail,error)&&detail.total==800);
+    current.tracks.clear();current.unavailable.clear();current.revision=L"empty";
+    assert(UpdatePlaylistDetails(current,options,detail,error)&&detail.total==0&&detail.local==0&&detail.unavailable==0);
+    assert(ReadPlaylistDetails(options.root,current.uri,detail,error)&&detail.total==0);
+    current_settings=settings_before;indexed_root=before;
+}
+
 static void RunPlaylistStoreReviewTests(const fs::path& root) {
+    for(int mode:{0,1,2})RunPlaylistStartSyncReviewTest(root,mode);
+    std::puts("PASS: automatic playlist statistics 1000 -> 800 -> 0, independent clients, view expiry and re-extraction");
     RunPlaylistStoreOrderReviewTest(root);
     RunPlaylistStorePathReviewTest(root);
     RunPlaylistStoreCacheReviewTest(root);

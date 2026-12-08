@@ -132,3 +132,32 @@ static void RunPlaylistDetailsControllerTests() {
     reset_view();
     std::puts("PASS: persisted playlist view, scan throttling, context invalidation, silent bounded retries, dispatch recovery and manual-work priority");
 }
+
+// Start-of-playback refresh and rehydration of an evicted shared view must
+// dispatch a new snapshot without an Extract/Rebuild click or M3U8 rewrite.
+static void RunSharedPlaylistControllerSyncTest(const fs::path& parent) {
+    const auto before=current_settings;const auto old_index=indexed_root;
+    const auto root=parent/L"Shared controller sync";fs::create_directories(root);
+    current_settings.root=root.native();current_settings.floggfy_data_location=1;indexed_root=root;
+    Catalog track;track.spotify_uri="spotify:track:"+std::string(22,'A');track.title=L"Original";
+    PlaylistSnapshot snapshot;snapshot.uri="spotify:playlist:"+std::string(22,'Z');snapshot.name=L"Original";snapshot.tracks={track};
+    PlaylistExportOptions options;options.root=root.native();options.missing_tracks=PlaylistMissingTracks::SpotifyUris;
+    PlaylistExportResult result;std::wstring error;assert(WritePlaylistExport(snapshot,options,result,error));
+    const auto bytes=Read(result.path);const std::wstring uri(snapshot.uri.begin(),snapshot.uri.end());
+    auto& state=history::Shared();PlaylistDetails detail;
+    ConsumePlaylistExportMessage(L"0|context|"+uri);PlaylistExportPollScript();RunWorker();
+    const auto finish=[&](const wchar_t* name) {
+        PlaylistExportPollScript();assert(state.job&&state.job->work==history::Work::UpdateDetails);
+        const auto id=std::to_wstring(state.job->id);
+        ConsumePlaylistExportMessage(id+L"|begin|"+uri+L"|"+name+L"|0");ConsumePlaylistExportMessage(id+L"|end");RunWorker();
+        assert(ReadPlayingPlaylistDetails(detail)&&detail.total==0&&detail.saved);
+    };
+    finish(L"Current");assert(Read(result.path)==bytes);
+    auto other=snapshot;other.uri="spotify:playlist:"+std::string(22,'Q');other.tracks.clear();
+    assert(UpdatePlaylistDetails(other,options,detail,error)); // Evicts this process's previous context view.
+    InvalidatePlaylistDetails();PlaylistExportPollScript();RunWorker();
+    assert(state.snapshot_pending);finish(L"Rehydrated");assert(Read(result.path)==bytes);
+    current_settings=before;indexed_root=old_index;ConsumePlaylistExportMessage(L"0|context|");
+    assert(!state.job&&pending_workers.empty());
+    std::puts("PASS: playing-context synchronization and missing-view recovery preserve the saved M3U8");
+}

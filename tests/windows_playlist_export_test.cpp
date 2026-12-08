@@ -357,6 +357,7 @@ static void RunBareSharePlaylistTests(const fs::path& parent) {
 #include "playlist_details_controller_fixture.h"
 int wmain(int argc,wchar_t** argv) {
     _set_error_mode(_OUT_TO_STDERR);
+    if(argc==4&&std::wstring_view(argv[1])==L"--observe-client")return RunOtherPlaylistObserver(argv[2],std::stoi(argv[3]));
     assert(argc==2);const fs::path root=argv[1];fs::create_directories(root);
     indexed_root=root;current_settings.data_root=(root.parent_path()/L"Floggfy").native();
     std::wstring error;
@@ -773,6 +774,7 @@ int wmain(int argc,wchar_t** argv) {
     RunPlaylistExportReviewTests(root);
     RunPlaylistStoreReviewTests(root);
     RunPlaylistDetailsControllerTests();
+    RunSharedPlaylistControllerSyncTest(root);
     std::puts("PASS: complete playlist assembly, first-run export, Soggfy lookup, and concurrent rebuild protection");
     return 0;
 }

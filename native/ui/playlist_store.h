@@ -6,7 +6,7 @@
 
 namespace history {
 struct PlaylistStoredEntry {std::string uri;bool unavailable=false;};
-enum class PlaylistStoreMode { Snapshot, LegacyImport };
+enum class PlaylistStoreMode { Snapshot, LegacyImport, ClientView };
 enum class PlaylistReadResult { Found, Missing, Error };
 enum class PlaylistWriteResult { Started, Changed, Error };
 // Worker-owned persistence alongside the Saved index. No audio or M3U8 writes.
@@ -27,6 +27,10 @@ public:
     bool Lookup(const std::filesystem::path& root,const std::unordered_set<std::string>& wanted,
                 std::unordered_map<std::string,std::filesystem::path>& found,PlaylistExportPermit permit,void* context);
     PlaylistReadResult Read(const std::string& uri,PlaylistDetails& detail,bool validate_saved=true);
+    // Current-client statistics share the existing tables without changing
+    // another client's observations or the real URI's frozen export order.
+    PlaylistReadResult ReadObservation(const std::string& uri,PlaylistDetails& detail);
+    bool StoreObservation(const PlaylistSnapshot&,const std::vector<std::filesystem::path>& paths);
     bool HasMembership(const std::string& media_uri,bool& present);
     bool SavedPlaylistsContaining(const std::string& media_uri,std::vector<std::string>& playlists);
     bool ReadEntries(const std::string& uri,std::vector<PlaylistStoredEntry>& entries);

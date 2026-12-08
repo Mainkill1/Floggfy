@@ -153,6 +153,9 @@ Playlists are exported as UTF-8 M3U8 files under `Save Location\PlayLists`.
 - Completed recordings automatically populate matching saved playlists.
 - Quality and format upgrades update existing playlist paths.
 - Live playlist details remain separate from the original extracted order.
+- Statistics sync when playback starts from a playlist in every storage mode.
+  Shared databases retain a separate current view for each client; cached views
+  expire after seven days and are fetched again as needed.
 - Re-extract a playlist to apply changes to its source order or extraction policy.
 
 **Rebuild Playlists** refreshes existing exports using the Saved database.

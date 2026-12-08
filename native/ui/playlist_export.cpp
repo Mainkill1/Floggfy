@@ -229,7 +229,7 @@ bool ReadPlaylistDetails(const std::wstring& library,const std::string& uri,Play
         if(!root.is_absolute()||!ValidSpotifyUri(uri,"spotify:playlist:"))return false;
         PlaylistDatabase db;
         if(!db.Open(root)){error=L"The Saved database could not be read.";return false;}
-        const auto status=db.Read(uri,details);
+        const auto status=db.ReadObservation(uri,details);
         if(status==PlaylistReadResult::Error)error=L"The playlist details could not be read.";
         return status==PlaylistReadResult::Found;
     }catch(...){error=L"The playlist details could not be read.";return false;}
@@ -255,7 +255,7 @@ bool UpdatePlaylistDetails(const PlaylistSnapshot& snapshot,const PlaylistExport
             if(permit&&!permit(context))return false;
             paths.push_back(LocalPath(track,options,found));
         }
-        if(!db.Store(snapshot,paths)||(permit&&!permit(context))||!db.Commit()||db.Read(snapshot.uri,details)!=PlaylistReadResult::Found) {
+        if(!db.StoreObservation(snapshot,paths)||(permit&&!permit(context))||!db.Commit()||db.ReadObservation(snapshot.uri,details)!=PlaylistReadResult::Found) {
             error=L"The playlist details could not be saved.";return false;
         }
         return true;

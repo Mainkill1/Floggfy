@@ -67,10 +67,12 @@ location and multiple older catalogs exist, select the intended source before
 migrating.
 After returning to an older destination, **Rebuild Saved DB** refreshes its index.
 
-Playlist details refresh automatically in mode **0**. In modes **1** and **2**,
-background checks update verified local counts and preserve stored membership
-when Spotify returns a conflicting snapshot of uncertain freshness. Use
-**Extract Playing Playlist** to update the stored order in a shared catalog.
+Playlist statistics sync when a playlist starts playing in every storage mode.
+Shared libraries keep each client's current statistics in SQLite separately from
+the exported playlist snapshot, so an offline client cannot replace another
+client's current view. Unchanged playlists use cheap metadata checks; completed
+recordings update local counts through the Saved database. Use **Extract Playing
+Playlist** to apply Spotify membership/order changes to the M3U8 on disk.
 
 Choose mode 1 or an external custom folder to keep data outside Spotify's uninstall
 folder. Logs use their normal filenames directly in the selected folder. Writers
