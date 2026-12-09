@@ -331,6 +331,50 @@ void IdenticalArtworkRecordings() {
     assert(TagAacM4a(m4a,different_cover,different,error) && different!=m4a && Inspect(different).has_artwork);
     assert(FillRecordingMetadata(m4a,different,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
 }
+void Mp3ConsolidationKeepsUniqueText() {
+    Catalog catalog;catalog.spotify_uri="spotify:episode:0000000000000000000001";
+    auto tags=Existing(false);Set(tags,"SPOTIFY_URI",catalog.spotify_uri);
+    Set(tags,"HISTORY_CAPTURE","native compressed MP3 input");Set(tags,"HISTORY_SAMPLES","2304");
+    Set(tags,"HISTORY_SAVED_UTC","2025-01-01T00:00:00Z");Set(tags,"LYRICS","");Set(tags,"DATE","");
+    std::vector<uint8_t> frames(417*2),winner,loser,output;std::string error;
+    for(size_t at:{size_t(0),size_t(417)}){frames[at]=0xff;frames[at+1]=0xfb;frames[at+2]=0x90;}
+    assert(MakeOwnedMp3(frames.data(),frames.size(),tags,winner,error));
+    const auto retained=Inspect(winner);
+    auto flac_tags=Existing(true);Set(flac_tags,"SPOTIFY_URI",catalog.spotify_uri);Set(flac_tags,"LYRICS","");Set(flac_tags,"DATE","");
+    const auto flac=Source(flac_tags,true);
+    for(const auto& field:std::vector<std::pair<std::string,std::string>>{
+        {"LYRICS","Only this podcast copy has lyrics"},{"DATE","2025-04-06"},{"CUSTOM_NOTE","Only this copy has a note"}}) {
+        auto unique=tags;unique.fields.push_back(field);
+        assert(MakeOwnedMp3(frames.data(),frames.size(),unique,loser,error));
+        const auto candidate=Inspect(loser);
+        assert(Value(candidate.tags,field.first)==field.second);
+        assert(FillRecordingMetadata(winner,loser,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
+        assert(FillRecordingMetadata(winner,retained,loser,candidate,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
+    }
+    // Standard lyrics frames and ID3v1 are accepted but absent from parsed Tags.
+    // A text-only comparison must not authorize deleting them either.
+    const std::vector<uint8_t> lyrics={'U','S','L','T',0,0,0,11,0,0,3,'e','n','g',0,'l','y','r','i','c','s'};
+    loser=winner;loser.insert(loser.begin()+10,lyrics.begin(),lyrics.end());
+    Mp3Info info;assert(InspectMp3Source(winner.data(),winner.size(),info,error));
+    const auto tag_size=info.audio_offset-10+lyrics.size();
+    for(unsigned i=0;i<4;++i)loser[6+i]=uint8_t((tag_size>>(7*(3-i)))&127);
+    assert(Value(Inspect(loser).tags,"LYRICS").empty());
+    assert(FillRecordingMetadata(winner,loser,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
+    assert(FillRecordingMetadata(flac,loser,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
+    loser=winner;std::vector<uint8_t> legacy(128);legacy[0]='T';legacy[1]='A';legacy[2]='G';
+    legacy[93]='2';legacy[94]='0';legacy[95]='2';legacy[96]='5';legacy[97]='!';
+    loser.insert(loser.end(),legacy.begin(),legacy.end());
+    assert(Inspect(loser).complete);
+    assert(FillRecordingMetadata(winner,loser,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
+    assert(FillRecordingMetadata(flac,loser,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
+    auto dated=tags;Set(dated,"HISTORY_SAVED_UTC","2025-02-01T00:00:00Z");
+    assert(MakeOwnedMp3(frames.data(),frames.size(),dated,loser,error));
+    assert(FillRecordingMetadata(winner,loser,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
+    Set(tags,"HISTORY_SAVED_UTC","");
+    assert(MakeOwnedMp3(frames.data(),frames.size(),tags,winner,error));
+    assert(FillRecordingMetadata(winner,dated,catalog,output,error)==MetadataUpdate::Updated);
+    assert(Value(Inspect(output).tags,"HISTORY_SAVED_UTC")=="2025-02-01T00:00:00Z");
+}
 void CodecCases(bool flac) {
     Catalog catalog;catalog.title=L"Track";catalog.artist=L"Artist";catalog.album=L"Album";catalog.track=1;catalog.duration=1;catalog.spotify_uri="spotify:track:metadata";
     auto existing=Existing(flac);const auto source=Source(existing,flac);assert(!Inspect(source).has_artwork);
@@ -409,9 +453,11 @@ int main() {
     PreserveFlacPictureBlocks();
     MergeRecordingArtwork();
     IdenticalArtworkRecordings();
+    Mp3ConsolidationKeepsUniqueText();
     CodecCases(true);CodecCases(false);ArtworkUpgradeCase(true);ArtworkUpgradeCase(false);
     std::puts("PASS: owned complete FLAC/Ogg metadata fills preserve populated/custom/technical fields and all compressed audio; missing dates, genres, URI, lyrics and artwork fill safely");
     std::puts("PASS: shared Needs planner avoids marker-only/identical/repeated writes; validated front-cover resolution and trusted provenance upgrades never downgrade or remove booklets");
     std::puts("PASS: FLAC opaque blocks/padding/art and Ogg packets survive; synchronized lyrics/aliases and populated dates/years never downgrade; second pass is unchanged; partial/unowned/wrong recordings reject");
     std::puts("PASS: identical M4A/MP3 artwork merges reuse validated recordings; distinct unsupported artwork is retained in its source");
+    std::puts("PASS: unequal MP3 copies retain lyrics, dates, custom text, opaque ID3 frames and ID3v1; Saved-date backfills remain supported");
 }

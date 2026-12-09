@@ -98,6 +98,7 @@ Matching recordings retain the better complete audio and merge supported missing
 metadata. Copies that cannot be merged safely are retained. Conflicting song
 identifiers go under `Reorganizer Duplicates`. Playlists and the configured Saved
 database follow moved files. Unmatched recordings and stream dumps stay separate.
+MP3 copies consolidate only when byte-identical; other MP3 copies stay intact.
 
 Use `Floggfy-Reorganizer.exe "C:\Music" --preview` to inspect a proposed run.
 `--layout 0` through `--layout 4`, `--template "..."`, and `--numbered` select naming.

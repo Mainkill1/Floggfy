@@ -11,7 +11,7 @@ bool NeedsRecordingMetadata(const RecordingFile& existing,const Tags& incoming,b
 MetadataUpdate FillRecordingMetadata(const std::vector<uint8_t>& source,const Tags& incoming,
     const Catalog& catalog,std::vector<uint8_t>& output,std::string& error);
 // Merge a complete candidate already identity-matched by the caller. Fail if
-// its artwork cannot be preserved along with the retained recording's artwork.
+// its metadata cannot be preserved. MP3 consolidation requires identical bytes.
 MetadataUpdate FillRecordingMetadata(const std::vector<uint8_t>& source,const std::vector<uint8_t>& candidate,
     const Catalog& catalog,std::vector<uint8_t>& output,std::string& error);
 // Reuse successful inspections of the exact, unchanged buffers being merged.

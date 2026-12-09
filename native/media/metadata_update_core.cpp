@@ -227,6 +227,12 @@ MetadataUpdate FillRecordingMetadata(const std::vector<uint8_t>& source,const Re
     }
     if(SameQuality(existing.quality,candidate.quality)&&source==candidate_bytes)return MetadataUpdate::Unchanged;
     const auto codec=existing.quality.codec;
+    // MP3 text fills only support Saved dates, and inspection omits opaque ID3
+    // frames and ID3v1. Only exact copies may retire the candidate safely.
+    if(codec==Codec::Mp3 || candidate.quality.codec==Codec::Mp3) {
+        error="MP3 metadata cannot be merged losslessly; both copies must be retained";
+        return MetadataUpdate::Invalid;
+    }
     const auto unsupported=[&] {
         error="candidate artwork cannot be preserved in the retained recording";
         return MetadataUpdate::Invalid;

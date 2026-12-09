@@ -107,6 +107,37 @@ static void ReviewCase(const fs::path& base,const std::wstring& name) {
         options.preview=false;assert(reorganizer::Run(options,result,error)&&result.preserved==1&&result.consolidated==0);
         assert(Count(root,L".flac")==2&&ReadText(Home(root))==std::string(outside.begin(),outside.end()));
         assert(ReadText(source)==std::string(saved.begin(),saved.end()));
+    } else if(name==L"MP3 unique metadata") {
+        auto tags=Identity('A');
+        for(auto& field:tags.fields) {
+            if(field.first=="SPOTIFY_URI")field.second="spotify:episode:0000000000000000000001";
+            if(field.first=="HISTORY_CAPTURE")field.second="native compressed MP3 input";
+        }
+        tags.fields.emplace_back("HISTORY_SAMPLES","2304");tags.fields.emplace_back("HISTORY_SAVED_UTC","2025-01-01T00:00:00Z");
+        std::vector<uint8_t> frames(417*2),winner,loser;std::string error;
+        for(size_t at:{size_t(0),size_t(417)}){frames[at]=0xff;frames[at+1]=0xfb;frames[at+2]=0x90;}
+        assert(MakeOwnedMp3(frames.data(),frames.size(),tags,winner,error));
+        tags.fields.emplace_back("LYRICS","Only this podcast copy has lyrics");tags.fields.emplace_back("DATE","2025-04-06");
+        assert(MakeOwnedMp3(frames.data(),frames.size(),tags,loser,error));
+        for(bool flac:{false,true}) {
+            const auto library=root/(flac?L"FLAC winner":L"MP3 winner");
+            auto retained=winner;
+            if(flac) {
+                auto flac_tags=Identity('A');
+                for(auto& field:flac_tags.fields)if(field.first=="SPOTIFY_URI")field.second="spotify:episode:0000000000000000000001";
+                assert(TagFlac(recording_fixture::fixture(44100,16),flac_tags,retained,error));
+            }
+            const auto target=library/L"Podcasts"/L"Album"/(flac?L"Track.flac":L"Track.mp3");
+            const auto source=library/L"Old"/L"podcast.mp3",playlist=library/L"PlayLists"/L"Podcast.m3u8";
+            Write(target,retained);Write(source,loser);fs::create_directories(playlist.parent_path());
+            {std::ofstream out(playlist);out<<"#EXTM3U\n#FLOGGFY-URI:spotify:episode:0000000000000000000001\n..\\Old\\podcast.mp3\n";}
+            const auto original=ReadText(playlist);
+            reorganizer::Options options;options.root=library;reorganizer::Result result;std::wstring run_error;
+            assert(!reorganizer::Run(options,result,run_error)&&result.failed==1);
+            assert(result.consolidated==0&&Count(library,L".mp3")==size_t(flac?1:2));
+            assert(ReadText(source)==std::string(loser.begin(),loser.end()));
+            assert(ReadText(target)==std::string(retained.begin(),retained.end())&&ReadText(playlist)==original);
+        }
     } else if(name==L"metadata recovery") {
         for(bool moved:{false,true})for(const auto* phase:{L"reserved",L"metadata published",L"metadata acknowledged"}) {
             const auto library=root/(moved?L"moved":L"canonical")/phase;
@@ -281,7 +312,7 @@ int wmain(int argc,wchar_t** argv) {
         reorganizer::Result result;std::wstring error;reorganizer::Run(options,result,error);return 2;
     }
     if(argc==3){ReviewCase(base,argv[2]);return 0;}
-    for(const auto* name:{L"unowned metadata",L"metadata recovery",L"repeated metadata recovery",L"locked repair target",L"identical AAC and MP3",L"legacy identity recovery",L"foreign recovery target",L"reused filename",L"artwork consolidation",L"empty directories",L"interrupted playlist"})ReviewCase(base,name);
+    for(const auto* name:{L"unowned metadata",L"MP3 unique metadata",L"metadata recovery",L"repeated metadata recovery",L"locked repair target",L"identical AAC and MP3",L"legacy identity recovery",L"foreign recovery target",L"reused filename",L"artwork consolidation",L"empty directories",L"interrupted playlist"})ReviewCase(base,name);
     {
         const auto root=base/L"quality";Flac(Home(root),'A',16,"TEST1",true);
         Flac(root/L"Old"/L"high.flac",'A',24);

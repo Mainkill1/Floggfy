@@ -9,6 +9,7 @@ repairs playlist and Saved database paths after moving files. Copies that cannot
 be merged safely are kept. Conflicting song
 identities go under `Reorganizer Duplicates`. Long paths show their ending;
 small windows show a resize prompt. No separate DLL is needed.
+MP3 copies consolidate only when byte-identical; other MP3 copies stay intact.
 
 Copyright (C) 2026 Mainkill1. Floggfy uses the MIT License and is independent of
 Spotify. Based on [Soggfy](https://github.com/Rafiuth/Soggfy). SQLite is public
