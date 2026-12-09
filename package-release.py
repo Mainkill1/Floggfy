@@ -6,12 +6,16 @@ import shutil
 import tempfile
 import zipfile
 
+root = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser()
-parser.add_argument('--version', default=Path(__file__).with_name('VERSION').read_text(encoding='ascii').strip())
+parser.add_argument('--version', default=(root / 'VERSION').read_text(encoding='ascii').strip())
 version = parser.parse_args().version
 if not version or any(c not in '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-' for c in version):
     parser.error('version must contain only ASCII letters, digits, dots and hyphens')
-root = Path(__file__).resolve().parent
+reorganizer_version = (root / 'native/reorganizer/VERSION').read_text(encoding='ascii').strip()
+parts = reorganizer_version.split('.')
+if len(parts) != 2 or any(not part.isascii() or not part.isdecimal() or int(part) > 65535 for part in parts):
+    parser.error('native/reorganizer/VERSION must contain two dot-separated version numbers (0 to 65535)')
 out = root / 'dist'
 out.mkdir(exist_ok=True)
 vendor = root / 'native' / 'vendor'
@@ -49,11 +53,11 @@ payloads = {
     'SpotifyHistory.ini': (root / 'SpotifyHistory.ini').read_bytes(),
 }
 path = out / f'Floggfy-v{version}-Launcher-Windows-x64.zip'
-reorganizer_path = out / f'Floggfy-v{version}-Reorganizer-Windows-x64.zip'
+reorganizer_path = out / f'Floggfy-Reorganizer-v{reorganizer_version}-Windows-x64.zip'
 reorganizer_readme = (root / 'docs/releases/reorganizer-readme.md').read_text(encoding='utf-8')
 reorganizer_payloads = {
     'Floggfy-Reorganizer.exe': (root / 'build/Floggfy-Reorganizer.exe').read_bytes(),
-    'README.md': (reorganizer_readme.format(version=version).strip() + '\n\n' +
+    'README.md': (reorganizer_readme.format(version=reorganizer_version).strip() + '\n\n' +
                   '\n\n'.join(readme_sections[1:]) + '\n').encode('utf-8'),
 }
 
@@ -107,9 +111,10 @@ try:
 finally:
     if not keep_stage:
         shutil.rmtree(stage)
-for old_archive in out.glob('Floggfy-v*-Windows-x64.zip'):
-    if old_archive.name not in outputs:
-        old_archive.unlink()
+for pattern in ('Floggfy-v*-Windows-x64.zip', 'Floggfy-Reorganizer-v*-Windows-x64.zip'):
+    for old_archive in out.glob(pattern):
+        if old_archive.name not in outputs:
+            old_archive.unlink()
 print('Automatic: version.dll')
 print(f'Launcher: {path.name}')
 print(f'Reorganizer: {reorganizer_path.name}')

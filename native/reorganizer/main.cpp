@@ -1,4 +1,5 @@
 #include "console.h"
+#include "../../build/reorganizer/version_info.h"
 #include <windows.h>
 #include <shlobj.h>
 #include <iostream>
@@ -19,7 +20,8 @@ int wmain(int argc,wchar_t** argv) {
             options.layout=history::MusicLayout(number[0]-L'0');
         } else if(argument==L"--template"&&i+1<argc)options.path_template=argv[++i];
         else if(argument==L"--help") {
-            std::wcout<<L"Floggfy Reorganizer\nUsage: Floggfy-Reorganizer.exe \"music folder\" [--preview] [--layout 0-4] [--template \"...\"] [--numbered]\n"
+            std::wcout<<L"Floggfy Reorganizer " FLOGGFY_REORGANIZER_VERSION_W
+                L"\nUsage: Floggfy-Reorganizer.exe \"music folder\" [--preview] [--layout 0-4] [--template \"...\"] [--numbered]\n"
                 L"Run without arguments for the arrow-key menu, or add --interactive to prefill a folder.\n"
                 L"Layouts: 0 organized, 1 artist/album, 2 flat titles, 3 flat artist/title, 4 custom template.\n"
                 L"Matching copies retain the better complete recording. Different identifiers go to Reorganizer Duplicates.\n";
