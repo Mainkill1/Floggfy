@@ -40,7 +40,7 @@ int wmain(int argc,wchar_t** argv) {
         auto insert=sqlite::Prepare(db,(std::string("INSERT INTO ")+table+" VALUES('playlist',0,'song',?)").c_str());assert(insert);
         sqlite::Execution row(insert);assert(row.BindText(1,first.u8string())&&row.Step()==SQLITE_DONE);
     }
-    const std::vector<reorganizer::PathChange> changes{{first,second},{second,winner}};
+    const std::vector<reorganizer::PathChange> changes{{first,winner},{second,winner}};
     // A second connection permits writes but blocks commit. The old M3U8 and
     // catalog must both survive after the staged playlist was published.
     auto reader=sqlite::Open(catalog.u8string(),SQLITE_OPEN_READWRITE,"win32-longpath");assert(reader);
@@ -90,6 +90,6 @@ int wmain(int argc,wchar_t** argv) {
         Write(fs::path(missing.native()+L".reorganizer-empty-fixture.previous"),"#EXTM3U\n..\\A.flac\n");
         assert(reorganizer::RepairLinks(root,{},error,"empty-fixture")&&Read(missing)=="#EXTM3U\n..\\A.flac\n");
     }
-    std::wcout<<L"PASS: Unicode playlist repair, transitive collapse, Saved timestamps, DB paths and commit rollback\n";
+    std::wcout<<L"PASS: Unicode playlist repair, resolved aliases, Saved timestamps, DB paths and commit rollback\n";
     return 0;
 }

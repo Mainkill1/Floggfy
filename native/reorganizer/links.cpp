@@ -5,8 +5,10 @@
 #include "../tooling/text_encoding.h"
 #include "../tooling/windows_file_read.h"
 #include "../tooling/windows_file_write.h"
+#include "../media/spotify_uri.h"
 #include <shlobj.h>
 #include <map>
+#include <algorithm>
 #include <memory>
 #include <stdexcept>
 
@@ -23,6 +25,15 @@ struct PathLess {
 using Paths=std::map<fs::path,fs::path,PathLess>;
 struct Stamp {uint64_t bytes,written;};
 using Stamps=std::map<fs::path,Stamp,PathLess>;
+using Uris=std::map<fs::path,std::pair<std::string,bool>,PathLess>;
+void CheckUri(const Uris& identities,const fs::path& source,const std::string& expected) {
+    const auto actual=identities.find(source);
+    if(actual==identities.end())return;
+    if(actual->second.second&&(!history::ValidSpotifyMediaUri(expected)||actual->second.first!=expected))
+        throw std::runtime_error("legacy recording identity is unverifiable; manual recovery needed");
+    if(history::ValidSpotifyMediaUri(expected)&&actual->second.first!=expected)
+        throw std::runtime_error("recording identity disagrees with a saved reference");
+}
 fs::path Normal(fs::path path) {return path.lexically_normal();}
 void Require(bool ok) {if(!ok)throw std::runtime_error("could not repair library links");}
 bool Equal(const fs::path& a,const fs::path& b) {return !PathLess{}(a,b)&&!PathLess{}(b,a);}
@@ -95,7 +106,7 @@ public:
             if(displaced_)history::RenameWithoutReplacing(old_.value,path_.native());
         }catch(...){}
     }
-    bool Prepare(const Paths& changes) {
+    bool Prepare(const Paths& changes,const Uris& identities) {
         BY_HANDLE_FILE_INFORMATION info{};LARGE_INTEGER size{};
         Require(old_.value!=INVALID_HANDLE_VALUE&&GetFileInformationByHandle(old_.value,&info)&&
             !(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))&&
@@ -103,7 +114,7 @@ public:
         std::vector<uint8_t> bytes;Require(win32::ReadFileBytes(old_.value,size_t(size.QuadPart),bytes));
         const std::string input(bytes.begin(),bytes.end());
         Require(text_encoding::ValidUtf8(input,text_encoding::Ascii::NoNull));
-        std::string output;size_t offset=0;bool changed=false;
+        std::string output,uri;size_t offset=0;bool changed=false;
         const std::string marker="#FLOGGFY-REORGANIZER:";
         while(offset<input.size()) {
             const auto newline=input.find('\n',offset);
@@ -112,11 +123,16 @@ public:
             const auto value=input.substr(offset,value_end-offset);
             if(!journal_id_.empty()&&value==marker+journal_id_)return false;
             if(!journal_id_.empty()&&value.rfind(marker,0)==0){offset=newline==input.npos?input.size():newline+1;continue;}
+            if(value.rfind("#FLOGGFY-URI:",0)==0)uri=value.substr(13);
             auto replacement=value;
             if(!value.empty()&&value.front()!='#') {
                 const auto old=Normal(path_.parent_path()/fs::u8path(value));
                 const auto found=changes.find(old);
-                if(found!=changes.end())replacement=found->second.lexically_relative(path_.parent_path()).u8string();
+                if(found!=changes.end()) {
+                    CheckUri(identities,old,uri);
+                    replacement=found->second.lexically_relative(path_.parent_path()).u8string();
+                }
+                uri.clear();
                 changed|=replacement!=value;
             }
             output+=replacement;output.append(input,value_end,end-value_end);
@@ -148,7 +164,7 @@ bool HasTable(const sqlite::Connection& db,const char* table) {
     sqlite::Execution row(select);Require(row.BindText(1,table));const auto status=row.Step();
     Require(status==SQLITE_ROW||status==SQLITE_DONE);return status==SQLITE_ROW;
 }
-void UpdateCatalog(const sqlite::Connection& db,const fs::path& root,const Paths& changes,const Stamps& stamps) {
+void UpdateCatalog(const sqlite::Connection& db,const fs::path& root,const Paths& changes,const Stamps& stamps,const Uris& identities) {
     if(HasTable(db,"marked_files")) {
         struct Row {std::string old,path,uri,date;uint64_t bytes,written;};std::vector<Row> rows;
         auto select=sqlite::Prepare(db,"SELECT path,uri,saved_utc FROM marked_files");Require(bool(select));
@@ -156,12 +172,15 @@ void UpdateCatalog(const sqlite::Connection& db,const fs::path& root,const Paths
             while((status=query.Step())==SQLITE_ROW) {
                 const auto source=Normal(root/fs::u8path(query.Text(0)));const auto change=changes.find(source);
                 if(change==changes.end())continue;
+                CheckUri(identities,source,query.Text(1));
                 const auto& info=stamps.at(change->second);
                 rows.push_back({query.Text(0),change->second.lexically_relative(root).u8string(),query.Text(1),query.Text(2),
                     info.bytes,info.written});
             }
             Require(status==SQLITE_DONE);
         }
+        // Insert an existing canonical row first so aliases keep its Saved date.
+        std::stable_partition(rows.begin(),rows.end(),[&](const Row& row){return Equal(root/fs::u8path(row.old),root/fs::u8path(row.path));});
         auto erase=sqlite::Prepare(db,"DELETE FROM marked_files WHERE path=?");
         auto insert=sqlite::Prepare(db,"INSERT INTO marked_files(path,uri,saved_utc,bytes,write_time) VALUES(?,?,?,?,?) "
             "ON CONFLICT(path) DO UPDATE SET saved_utc=CASE WHEN marked_files.uri=excluded.uri THEN marked_files.saved_utc ELSE excluded.saved_utc END,"
@@ -173,11 +192,14 @@ void UpdateCatalog(const sqlite::Connection& db,const fs::path& root,const Paths
     for(const char* table:{"playlist_entries","playlist_export_entries"}) {
         if(!HasTable(db,table))continue;
         std::vector<std::pair<int64_t,std::string>> rows;
-        auto select=sqlite::Prepare(db,(std::string("SELECT rowid,local_path FROM ")+table).c_str());Require(bool(select));
+        auto select=sqlite::Prepare(db,(std::string("SELECT rowid,local_path,media_uri FROM ")+table).c_str());Require(bool(select));
         {sqlite::Execution row(select);int status;
             while((status=row.Step())==SQLITE_ROW) {
                 const auto change=changes.find(Normal(fs::u8path(row.Text(1))));
-                if(change!=changes.end())rows.emplace_back(row.Integer(0),change->second.u8string());
+                if(change!=changes.end()) {
+                    CheckUri(identities,change->first,row.Text(2));
+                    rows.emplace_back(row.Integer(0),change->second.u8string());
+                }
             }
             Require(status==SQLITE_DONE);
         }
@@ -193,16 +215,12 @@ bool RepairLinks(const fs::path& library,const std::vector<PathChange>& moved,st
     error.clear();sqlite::Connection db;bool transaction=false;
     std::vector<std::unique_ptr<PlaylistWrite>> playlists;
     try {
-        const auto root=Normal(library);Paths changes;
-        for(auto it=moved.rbegin();it!=moved.rend();++it) {
-            const auto from=Normal(it->from),to=Normal(it->to);
+        const auto root=Normal(library);Paths changes;Uris identities;
+        for(const auto& move:moved) {
+            const auto from=Normal(move.from),to=Normal(move.to);
             Require(from.is_absolute()&&to.is_absolute()&&Within(root,from)&&Within(root,to));
-            if(Equal(from,to))continue;
-            // Reverse order resolves only later operations, preserving filename reuse.
-            const auto later=changes.find(to);
-            changes[from]=later==changes.end()?to:later->second;
+            changes[from]=to;if(move.uri)identities[from]={*move.uri,move.require_identity};
         }
-        for(auto it=changes.begin();it!=changes.end();)if(Equal(it->first,it->second))it=changes.erase(it);else ++it;
         const auto directory=root/L"PlayLists";
         const auto attributes=win32::DirectoryAttributes(WindowsPath(directory.native()));
         const auto suffix=L".reorganizer-"+fs::u8path(journal_id).native()+L".previous";
@@ -231,18 +249,21 @@ bool RepairLinks(const fs::path& library,const std::vector<PathChange>& moved,st
             Require(FileExists(fs::path(name.substr(0,end)))&&FileExists(path)&&DeleteFileW(WindowsPath(name).c_str()));
         }
         if(changes.empty())return true;
-        Stamps stamps;
+        Stamps stamps;std::vector<std::unique_ptr<win32::Handle>> held;
         for(const auto& change:changes)if(!stamps.count(change.second)) {
-            WIN32_FILE_ATTRIBUTE_DATA info{};
-            Require(GetFileAttributesExW(WindowsPath(change.second.native()).c_str(),GetFileExInfoStandard,&info)&&
+            auto file=std::make_unique<win32::Handle>(CreateFileW(WindowsPath(change.second.native()).c_str(),GENERIC_READ,
+                FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+            BY_HANDLE_FILE_INFORMATION info{};
+            Require(file->value!=INVALID_HANDLE_VALUE&&GetFileInformationByHandle(file->value,&info)&&
                 !(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)));
             stamps.emplace(change.second,Stamp{(uint64_t(info.nFileSizeHigh)<<32)|info.nFileSizeLow,
                 (uint64_t(info.ftLastWriteTime.dwHighDateTime)<<32)|info.ftLastWriteTime.dwLowDateTime});
+            held.push_back(std::move(file));
         }
         if(attributes!=INVALID_FILE_ATTRIBUTES) {
             for(const auto& entry:fs::directory_iterator(directory))if(_wcsicmp(entry.path().extension().c_str(),L".m3u8")==0) {
                 auto write=std::make_unique<PlaylistWrite>(entry.path(),journal_id);
-                if(write->Prepare(changes))playlists.push_back(std::move(write));
+                if(write->Prepare(changes,identities))playlists.push_back(std::move(write));
             }
         }
         const auto catalog=CatalogPath(root);
@@ -256,7 +277,7 @@ bool RepairLinks(const fs::path& library,const std::vector<PathChange>& moved,st
                 sqlite::Execution row(select);const auto status=row.Step();Require(status==SQLITE_ROW||status==SQLITE_DONE);
                 applied=status==SQLITE_ROW&&row.Text(0)==journal_id;
             }
-            if(!applied)UpdateCatalog(db,root,changes,stamps);
+            if(!applied)UpdateCatalog(db,root,changes,stamps,identities);
             if(!journal_id.empty()) {
                 auto update=sqlite::Prepare(db,"INSERT OR REPLACE INTO reorganizer_repair VALUES(1,?)");Require(bool(update));
                 sqlite::Execution row(update);Require(row.BindText(1,journal_id)&&row.Step()==SQLITE_DONE);
@@ -273,8 +294,11 @@ bool RepairLinks(const fs::path& library,const std::vector<PathChange>& moved,st
         // old backups only after this attempt's database transaction commits.
         for(const auto& backup:backups)if(FileExists(backup))Require(DeleteFileW(WindowsPath(backup.native()).c_str())!=0);
         return true;
-    }catch(...) {
+    }catch(const std::exception& failure) {
         if(transaction)sqlite3_exec(db.get(),"ROLLBACK",nullptr,nullptr,nullptr);
+        if(std::string(failure.what()).find("legacy recording identity")!=std::string::npos) {
+            error=L"Legacy repair identity could not be verified. Manual recovery is needed; the repair journal and original references were retained.";return false;
+        }
         error=L"Could not repair playlist or Saved database paths. Close Spotify and any playlist editor, then retry. Displaced originals remain in .previous files if restoration was blocked.";
         return false;
     }

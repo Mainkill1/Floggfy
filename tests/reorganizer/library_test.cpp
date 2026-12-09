@@ -1,6 +1,9 @@
 #include "../../native/reorganizer/library.h"
 #include "../../native/media/existing_quality.h"
 #include "../../native/media/flac_history_core.h"
+#include "../../native/media/aac_stream.h"
+#include "../../native/media/mp3_stream.h"
+#include "../spac_fixture.h"
 #include "../recording_fixture.h"
 #include "../artwork_fixture.h"
 #include "../../native/tooling/sqlite.h"
@@ -58,8 +61,21 @@ static std::string ReadPlaylist(const fs::path& path) {
     auto text=ReadText(path);text.erase(std::remove(text.begin(),text.end(),'\r'),text.end());return text;
 }
 static std::wstring interrupt_phase;
+static fs::path probe_target;
+static unsigned lock_probes=0,metadata_acks=0;
+namespace history {
+void PublicationTestPhase(const wchar_t* phase,const std::wstring&) {
+    if(interrupt_phase==phase)ExitProcess(77);
+}
+}
 namespace reorganizer {
 void TestPhase(const wchar_t* phase,const fs::path&) {
+    if(!probe_target.empty()&&(std::wstring(phase)==L"playlist published"||std::wstring(phase)==L"catalog committed")) {
+        const auto file=CreateFileW(probe_target.c_str(),GENERIC_WRITE|DELETE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+            nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        assert(file==INVALID_HANDLE_VALUE&&GetLastError()==ERROR_SHARING_VIOLATION);++lock_probes;
+    }
+    if(std::wstring(phase)==L"metadata acknowledged"&&++metadata_acks==2&&interrupt_phase==L"second metadata acknowledged")ExitProcess(77);
     if(interrupt_phase==phase)ExitProcess(77);
 }
 }
@@ -74,7 +90,113 @@ static void InterruptRepair(const fs::path& root,const wchar_t* phase) {
 }
 static void ReviewCase(const fs::path& base,const std::wstring& name) {
     const auto root=base/name;
-    if(name==L"reused filename") {
+    if(name==L"unowned metadata") {
+        auto external=Identity('A');
+        external.fields.erase(std::remove_if(external.fields.begin(),external.fields.end(),[](const auto& field) {
+            return field.first=="SPOTIFY_URI"||field.first.rfind("HISTORY_",0)==0;
+        }),external.fields.end());
+        auto owned=Identity('A');owned.fields.emplace_back("HISTORY_SAVED_UTC","2025-01-01T00:00:00Z");
+        owned.fields.emplace_back("LYRICS","Only this copy has the user's lyrics");
+        std::vector<uint8_t> outside,saved;std::string tag_error;
+        assert(TagFlac(recording_fixture::fixture(44100,16),external,outside,tag_error));
+        assert(TagFlac(recording_fixture::fixture(44100,16),owned,saved,tag_error));
+        const auto source=root/L"Old"/L"saved.flac";Write(Home(root),outside);Write(source,saved);
+        RecordingFile check;assert(ReadRecording(Home(root).native(),check)&&check.complete&&!check.owned);
+        reorganizer::Options options;options.root=root;reorganizer::Result result;std::wstring error;
+        options.preview=true;assert(reorganizer::Run(options,result,error)&&result.preserved==1&&result.consolidated==0);
+        options.preview=false;assert(reorganizer::Run(options,result,error)&&result.preserved==1&&result.consolidated==0);
+        assert(Count(root,L".flac")==2&&ReadText(Home(root))==std::string(outside.begin(),outside.end()));
+        assert(ReadText(source)==std::string(saved.begin(),saved.end()));
+    } else if(name==L"metadata recovery") {
+        for(bool moved:{false,true})for(const auto* phase:{L"reserved",L"metadata published",L"metadata acknowledged"}) {
+            const auto library=root/(moved?L"moved":L"canonical")/phase;
+            if(moved)Flac(library/L"Old"/L"winner.flac",'A',24);
+            else Flac(library/L"Track.flac",'A',24);
+            Flac(library/L"Old"/L"loser.flac",'A',16,"TEST1",true);
+            const auto playlist=library/L"PlayLists"/L"List.m3u8";fs::create_directories(playlist.parent_path());
+            {std::ofstream out(playlist);out<<"#EXTM3U\n..\\Old\\loser.flac\n";}
+            InterruptRepair(library,phase);
+            reorganizer::Options options;options.root=library;options.layout=MusicLayout::Flat;
+            reorganizer::Result result;std::wstring error;
+            assert(reorganizer::Run(options,result,error));
+            assert(fs::exists(library/L"Track.flac")&&!fs::exists(library/L"Track.flac.previous"));
+            RecordingFile file;assert(ReadRecording((library/L"Track.flac").native(),file)&&file.complete);
+            assert(std::find(file.tags.fields.begin(),file.tags.fields.end(),std::make_pair(std::string("CUSTOM_NOTE"),std::string("keep this")))!=file.tags.fields.end());
+            assert(ReadPlaylist(playlist).find("..\\Track.flac")!=std::string::npos);
+        }
+    } else if(name==L"repeated metadata recovery") {
+        Flac(root/L"Track.flac",'A',24);
+        Flac(root/L"Old"/L"first.flac",'A',16,"TEST1",true);
+        auto tags=Identity('A');tags.fields.emplace_back("LYRICS","second merge");
+        std::vector<uint8_t> bytes;std::string tag_error;
+        assert(TagFlac(recording_fixture::fixture(44100,16),tags,bytes,tag_error));Write(root/L"Old"/L"second.flac",bytes);
+        const auto playlist=root/L"PlayLists"/L"List.m3u8";fs::create_directories(playlist.parent_path());
+        {std::ofstream out(playlist);out<<"#EXTM3U\n..\\Old\\first.flac\n..\\Old\\second.flac\n";}
+        InterruptRepair(root,L"second metadata acknowledged");
+        reorganizer::Options options;options.root=root;options.layout=MusicLayout::Flat;
+        reorganizer::Result result;std::wstring error;assert(reorganizer::Run(options,result,error));
+        assert(Count(root,L".flac")==1);
+        const auto text=ReadPlaylist(playlist);assert(text.find("..\\Track.flac\n..\\Track.flac")!=text.npos);
+        RecordingFile file;assert(ReadRecording((root/L"Track.flac").native(),file)&&file.complete);
+        for(const auto& field:{std::make_pair(std::string("CUSTOM_NOTE"),std::string("keep this")),
+                              std::make_pair(std::string("LYRICS"),std::string("second merge"))})
+            assert(std::find(file.tags.fields.begin(),file.tags.fields.end(),field)!=file.tags.fields.end());
+    } else if(name==L"locked repair target") {
+        Flac(root/L"Old"/L"source.flac",'A');
+        const auto playlist=root/L"PlayLists"/L"List.m3u8";fs::create_directories(playlist.parent_path());
+        {std::ofstream out(playlist);out<<"#EXTM3U\n..\\Old\\source.flac\n";}
+        probe_target=Home(root);lock_probes=0;
+        assert(Run(root).moved==1&&lock_probes==2);probe_target.clear();
+    } else if(name==L"identical AAC and MP3") {
+        auto tags=Identity('A');tags.cover=artwork_fixture::png();tags.mime="image/png";
+        for(auto& field:tags.fields)if(field.first=="HISTORY_CAPTURE")field.second="native compressed SpAC AAC packets";
+        AacInfo info;std::vector<std::vector<uint8_t>> packets;std::vector<uint8_t> aac,mp3;std::string error;
+        assert(ReadSpac(spac_fixture::stream(),info,packets,error)&&MakeAacM4a(info,packets,tags,aac,error));
+        std::vector<uint8_t> frames(417*2);for(size_t at:{size_t(0),size_t(417)}){frames[at]=0xff;frames[at+1]=0xfb;frames[at+2]=0x90;}
+        for(auto& field:tags.fields)if(field.first=="HISTORY_CAPTURE")field.second="native compressed MP3 input";
+        tags.fields.emplace_back("HISTORY_SAMPLES","2304");assert(MakeOwnedMp3(frames.data(),frames.size(),tags,mp3,error));
+        for(bool is_mp3:{false,true}) {
+            const auto library=root/(is_mp3?L"MP3":L"AAC");const auto extension=is_mp3?L".mp3":L".m4a";
+            const auto& bytes=is_mp3?mp3:aac;Write(Home(library,extension),bytes);
+            Write(library/L"Old"/(std::wstring(L"copy")+extension),bytes);
+            assert(Run(library,true).consolidated==1);
+            const auto result=Run(library);assert(result.consolidated==1&&result.failed==0&&Count(library,extension)==1);
+            assert(ReadText(Home(library,extension))==std::string(bytes.begin(),bytes.end()));
+        }
+    } else if(name==L"legacy identity recovery") {
+        for(bool conflict:{false,true}) {
+            const auto library=root/(conflict?L"conflict":L"no evidence");Flac(Home(library),'A');
+            const auto original=library/L"Old"/L"source.flac";
+            {std::ofstream journal(library/L"Floggfy-reorganizer.pending");journal<<std::quoted(original.u8string())<<' '<<std::quoted(Home(library).u8string())<<'\n';}
+            const auto playlist=library/L"PlayLists"/L"List.m3u8";fs::create_directories(playlist.parent_path());
+            {std::ofstream out(playlist);out<<"#EXTM3U\n";if(conflict)out<<"#FLOGGFY-URI:spotify:track:BBBBBBBBBBBBBBBBBBBBBB\n";out<<"..\\Old\\source.flac\n";}
+            const auto before=ReadText(playlist);reorganizer::Options options;options.root=library;
+            reorganizer::Result result;std::wstring error;
+            assert(!reorganizer::Run(options,result,error)&&error.find(L"Manual recovery")!=error.npos);
+            assert(ReadText(playlist)==before&&fs::exists(library/L"Floggfy-reorganizer.pending"));
+        }
+    } else if(name==L"foreign recovery target") {
+        for(bool inplace:{false,true}) {
+            const auto library=root/(inplace?L"inplace":L"replaced");
+            const auto old=library/L"Old"/L"source.flac",target=library/L"Track.flac";
+            Flac(old,'A');
+            const auto playlist=library/L"PlayLists"/L"List.m3u8";fs::create_directories(playlist.parent_path());
+            {std::ofstream out(playlist);out<<"#EXTM3U\n..\\Old\\source.flac\n";}
+            const auto database=library/L"Floggfy-marked.db";
+            {auto db=sqlite::Open(database.u8string(),SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE,"win32-longpath");assert(db);
+                assert(sqlite3_exec(db.get(),"CREATE TABLE marked_files(path TEXT PRIMARY KEY,uri TEXT,saved_utc TEXT,bytes INTEGER,write_time INTEGER);"
+                    "INSERT INTO marked_files VALUES('Old/source.flac','spotify:track:AAAAAAAAAAAAAAAAAAAAAA','2020',1,1);",nullptr,nullptr,nullptr)==SQLITE_OK);}
+            InterruptRepair(library,L"playlist published");
+            const auto before=ReadText(playlist);if(!inplace)assert(fs::remove(target));Flac(target,'B');
+            reorganizer::Options options;options.root=library;options.layout=MusicLayout::Flat;
+            reorganizer::Result result;std::wstring error;
+            assert(!reorganizer::Run(options,result,error)&&fs::exists(library/L"Floggfy-reorganizer.pending"));
+            assert(ReadText(playlist)==before);
+            auto db=sqlite::Open(database.u8string(),SQLITE_OPEN_READWRITE,"win32-longpath");assert(db);
+            auto select=sqlite::Prepare(db,"SELECT path FROM marked_files");assert(select);
+            sqlite::Execution row(select);assert(row.Step()==SQLITE_ROW&&row.Text(0)=="Old/source.flac");
+        }
+    } else if(name==L"reused filename") {
         Flac(root/L"Z.flac",'A',16,"TEST1",false,"A");
         Flac(root/L"Old"/L"other.flac",'B',16,"TEST2",false,"Z");
         fs::create_directories(root/L"PlayLists");const auto playlist=root/L"PlayLists"/L"List.m3u8";
@@ -159,7 +281,7 @@ int wmain(int argc,wchar_t** argv) {
         reorganizer::Result result;std::wstring error;reorganizer::Run(options,result,error);return 2;
     }
     if(argc==3){ReviewCase(base,argv[2]);return 0;}
-    for(const auto* name:{L"reused filename",L"artwork consolidation",L"empty directories",L"interrupted playlist"})ReviewCase(base,name);
+    for(const auto* name:{L"unowned metadata",L"metadata recovery",L"repeated metadata recovery",L"locked repair target",L"identical AAC and MP3",L"legacy identity recovery",L"foreign recovery target",L"reused filename",L"artwork consolidation",L"empty directories",L"interrupted playlist"})ReviewCase(base,name);
     {
         const auto root=base/L"quality";Flac(Home(root),'A',16,"TEST1",true);
         Flac(root/L"Old"/L"high.flac",'A',24);
@@ -208,7 +330,7 @@ int wmain(int argc,wchar_t** argv) {
                    <<std::quoted(intermediate.u8string())<<' '<<std::quoted(Home(root).u8string())<<'\n';}
         fs::create_directories(root/L"PlayLists");
         const auto playlist=root/L"PlayLists"/L"List.m3u8";
-        {std::ofstream file(playlist);file<<"#EXTM3U\n#FLOGGFY-PLAYLIST:spotify:playlist:AAAAAAAAAAAAAAAAAAAAAA\n..\\Old\\A.flac\n";}
+        {std::ofstream file(playlist);file<<"#EXTM3U\n#FLOGGFY-PLAYLIST:spotify:playlist:AAAAAAAAAAAAAAAAAAAAAA\n#FLOGGFY-URI:spotify:track:AAAAAAAAAAAAAAAAAAAAAA\n..\\Old\\A.flac\n";}
         assert(Run(root).scanned==1&&!fs::exists(root/L"Floggfy-reorganizer.pending"));
         std::ifstream file(playlist);std::string text{std::istreambuf_iterator<char>(file),{}};
         assert(text.find("..\\Music\\Artists\\Artist\\Album\\Track.flac")!=text.npos);

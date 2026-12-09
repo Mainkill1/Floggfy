@@ -210,9 +210,22 @@ MetadataUpdate FillRecordingMetadata(const std::vector<uint8_t>& source,const st
     const Catalog& catalog,std::vector<uint8_t>& output,std::string& error) {
     output.clear();error.clear();RecordingFile existing,candidate;
     if(!ReadMetadataSource(source,catalog,existing,error))return MetadataUpdate::Invalid;
-    if(!InspectRecording(candidate_bytes.data(),candidate_bytes.size(),candidate)||!candidate.complete) {
+    if(!InspectRecording(candidate_bytes.data(),candidate_bytes.size(),candidate)) {
         error="candidate recording is incomplete or invalid";return MetadataUpdate::Invalid;
     }
+    return FillRecordingMetadata(source,existing,candidate_bytes,candidate,catalog,output,error);
+}
+MetadataUpdate FillRecordingMetadata(const std::vector<uint8_t>& source,const RecordingFile& existing,
+    const std::vector<uint8_t>& candidate_bytes,const RecordingFile& candidate,
+    const Catalog& catalog,std::vector<uint8_t>& output,std::string& error) {
+    output.clear();error.clear();
+    if(!OwnedMatch(existing,catalog)) {
+        error="recording is not complete, owned and identity matched";return MetadataUpdate::Invalid;
+    }
+    if(!candidate.complete) {
+        error="candidate recording is incomplete or invalid";return MetadataUpdate::Invalid;
+    }
+    if(SameQuality(existing.quality,candidate.quality)&&source==candidate_bytes)return MetadataUpdate::Unchanged;
     const auto codec=existing.quality.codec;
     const auto unsupported=[&] {
         error="candidate artwork cannot be preserved in the retained recording";

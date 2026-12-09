@@ -2,6 +2,7 @@
 #include "links.h"
 #include "../tooling/windows_file_write.h"
 #include "../tooling/windows_file_read.h"
+#include "../tooling/fnv1a.h"
 #include "../media/existing_quality.h"
 #include "../media/file_publication.h"
 #include "../media/metadata_update_core.h"
@@ -57,9 +58,10 @@ struct Item {
     Catalog catalog;
     Quality quality;
     std::string isrc;
+    bool owned=false;
 };
 Item Describe(const fs::path& path,const RecordingFile& file,const Options& options) {
-    Item item;item.path=path;item.quality=file.quality;
+    Item item;item.path=path;item.quality=file.quality;item.owned=file.owned;
     auto& catalog=item.catalog;
     catalog.title=Wide(Field(file.tags,"TITLE"));catalog.album=Wide(Field(file.tags,"ALBUM"));
     auto artist=Field(file.tags,"ALBUMARTIST");if(artist.empty())artist=Field(file.tags,"ARTIST");
@@ -145,8 +147,11 @@ std::optional<FileId> Identity(const fs::path& path) {
     if(win32::PathMissing(GetLastError()))return {};
     throw std::runtime_error("cannot inspect pending recording move");
 }
+HANDLE OpenRecording(const fs::path& path,DWORD access=GENERIC_READ|DELETE);
+using Content=std::pair<uint64_t,uint64_t>;
+Content Fingerprint(const std::vector<uint8_t>& bytes) {return {bytes.size(),Fnv1a64(bytes.data(),bytes.size())};}
 class Journal {
-    struct Intent {PathChange path;FileId source{},target{};bool done=false,legacy=false;};
+    struct Intent {PathChange path;FileId source{},target{};Content before{},after{};bool done=false,legacy=false,rewrite=false,verified=false;};
     Handle file_;
     std::vector<Intent> entries_;
     std::string id_;
@@ -173,10 +178,17 @@ public:
                 id_=id;
             } else if(token=="done"||token=="cancel") {
                 if(entries_.empty()||entries_.back().done||entries_.back().legacy)throw std::runtime_error("invalid repair receipt");
-                if(token=="done")entries_.back().done=true;else entries_.pop_back();
+                if(token=="done") {
+                    auto& entry=entries_.back();entry.done=true;
+                    if(entry.rewrite&&!(row>>entry.target.first>>entry.target.second))throw std::runtime_error("incomplete metadata receipt");
+                }else entries_.pop_back();
             } else {
                 Intent entry;
-                if(token=="intent")row>>std::quoted(from)>>std::quoted(to)>>entry.source.first>>entry.source.second>>entry.target.first>>entry.target.second;
+                if(token=="intent"||token=="move"||token=="rewrite") {
+                    row>>std::quoted(from)>>std::quoted(to)>>entry.source.first>>entry.source.second>>entry.target.first>>entry.target.second;
+                    entry.verified=token!="intent";entry.rewrite=token=="rewrite";
+                    if(entry.verified)row>>entry.before.first>>entry.before.second>>entry.after.first>>entry.after.second;
+                }
                 else {from=token;row>>std::quoted(to);entry.legacy=true;}
                 if(!row)throw std::runtime_error("incomplete repair journal");
                 entry.path={Wide(from),Wide(to)};
@@ -197,32 +209,84 @@ public:
         }
     }
     bool Empty() const {return entries_.empty();}
-    void Record(const fs::path& from,const fs::path& to,HANDLE source,HANDLE target) {
-        Intent entry{{from,to},Identity(source),Identity(target)};
-        std::ostringstream row;row<<"intent "<<std::quoted(Utf8(from.native()))<<' '<<std::quoted(Utf8(to.native()))<<' '
-            <<entry.source.first<<' '<<entry.source.second<<' '<<entry.target.first<<' '<<entry.target.second<<'\n';
+    void Record(const fs::path& from,const fs::path& to,HANDLE source,HANDLE target,
+                const std::vector<uint8_t>& before,const std::vector<uint8_t>& after,bool rewrite=false) {
+        if(!entries_.empty()&&!entries_.back().done)throw std::runtime_error("unfinished recording operation");
+        Intent entry;entry.path={from,to};entry.source=Identity(source);entry.target=Identity(target);
+        entry.before=Fingerprint(before);entry.after=Fingerprint(after);entry.rewrite=rewrite;entry.verified=true;
+        std::ostringstream row;row<<(rewrite?"rewrite ":"move ")<<std::quoted(Utf8(from.native()))<<' '<<std::quoted(Utf8(to.native()))<<' '
+            <<entry.source.first<<' '<<entry.source.second<<' '<<entry.target.first<<' '<<entry.target.second<<' '
+            <<entry.before.first<<' '<<entry.before.second<<' '<<entry.after.first<<' '<<entry.after.second<<'\n';
         Append(row.str());entries_.push_back(entry);
     }
-    void Finish(bool changed) {
-        Append(changed?"done\n":"cancel\n");
-        if(changed)entries_.back().done=true;else entries_.pop_back();
+    void Finish(bool changed,HANDLE replacement=INVALID_HANDLE_VALUE) {
+        auto& entry=entries_.back();std::ostringstream row;row<<(changed?"done":"cancel");
+        if(changed&&entry.rewrite) {
+            entry.target=Identity(replacement);row<<' '<<entry.target.first<<' '<<entry.target.second;
+        }
+        row<<'\n';Append(row.str());if(changed)entry.done=true;else entries_.pop_back();
     }
     bool Complete(const fs::path& root,std::wstring& error) {
+        auto inspect=[](HANDLE file,Content expected) {
+            RecordingFile recording;std::vector<uint8_t> bytes;
+            return ReadLockedRecording(file,bytes,recording)&&recording.complete&&Fingerprint(bytes)==expected;
+        };
         if(!entries_.empty()&&!entries_.back().done&&!entries_.back().legacy) {
             const auto& entry=entries_.back();
-            if(Identity(entry.path.from)==entry.source)Finish(false);
+            if(entry.rewrite) {
+                Handle current{OpenRecording(entry.path.to)};
+                if(current.value==INVALID_HANDLE_VALUE&&win32::PathMissing(GetLastError())) {
+                    Handle previous{OpenRecording(entry.path.to.native()+L".previous")};
+                    if(previous.value==INVALID_HANDLE_VALUE||Identity(previous.value)!=entry.source||!inspect(previous.value,entry.before)||
+                       !RenameWithoutReplacing(previous.value,entry.path.to.native()))
+                        throw std::runtime_error("cannot verify interrupted metadata backup; repair journal retained");
+                    Finish(false);
+                }else if(current.value!=INVALID_HANDLE_VALUE&&Identity(current.value)==entry.source&&inspect(current.value,entry.before))Finish(false);
+                else if(current.value!=INVALID_HANDLE_VALUE&&inspect(current.value,entry.after))Finish(true,current.value);
+                else throw std::runtime_error("interrupted metadata identity changed; repair journal retained");
+            }else if(Identity(entry.path.from)==entry.source)Finish(false);
             else if(Identity(entry.path.to)==entry.target)Finish(true);
             else throw std::runtime_error("pending recording identity changed; repair journal retained");
         }
-        std::vector<PathChange> completed;
-        for(const auto& entry:entries_) {
-            if(entry.legacy) {
-                if(Identity(entry.path.from)) {
-                    if(Identity(entry.path.to))throw std::runtime_error("ambiguous legacy move; repair journal retained");
-                    continue;
-                }
-            } else if(!entry.done)continue;
-            completed.push_back(entry.path);
+        // Resolve object transitions backwards. File IDs distinguish reuse of a
+        // pathname; same-path metadata replacements link old and new objects.
+        struct Final {fs::path path;FileId id;Content content;bool verified;};
+        std::map<std::pair<std::wstring,FileId>,Final> endpoints;
+        struct Original {fs::path path;Final final;bool needs_identity;};
+        std::map<std::wstring,Original> originals;
+        for(auto it=entries_.rbegin();it!=entries_.rend();++it) {
+            const auto& entry=*it;
+            if(entry.legacy&&Identity(entry.path.from)) {
+                if(Identity(entry.path.to))throw std::runtime_error("ambiguous legacy move; repair journal retained");
+                continue;
+            }
+            if(!entry.legacy&&!entry.done)continue;
+            Final final{entry.path.to,entry.target,entry.after,entry.verified};
+            const auto later=endpoints.find({Key(entry.path.to),entry.legacy?FileId{}:entry.target});
+            if(later!=endpoints.end())final=later->second;
+            endpoints.insert_or_assign({Key(entry.path.from),entry.legacy?FileId{}:entry.source},final);
+            originals.insert_or_assign(Key(entry.path.from),Original{entry.path.from,final,!entry.verified});
+        }
+        struct Held {
+            Handle file;Content content;std::string uri;
+            explicit Held(const fs::path& path):file(OpenRecording(path,GENERIC_READ)) {
+                RecordingFile recording;std::vector<uint8_t> bytes;
+                if(file.value==INVALID_HANDLE_VALUE||!ReadLockedRecording(file.value,bytes,recording)||!recording.complete)
+                    throw std::runtime_error("cannot verify final recording; repair journal retained");
+                content=Fingerprint(bytes);Options options;options.root=path.parent_path();
+                uri=Describe(path,recording,options).catalog.spotify_uri;
+            }
+        };
+        std::vector<PathChange> completed;std::map<std::wstring,std::unique_ptr<Held>> held;
+        for(const auto& original:originals) {
+            const auto& from=original.second.path;const auto& final=original.second.final;
+            auto found=held.find(Key(final.path));
+            if(found==held.end())found=held.emplace(Key(final.path),std::make_unique<Held>(final.path)).first;
+            const auto& retained=*found->second;
+            if((final.id!=FileId{}&&Identity(retained.file.value)!=final.id)||
+               (final.verified&&retained.content!=final.content))
+                throw std::runtime_error("completed recording changed; repair journal retained");
+            completed.push_back({from,final.path,retained.uri,original.second.needs_identity});
         }
         if(!RepairLinks(root,completed,error,id_))return false;
         // Only prune ancestors actually emptied by a confirmed move or deletion.
@@ -233,7 +297,7 @@ public:
         return win32::DeleteOnClose(file_.value);
     }
 };
-HANDLE OpenRecording(const fs::path& path,DWORD access=GENERIC_READ|DELETE) {
+HANDLE OpenRecording(const fs::path& path,DWORD access) {
     const auto file=CreateFileW(WindowsPath(path.native()).c_str(),access,FILE_SHARE_READ,
         nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
     BY_HANDLE_FILE_INFORMATION information{};
@@ -246,13 +310,13 @@ HANDLE OpenRecording(const fs::path& path,DWORD access=GENERIC_READ|DELETE) {
 bool Move(Item& item,const fs::path& destination,Journal& journal) {
     if(Key(item.path)==Key(destination))return true;
     Handle source{OpenRecording(item.path)};
-    RecordingFile actual;
-    if(source.value==INVALID_HANDLE_VALUE||!ReadLockedRecording(source.value,actual)||!actual.complete||
+    RecordingFile actual;std::vector<uint8_t> bytes;
+    if(source.value==INVALID_HANDLE_VALUE||!ReadLockedRecording(source.value,bytes,actual)||!actual.complete||
        !SameQuality(actual.quality,item.quality))return false;
     Options options;options.root=destination.parent_path();
     if(!SameSong(item,Describe(item.path,actual,options)))return false;
     if(!EnsureDirectory(destination.parent_path().native()))return false;
-    journal.Record(item.path,destination,source.value,source.value);
+    journal.Record(item.path,destination,source.value,source.value,bytes,bytes);
     const bool moved=RenameWithoutReplacing(source.value,destination.native());
 #ifdef FLOGGFY_REORGANIZER_TEST
     if(moved)TestPhase(L"recording moved",destination);
@@ -271,21 +335,31 @@ bool Consolidate(Item& loser,Item& winner,Journal& journal) {
     const auto current=Describe(loser.path,old,options),retained=Describe(winner.path,kept,options);
     if(!SameSong(loser,current)||!SameSong(winner,retained)||!SameSong(current,retained)||
        (!SameQuality(kept.quality,old.quality)&&!HigherQuality(kept.quality,old.quality)))return false;
-    if(!kept.owned&&(old.has_artwork||!old.tags.cover.empty()||!old.picture_comments.empty()))return false;
+    // An external winner cannot accept our metadata. Only exact copies can
+    // be retired without losing fields such as URI, Saved date or lyrics.
+    if(!kept.owned&&target_bytes!=source_bytes)return false;
     Handle published;
-    if(kept.owned) {
+    if(kept.owned&&target_bytes!=source_bytes) {
         std::vector<uint8_t> merged;std::string error;
-        const auto result=FillRecordingMetadata(target_bytes,source_bytes,winner.catalog,merged,error);
+        const auto result=FillRecordingMetadata(target_bytes,kept,source_bytes,old,winner.catalog,merged,error);
         if(result==MetadataUpdate::Invalid)return false;
         if(result==MetadataUpdate::Updated) {
+            journal.Record(winner.path,winner.path,target.value,target.value,target_bytes,merged,true);
             if(PublishMetadataBytes(winner.path.native(),merged.data(),merged.size(),winner.catalog,target.value)!=FilePublication::Upgraded)return false;
+#ifdef FLOGGFY_REORGANIZER_TEST
+            TestPhase(L"metadata published",winner.path);
+#endif
             published.value=OpenRecording(winner.path,GENERIC_READ);
             RecordingFile checked;
             if(published.value==INVALID_HANDLE_VALUE||!ReadLockedRecording(published.value,checked)||!checked.complete||
                !SameQuality(checked.quality,kept.quality)||!SameSong(retained,Describe(winner.path,checked,options)))return false;
+            journal.Finish(true,published.value);target_bytes=std::move(merged);
+#ifdef FLOGGFY_REORGANIZER_TEST
+            TestPhase(L"metadata acknowledged",winner.path);
+#endif
         }
     }
-    journal.Record(loser.path,winner.path,source.value,published.value!=INVALID_HANDLE_VALUE?published.value:target.value);
+    journal.Record(loser.path,winner.path,source.value,published.value!=INVALID_HANDLE_VALUE?published.value:target.value,source_bytes,target_bytes);
     const bool removed=win32::DeleteOnClose(source.value);
     if(removed){CloseHandle(source.value);source.value=INVALID_HANDLE_VALUE;}
     journal.Finish(removed);return removed;
@@ -409,7 +483,10 @@ bool Run(const Options& input,Result& result,std::wstring& error) {
                         }
                         for(auto& item:items) {
                             if(&item==winner)continue;
-                            if(SameQuality(winner->quality,item.quality)||HigherQuality(winner->quality,item.quality)) {
+                            if(!winner->owned&&item.owned) {
+                                ++result.preserved;
+                                report(Phase::Processing,item.path,winner->path,L"Preserved metadata beside an external recording");
+                            }else if(SameQuality(winner->quality,item.quality)||HigherQuality(winner->quality,item.quality)) {
                                 if(!options.preview&&!Consolidate(item,*winner,*journal)){Failed(result,item.path,bool(options.progress));continue;}
                                 ++result.consolidated;
                                 report(Phase::Processing,item.path,winner->path,options.preview?L"Would consolidate lower-quality copy":L"Consolidated lower-quality copy");

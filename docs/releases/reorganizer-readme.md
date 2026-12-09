@@ -5,7 +5,8 @@ and layout with the arrow keys and Enter. Escape goes back or stops safely.
 Preview the changes, then close Spotify before choosing **Reorganize library**.
 
 The tool keeps the better complete recording when matching copies exist and
-repairs playlist and Saved database paths after moving files. Conflicting song
+repairs playlist and Saved database paths after moving files. Copies that cannot
+be merged safely are kept. Conflicting song
 identities go under `Reorganizer Duplicates`. Long paths show their ending;
 small windows show a resize prompt. No separate DLL is needed.
 

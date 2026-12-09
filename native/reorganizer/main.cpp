@@ -42,7 +42,7 @@ int wmain(int argc,wchar_t** argv) {
     const bool success=reorganizer::Run(options,result,error);
     std::wcout<<(options.preview?L"Preview":L"Finished")<<L": inspected="<<result.scanned<<L" moved="<<result.moved
         <<L" consolidated="<<result.consolidated<<L" identity_conflicts="<<result.conflicts
-        <<L" incomparable_quality="<<result.preserved<<L" failed="<<result.failed<<L'\n';
+        <<L" preserved="<<result.preserved<<L" failed="<<result.failed<<L'\n';
     if(!error.empty())std::wcerr<<error<<L'\n';
     if(SUCCEEDED(initialized))CoUninitialize();
     return success?0:1;

@@ -95,7 +95,8 @@ a run stops safely after the current operation and repairs completed moves.
 Resizing redraws the menu in place; windows smaller than 64 columns by 24 rows
 show a resize prompt. Path labels stay visible; long paths trim their start to show the destination.
 Matching recordings retain the better complete audio and merge supported missing
-metadata. Conflicting song identifiers go under `Reorganizer Duplicates`. Playlists and the configured Saved
+metadata. Copies that cannot be merged safely are retained. Conflicting song
+identifiers go under `Reorganizer Duplicates`. Playlists and the configured Saved
 database follow moved files. Unmatched recordings and stream dumps stay separate.
 
 Use `Floggfy-Reorganizer.exe "C:\Music" --preview` to inspect a proposed run.

@@ -340,7 +340,7 @@ int Process(Console& console,Options options) {
         rows.push_back({L"  Recordings processed          "+std::to_wstring(snapshot.completed)+L" / "+std::to_wstring(snapshot.total)});
         metric(options.preview?L"Moves proposed":L"Moved",snapshot.result.moved);
         metric(options.preview?L"Copies to consolidate":L"Copies consolidated",snapshot.result.consolidated);
-        metric(L"Conflicting identities",snapshot.result.conflicts);metric(L"Different quality kept",snapshot.result.preserved);metric(L"Failures",snapshot.result.failed);
+        metric(L"Conflicting identities",snapshot.result.conflicts);metric(L"Copies kept",snapshot.result.preserved);metric(L"Failures",snapshot.result.failed);
         rows.push_back({L""});rows.push_back({L"  Action: "+snapshot.action});rows.push_back({L"  From:   ",false,snapshot.source.native()});rows.push_back({L"  To:     ",false,snapshot.destination.native()});
         if(!snapshot.result.last_failed.empty())rows.push_back({L"  Last failed: ",false,snapshot.result.last_failed.native()});
         if(completed&&!error.empty())rows.push_back({L"  "+error});

@@ -7,7 +7,7 @@ mkdir -p build/reorganizer-tests
 build_windows_audio_objects build/reorganizer-tests
 x86_64-w64-mingw32-gcc -std=c11 -Os -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DQS=0 \
     -c native/vendor/sqlite/sqlite3.c -o build/reorganizer-tests/sqlite.o
-x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" -DFLOGGFY_REORGANIZER_TEST -municode -I native/vendor/libogg/include \
+x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" -DFLOGGFY_REORGANIZER_TEST -DFLOGGFY_PUBLICATION_TEST -municode -I native/vendor/libogg/include \
     tests/reorganizer/library_test.cpp native/reorganizer/library.cpp native/reorganizer/links.cpp \
     "${recording_sources[@]}" "${quality_sources[@]}" native/media/library_layout.cpp native/media/existing_quality.cpp \
     native/media/file_publication.cpp native/media/metadata_update_core.cpp build/reorganizer-tests/*.o \

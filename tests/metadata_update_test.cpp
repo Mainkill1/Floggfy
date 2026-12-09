@@ -1,7 +1,10 @@
 #include "../native/media/metadata_update_core.h"
+#include "../native/media/aac_stream.h"
 #include "../native/media/flac_history_core.h"
+#include "../native/media/mp3_stream.h"
 #include "recording_fixture.h"
 #include "artwork_fixture.h"
+#include "spac_fixture.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -255,6 +258,8 @@ void MergeRecordingArtwork() {
 
     std::vector<uint8_t> output,second;std::string error;
     assert(FillRecordingMetadata(winner,candidate,catalog,output,error)==MetadataUpdate::Updated);
+    assert(FillRecordingMetadata(winner,Inspect(winner),candidate,Inspect(candidate),catalog,second,error)==MetadataUpdate::Updated);
+    assert(output==second);
     Preserved(winner,output,true);
     std::vector<std::vector<uint8_t>> pictures;
     for(const auto& block:FlacBlocks(output))if(block.first==6)
@@ -276,6 +281,55 @@ void MergeRecordingArtwork() {
     Preserved(ogg_winner,second,false);
     assert(Inspect(second).picture_comments==merged.picture_comments);
     assert(FillRecordingMetadata(output,ogg_candidate,catalog,second,error)==MetadataUpdate::Unchanged && second.empty());
+}
+void IdenticalArtworkRecordings() {
+    Catalog catalog;catalog.spotify_uri="spotify:episode:0000000000000000000001";
+    Tags tags;tags.cover=artwork_fixture::png();tags.mime="image/png";
+    tags.fields={{"SPOTIFY_URI",catalog.spotify_uri},{"HISTORY_COMPLETE_LISTEN","1"},
+        {"HISTORY_CAPTURE","native compressed SpAC AAC packets"}};
+    AacInfo info;std::vector<std::vector<uint8_t>> packets;
+    std::vector<uint8_t> m4a,mp3,output;std::string error;
+    assert(ReadSpac(spac_fixture::stream(),info,packets,error));
+    assert(MakeAacM4a(info,packets,tags,m4a,error));
+
+    std::vector<uint8_t> frames(417*2);
+    for(size_t at:{size_t(0),size_t(417)}) {
+        frames[at]=0xff;frames[at+1]=0xfb;frames[at+2]=0x90;
+    }
+    Set(tags,"HISTORY_CAPTURE","native compressed MP3 input");
+    Set(tags,"HISTORY_SAMPLES","2304");
+    assert(MakeOwnedMp3(frames.data(),frames.size(),tags,mp3,error));
+
+    auto wrong=catalog;wrong.spotify_uri="spotify:episode:0000000000000000000002";
+    for(const auto* source:{&m4a,&mp3}) {
+        const auto inspected=Inspect(*source);
+        const auto copy=*source;
+        assert(inspected.has_artwork);
+        assert(FillRecordingMetadata(*source,copy,catalog,output,error)==MetadataUpdate::Unchanged && output.empty() && error.empty());
+        assert(FillRecordingMetadata(*source,inspected,copy,inspected,catalog,output,error)==MetadataUpdate::Unchanged && output.empty());
+        assert(FillRecordingMetadata(*source,inspected,copy,inspected,wrong,output,error)==MetadataUpdate::Invalid && output.empty());
+        auto partial=copy;partial.pop_back();
+        assert(FillRecordingMetadata(partial,partial,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
+        assert(FillRecordingMetadata(*source,partial,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
+    }
+    const auto inspected=Inspect(mp3);
+    auto partial=mp3;partial.pop_back();
+    RecordingFile incomplete;
+    assert(InspectRecording(partial.data(),partial.size(),incomplete) && !incomplete.complete);
+    assert(FillRecordingMetadata(partial,incomplete,partial,incomplete,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
+    assert(FillRecordingMetadata(mp3,inspected,partial,incomplete,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
+
+    Set(tags,"HISTORY_COMPLETE_LISTEN","0");
+    std::vector<uint8_t> external;RecordingFile unowned;
+    assert(MakeOwnedMp3(frames.data(),frames.size(),tags,external,error));
+    assert(InspectRecording(external.data(),external.size(),unowned) && unowned.complete && !unowned.owned);
+    assert(FillRecordingMetadata(external,external,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
+    assert(FillRecordingMetadata(external,unowned,external,unowned,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
+
+    Tags different_cover;different_cover.cover=artwork_fixture::png(true);different_cover.mime="image/png";
+    std::vector<uint8_t> different;
+    assert(TagAacM4a(m4a,different_cover,different,error) && different!=m4a && Inspect(different).has_artwork);
+    assert(FillRecordingMetadata(m4a,different,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
 }
 void CodecCases(bool flac) {
     Catalog catalog;catalog.title=L"Track";catalog.artist=L"Artist";catalog.album=L"Album";catalog.track=1;catalog.duration=1;catalog.spotify_uri="spotify:track:metadata";
@@ -354,8 +408,10 @@ void CodecCases(bool flac) {
 int main() {
     PreserveFlacPictureBlocks();
     MergeRecordingArtwork();
+    IdenticalArtworkRecordings();
     CodecCases(true);CodecCases(false);ArtworkUpgradeCase(true);ArtworkUpgradeCase(false);
     std::puts("PASS: owned complete FLAC/Ogg metadata fills preserve populated/custom/technical fields and all compressed audio; missing dates, genres, URI, lyrics and artwork fill safely");
     std::puts("PASS: shared Needs planner avoids marker-only/identical/repeated writes; validated front-cover resolution and trusted provenance upgrades never downgrade or remove booklets");
     std::puts("PASS: FLAC opaque blocks/padding/art and Ogg packets survive; synchronized lyrics/aliases and populated dates/years never downgrade; second pass is unchanged; partial/unowned/wrong recordings reject");
+    std::puts("PASS: identical M4A/MP3 artwork merges reuse validated recordings; distinct unsupported artwork is retained in its source");
 }
