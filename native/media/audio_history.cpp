@@ -829,10 +829,16 @@ struct Capture {
     std::string retention_reason;
     std::map<uint64_t,unsigned> matcher_reports;
     std::map<uint64_t,const char*> native_decisions;
+    struct NativeNotice {
+        uint64_t generation=0;
+        double duration=0;
+        const char* reason="unknown";
+        std::array<char,sizeof("spotify:episode:0000000000000000000000")> uri{};
+    } native_notice;
     MatcherSnapshot matcher_snapshot;
     MatcherSnapshotEmissionState matcher_emission;
     uint64_t matcher_signature=0,matcher_diagnostic_id=0;
-    bool queue_wait_reported=false;
+    bool queue_wait_reported=false,pending_notice_reported=false;
     CompressedBuffer data;
     bool UncommittedConstructionMemoryDenial() const {
         return construction_memory_denial&&!publication_committed&&!format_receipt.committed;
@@ -1019,7 +1025,8 @@ struct ReleaseAuditLease {
     }
 };
 static void EmitMatcherSnapshot(Capture&,MatcherReason) noexcept;
-static void TraceCaptureDisposition(const Capture&,const char*,const char*) noexcept;
+static void TraceCaptureDisposition(const Capture&,const char*,const char*,const char* queue="not-queued",
+                                    const char* release_reason=nullptr) noexcept;
 static bool UnboundOggSequenceGap(const Capture& capture) noexcept {
     return !capture.mp3&&!capture.aac&&!capture.lossless&&
         capture.bound_identity.empty()&&capture.stream.rejection==OggRejection::Sequence;
@@ -1067,7 +1074,7 @@ static void CheckBeforeRelease(Capture& capture,const char* reason,
         ownership::OwnershipReasonName(binding.reason),
         static_cast<unsigned long long>(capture.capture_token));
     DecisionLog(line);
-    TraceCaptureDisposition(capture,"released",result);
+    TraceCaptureDisposition(capture,"released",result,"not-queued",reason);
 }
 using Heard=RecordingMetadata;
 static double DeclaredCaptureDuration(const Capture& capture) {
@@ -1081,6 +1088,42 @@ static double DeclaredCaptureDuration(const Capture& capture) {
 }
 static bool DurationMismatch(double duration,double expected,unsigned tolerance_ms) {
     return std::fabs(duration-expected)>tolerance_ms/1000.0+1e-6;
+}
+static bool NoticeSourceComplete(const Capture& capture) noexcept {
+    return capture.final_validation==int(FinalCaptureValidation::Valid)||
+        (capture.mp3?capture.mp3_info.DeclaredComplete():capture.CompleteCoverage());
+}
+static void LogRecordingStatus(const Capture& capture,const char* state,const char* reason,const char* queue) noexcept {
+    if(!LoggingEnabled())return;
+    const auto& candidate=capture.native_notice;
+    const auto* associated=capture.association?&*capture.association:nullptr;
+    const auto* uri=associated&&ValidSpotifyMediaUri(associated->media.spotify_uri)?associated->media.spotify_uri.c_str():"unknown";
+    const auto expected=associated?associated->media.duration:candidate.duration;
+    const auto declared=DeclaredCaptureDuration(capture);
+    const auto duration=capture.mp3&&!declared?capture.mp3_scan.Duration():declared;
+    char source_ms[32]="unknown",expected_ms[32]="unknown";
+    if(duration>0)snprintf(source_ms,sizeof(source_ms),"%.3f",duration*1000);
+    if(expected>0)snprintf(expected_ms,sizeof(expected_ms),"%.3f",expected*1000);
+    const char* validation=capture.final_validation<0?"unevaluated":
+        capture.final_validation==int(FinalCaptureValidation::Valid)?"valid":
+        capture.final_validation==int(FinalCaptureValidation::Incomplete)?"incomplete":"invalid";
+    char line[700];
+    snprintf(line,sizeof(line),
+        "state=%s capture=%llu epoch=%u codec=%s bytes=%llu reader_complete=%d validation=%s validation_reason=%s source_ms=%s expected_ms=%s metadata=%llu association=%s uri=%s candidate_metadata=%llu candidate_uri=%s native_reason=%s queue=%s committed=%d reason=%s",
+        state,static_cast<unsigned long long>(capture.capture_token),capture.capture_epoch,
+        capture.mp3?"mp3":capture.lossless?"flac":capture.aac?"aac":"vorbis",
+        static_cast<unsigned long long>(capture.bytes),NoticeSourceComplete(capture),validation,
+        capture.final_validation<0?"unevaluated":capture.validation_reason,source_ms,expected_ms,
+        static_cast<unsigned long long>(associated?associated->generation:0),
+        associated?(capture.exact_identity?"native":"weak"):"none",uri,
+        static_cast<unsigned long long>(candidate.generation),candidate.uri[0]?candidate.uri.data():"unknown",
+        candidate.reason,queue,capture.publication_committed||capture.format_receipt.committed,reason);
+    try {LogEvent(LogKind::Notice,"recording",line);}catch(...) { /* Logging cannot change publication or release. */ }
+}
+static void ReportPendingRecording(Capture& capture,const char* reason) noexcept {
+    if(!LoggingEnabled()||capture.pending_notice_reported||capture.queue_wait_reported)return;
+    capture.pending_notice_reported=true;
+    LogRecordingStatus(capture,"pending",reason,"not-queued");
 }
 static const char* FlacReaderDetail(const char* reason) noexcept {
     if(!reason)return "reader reason unavailable";
@@ -1099,7 +1142,12 @@ static const char* FlacReaderDetail(const char* reason) noexcept {
     if(!std::strcmp(reason,"complete")||!std::strcmp(reason,"complete_recovered"))return "all declared source samples verified";
     return "source verification incomplete";
 }
-static void TraceCaptureDisposition(const Capture& capture,const char* event,const char* reason) noexcept {
+static void TraceCaptureDisposition(const Capture& capture,const char* event,const char* reason,
+                                    const char* queue,const char* release_reason) noexcept {
+    if(!std::strcmp(event,"released")&&capture.bytes&&
+       (capture.association||capture.native_notice.generation||NoticeSourceComplete(capture)))
+        LogRecordingStatus(capture,capture.publication_committed||capture.format_receipt.committed?"released":"discarded",
+            release_reason?release_reason:reason,queue);
     if(capture.lossless&&!capture.flac_source.complete&&!capture.bound_identity.empty()&&
        !std::strcmp(event,"released")) {
         char detail[640];snprintf(detail,sizeof(detail),
@@ -2107,22 +2155,25 @@ static DWORD WINAPI SaveWorker(LPVOID) {
             if(check)try {ProcessFilenameCheck(*check);}catch(...) {Log(LogKind::Diagnostic,"filename check deferred");}
             continue;
         }
+        if(result==Publication::Rejected)
+            LogRecordingStatus(capture,"rejected",memory_blocked?"publication-memory-release":"publication-rejected","save-worker");
+        if(result==Publication::Cancelled)LogRecordingStatus(capture,"discarded","publication-cancelled","save-worker");
         if(result==Publication::AlreadyPresent||result==Publication::Cancelled)recording_counters.skipped.fetch_add(1,std::memory_order_relaxed);
         else if(result==Publication::Saved)
             (job.unmatched?recording_counters.unmatched:recording_counters.saved).fetch_add(1,std::memory_order_relaxed);
         job.capture.reset();job.metadata_counter.Reset();publishing_reserved.fetch_sub(job.reserved);
     }
     while(auto retry=retries.PopDue(UINT64_MAX)) {
-        TraceCaptureDisposition(*retry->capture,"released","shutdown-pending-retry");
+        TraceCaptureDisposition(*retry->capture,"released","shutdown-pending-retry","retry-pending");
         publishing_reserved.fetch_sub(retry->reserved);
     }
     if(emergency_retry) {
-        TraceCaptureDisposition(*emergency_retry->capture,"released","shutdown-emergency-retry");
+        TraceCaptureDisposition(*emergency_retry->capture,"released","shutdown-emergency-retry","retry-pending");
         publishing_reserved.fetch_sub(emergency_retry->reserved);
     }
     SaveJob pending;
     while(saves.Pop(pending)) {
-        TraceCaptureDisposition(*pending.capture,"released","shutdown-pending-publication");
+        TraceCaptureDisposition(*pending.capture,"released","shutdown-pending-publication","queued");
         pending.capture.reset();pending.metadata_counter.Reset();publishing_reserved.fetch_sub(pending.reserved);
     }
     DrainReleaseAudits();
@@ -2498,7 +2549,14 @@ static uint64_t BindReadyCapture(CaptureBuffers& buffers,const Media& media,
     return buffers.ownership_tracker->Binding(candidate->capture_token).playback_token;
 }
 static void ReportNativeDecision(Capture& capture,const Media& media,uint64_t generation,
-                                 const ownership::DecoderOwnershipTracker& tracker,const char* reason) noexcept {
+                                 const ownership::DecoderOwnershipTracker& tracker,const char* reason,
+                                 bool candidate=false) noexcept {
+    if(candidate&&LoggingEnabled()&&capture.mp3&&capture.finished&&
+       generation>=capture.native_notice.generation&&ValidSpotifyMediaUri(media.spotify_uri)) {
+        auto& notice=capture.native_notice;
+        notice.generation=generation;notice.duration=media.duration;notice.reason=reason;
+        std::memcpy(notice.uri.data(),media.spotify_uri.c_str(),media.spotify_uri.size()+1);
+    }
     if(!DebugLoggingEnabled()&&!stream_dump::Enabled())return;
     try {
         auto& prior=capture.native_decisions[generation];
@@ -2527,7 +2585,17 @@ static uint64_t BindDirectReadyCapture(
     const auto* record=buffers.history.Find(generation);
     Capture* candidate=nullptr;bool multiple=false;
     const auto inspect=[&](Capture& capture) {
-        const auto report=[&](const char* reason){ReportNativeDecision(capture,media,generation,*buffers.ownership_tracker,reason);};
+        const auto report=[&](const char* reason) {
+            // Traversing historical metadata is not itself evidence that it
+            // belongs to this capture. Store one relevant native observation.
+            const bool relevant=LoggingEnabled()&&capture.mp3&&capture.finished&&capture.decoder_owner&&
+                record&&record->started&&std::any_of(matches.begin(),matches.begin()+match_count,[&](const auto& match) {
+                    return match.metadata_generation==generation&&match.role==playback_identity::SnapshotRole::PlayerPlaybackId&&
+                        match.decoder==capture.decoder_owner&&match.epoch==capture.capture_epoch&&match.observed_at>0&&
+                        match.ObservedDuring(capture.born,capture.identity_closed_at);
+                });
+            ReportNativeDecision(capture,media,generation,*buffers.ownership_tracker,reason,relevant);
+        };
         if(capture.ambiguous){report("reader-marked-ambiguous");return;}
         const bool complete_mp3=capture.mp3_source_staged&&capture.mp3_info.DeclaredComplete()&&
             std::fabs(capture.Duration()-media.duration)<=mp3_duration_tolerance;
@@ -2598,7 +2666,8 @@ static uint64_t BindDirectReadyCapture(
     };
     buffers.ForEachCapture(inspect);
     if(!candidate||multiple) {
-        if(multiple)ReportNativeDecision(*candidate,media,generation,*buffers.ownership_tracker,"multiple-native-candidates");
+        if(multiple)ReportNativeDecision(*candidate,media,generation,*buffers.ownership_tracker,
+            "multiple-native-candidates",record&&record->started);
         return 0;
     }
     const bool already_bound=candidate->exact_identity&&candidate->listen_generation==generation;
@@ -2608,12 +2677,12 @@ static uint64_t BindDirectReadyCapture(
         media.playback_instance,media.spotify_uri,generation,observed,
         (candidate->lossless&&candidate->flac_source.complete)||rewind_predecessor,&rejection_reason,rewind_predecessor)) {
         ReportNativeDecision(*candidate,media,generation,*buffers.ownership_tracker,
-            rejection_reason?rejection_reason:"exact-bind-rejected");return 0;
+            rejection_reason?rejection_reason:"exact-bind-rejected",record&&record->started);return 0;
     }
     candidate->listen_generation=generation;
     candidate->exact_identity=true;
     if(rewind_predecessor||candidate->mp3_ready_boundary_at)candidate->mp3_source_staged=false;
-    ReportNativeDecision(*candidate,media,generation,*buffers.ownership_tracker,"bound-native-id");
+    ReportNativeDecision(*candidate,media,generation,*buffers.ownership_tracker,"bound-native-id",record&&record->started);
     const auto binding=buffers.ownership_tracker->Binding(candidate->capture_token);
     if(!already_bound&&(DebugLoggingEnabled()||stream_dump::Enabled())) {
         char line[220];snprintf(line,sizeof(line),
@@ -2666,7 +2735,7 @@ static void BeginCaptureOwnership(Capture& capture,CaptureBuffers& buffers,
     capture.inherited_native_generations.clear();
     capture.listen_generation=0;capture.mp3_bound_duration=0;capture.mp3_source_closed=false;
     capture.matcher_reports.clear();capture.native_decisions.clear();capture.bound_identity.clear();capture.retention_reason.clear();
-    capture.queue_wait_reported=false;
+    capture.native_notice={};capture.queue_wait_reported=capture.pending_notice_reported=false;
     capture.retention_start=std::max(uint64_t(1),buffers.history.Starts());
     GetSystemTime(&capture.started_utc);
     capture.capture_epoch=epoch;
@@ -3930,10 +3999,17 @@ static bool QueueRecording(std::unique_ptr<Capture>& capture,unsigned epoch,bool
     const auto capture_id=capture->capture_token;
     const auto capture_epoch=capture->capture_epoch;
     const bool matched=!unmatched&&capture->association.has_value();
+    const bool report_queued=LoggingEnabled()&&(capture->pending_notice_reported||capture->queue_wait_reported);
     if(history&&metadata_generation)job.metadata_counter=history->TakePending(metadata_generation);
     capture->publication_reserved=job.reserved;
     job.capture=std::move(capture);publishing_reserved.fetch_add(job.reserved);
     if(saves.Push(std::move(job))){
+        if(report_queued) {
+            char line[200];snprintf(line,sizeof(line),"state=queued capture=%llu epoch=%u metadata=%llu queue=%s",
+                static_cast<unsigned long long>(capture_id),capture_epoch,static_cast<unsigned long long>(metadata_generation),
+                unmatched?"unmatched":"named");
+            try {LogEvent(LogKind::Notice,"recording",line);}catch(...) { /* The queue already owns the recording. */ }
+        }
         if(DebugLoggingEnabled()||stream_dump::Enabled()) {
             char line[220];snprintf(line,sizeof(line),
                 "capture_disposition capture=%llu epoch=%u metadata=%llu event=queued reason=%s",
@@ -3947,6 +4023,7 @@ static bool QueueRecording(std::unique_ptr<Capture>& capture,unsigned epoch,bool
     }
     publishing_reserved.fetch_sub(job.reserved);capture=std::move(job.capture);capture->publication_reserved=0;
     if(!capture->queue_wait_reported) {
+        LogRecordingStatus(*capture,"pending","publication-queue-full","full");
         TraceCaptureDisposition(*capture,"retained","publication-queue-full");capture->queue_wait_reported=true;
     }
     if(history)history->ReturnPending(metadata_generation,std::move(job.metadata_counter));
@@ -4027,6 +4104,9 @@ static void ScheduleStreamPublications(CaptureBuffers& buffers,unsigned epoch,do
             if(QueueRecording(*item,epoch,false,{},&buffers.history)){item=buffers.ready.erase(item);continue;}
         } else if(expired(capture.retention_start)&&retire_capture(*item,false)) {
             item=buffers.ready.erase(item);continue;
+        } else if(capture.mp3&&NoticeSourceComplete(capture)&&(capture.association||capture.native_notice.generation)) {
+            ReportPendingRecording(capture,capture.ambiguous?"ownership-ambiguous":capture.mp3_source_staged?"source-staged":
+                capture.association?"publication-eligibility-unconfirmed":"awaiting-verified-metadata");
         }
         ++item;
     }
@@ -4038,6 +4118,12 @@ static void ScheduleStreamPublications(CaptureBuffers& buffers,unsigned epoch,do
         }
     };
     retire(buffers.active);retire(buffers.ogg_active);
+    if(const auto* current=buffers.history.Current();LoggingEnabled()&&current&&current->started)for(auto& item:buffers.active) {
+        auto& capture=*item.second;
+        if(capture.mp3&&capture.exact_identity&&capture.association&&capture.bytes&&
+           capture.association->generation!=current->metadata.generation&&current->start_number>capture.retention_start)
+            ReportPendingRecording(capture,"source-end-unconfirmed");
+    }
     for(const auto& record:buffers.history.Records())
         if(expired(record.start_number)) {
             if(DebugLoggingEnabled()||stream_dump::Enabled()) {

@@ -357,9 +357,17 @@ All diagnostic settings are INI only and require restarting Spotify.
 | Value | Level | Information Recorded |
 |---|---|---|
 | `0` | Disabled | Logging disabled |
-| `1` | Standard | Completed outcomes, warnings and failures |
+| `1` | Standard | Save outcomes, blocked recordings, discards, warnings and failures |
 | `2` | Activity | Standard logging plus recording lifecycle and operational activity |
 | `4` | Diagnostics | Detailed matching, capture, hook and worker diagnostics |
+
+At level 1, `recording state=pending` identifies retained audio waiting for matching,
+a verified source end or space in the save queue. The bytes remain available
+for retry.
+`recording state=discarded` and `recording state=rejected` report terminal outcomes.
+These records include capture IDs, byte counts, known completion and validation
+state, matching reasons, durations and queue status. Unverified metadata is
+explicitly labeled as a candidate.
 
 Standard logs trim old complete lines when another write would exceed the cap.
 The telemetry log keeps its existing entries and stops accepting new entries

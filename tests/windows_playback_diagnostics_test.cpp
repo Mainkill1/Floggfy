@@ -2132,11 +2132,14 @@ void CaptureRemovalAccounting() {
 }
 // Replay separate decoder contexts through the real byte reader and publication
 // scheduler. These MP3s have no Xing/VBRI length or decoder-reuse boundary.
-void Mp3SeparateDecoderCompletion() {
+void Mp3SeparateDecoderCompletion(int notice_level=-1) {
     const auto prior=history::settings;
+    const auto old_level=history::LogLevel();
+    if(notice_level>=0)InterlockedExchange(&history::log_level_value,notice_level);
     history::settings.downloads=history::settings.podcasts=true;
     history::settings.capture_epoch=0;
     for(unsigned scenario=0;scenario<8;++scenario) {
+        if(notice_level>=0&&scenario!=5)continue;
         CaptureBuffers buffers;Media current;diagnostic_lines.clear();
         const auto bytes=PodcastFrames(383);const double duration=383.*1152/44100;
         const auto feed=[&](uintptr_t context,const std::vector<uint8_t>& source,double time) {
@@ -2152,7 +2155,9 @@ void Mp3SeparateDecoderCompletion() {
         if(scenario==2||scenario==7)source.pop_back(); // Partial last frame.
         if(scenario==3)source[10+417*10]=0; // Corrupt interior frame.
         feed(0x8000,source,100);
-        const auto generation=ObserveRecordingMetadata(RecordingMedia("podcast-first",scenario==1?100:duration),buffers,current,100.1);
+        auto episode=RecordingMedia("podcast-first",scenario==1?100:duration);
+        if(notice_level>=0)episode.spotify_uri="spotify:episode:0000000000000000000001";
+        const auto generation=ObserveRecordingMetadata(episode,buffers,current,100.1);
         auto& old=*buffers.active.at(0x8000);
         old.association=buffers.history.Find(generation)->metadata;
         old.exact_identity=scenario!=4;old.mp3_bound_duration=old.association->media.duration;
@@ -2175,12 +2180,21 @@ void Mp3SeparateDecoderCompletion() {
             ScheduleStreamPublications(buffers,0,1003);saved=saves.Pop(job);
         }
         assert(saved==(scenario==0||scenario==7)&&"complete MP3 must close when another proven decoder takes over; partial or uncertain sources must stay buffered");
+        if(notice_level>=0) {
+            ScheduleStreamPublications(buffers,0,1003);
+            const auto notices=std::count_if(diagnostic_lines.begin(),diagnostic_lines.end(),[](const auto& line) {
+                return line.find("reason=source-end-unconfirmed")!=line.npos;
+            });
+            assert(notices==1&&Contains("association=native")&&Contains("reader_complete=0 validation=unevaluated")&&
+                Contains("uri=spotify:episode:0000000000000000000001")&&!saves.Pop(job));
+        }
         if(saved) {
             assert(job.capture->association->generation==generation&&job.capture->data.size()==bytes.size());
             assert(ValidateFinalCapture(*job.capture)==FinalCaptureValidation::Valid);
             const auto reserved=job.reserved;job.capture.reset();publishing_reserved.fetch_sub(reserved);
         }
     }
+    InterlockedExchange(&history::log_level_value,LONG(old_level));
     history::settings=prior;
     std::puts("PASS: MP3 separate decoder completion, pauses, prefetch, partial/corrupt input and uncertain identity");
 }
@@ -2211,11 +2225,40 @@ void AssertPublishedMp3Rewind(SaveJob& job,const std::vector<uint8_t>& source) {
     job.reserved=job.capture->publication_reserved;
     history::settings=prior;std::filesystem::remove_all(root);
 }
+void AssertPendingPodcastNotice(CaptureBuffers& buffers,Media& current,uint64_t generation,double now,bool candidate) {
+    const auto& capture=*buffers.ready.back();
+    const auto id="capture="+std::to_string(capture.capture_token)+" ";
+    const auto state_count=[&](const char* state) {
+        return std::count_if(diagnostic_lines.begin(),diagnostic_lines.end(),[&](const auto& line) {
+            return line.rfind(std::string("state=")+state+" ",0)==0&&line.find(id)!=line.npos;
+        });
+    };
+    const auto failures=failure_events;
+    ScheduleStreamPublications(buffers,0,now+.01);
+    ScheduleStreamPublications(buffers,0,now+.02);
+    assert(state_count("pending")==int(candidate&&LoggingEnabled()));
+    assert(state_count("discarded")==0&&failure_events==failures);
+    if(candidate&&LoggingEnabled()) {
+        assert(Contains("association=none")&&Contains("candidate_uri=spotify:episode:0000000000000000000001"));
+        assert(Contains(("candidate_metadata="+std::to_string(generation)+" ").c_str())&&Contains("native_reason=source-staged"));
+        assert(Contains("bytes=50050")&&Contains("queue=not-queued")&&Contains("source_ms=3134")&&Contains("expected_ms=3108"));
+    }
+    if(!candidate){assert(diagnostic_lines.empty());return;}
+
+    const auto prior=history::settings;
+    history::settings.matcher_max_queue=1;history::settings.save_unmatched=false;
+    ObserveRecordingMetadata(RecordingMedia("expiring-episode"),buffers,current,now+.1);
+    ScheduleStreamPublications(buffers,0,now+.1);
+    assert(buffers.ready.empty()&&state_count("discarded")==int(LoggingEnabled())&&failure_events==failures);
+    if(LoggingEnabled())assert(Contains("reason=save-unmatched-disabled"));
+    else assert(diagnostic_lines.empty());
+    history::settings=prior;
+}
 enum class Mp3RewindCase { ReadyFirst,HeaderFirst,OneCallback,NoRewind,StaleRewind,EarlyPrefetch,
                            NoDecodedReplay,WrongDuration,Partial,Corrupt };
-void Mp3RewindClaim(Mp3RewindCase scenario) {
+void Mp3RewindClaim(Mp3RewindCase scenario,int notice_level=-1) {
     const auto old_sink=decoded_sink_target;
-    const auto old_level=InterlockedExchange(&history::log_level_value,4);
+    const auto old_level=InterlockedExchange(&history::log_level_value,notice_level<0?4:notice_level);
     const auto old_reserved=capture_reserved.load();
     diagnostic_lines.clear();
     decoded_sink_target=reinterpret_cast<void*>(0x1000);
@@ -2293,6 +2336,7 @@ void Mp3RewindClaim(Mp3RewindCase scenario) {
         job.capture.reset();job.metadata_counter.Reset();publishing_reserved.fetch_sub(job.reserved);
         ScheduleStreamPublications(buffers,0,slot.time);assert(!saves.Pop(job));
     }
+    if(notice_level>=0&&!expect_save)AssertPendingPodcastNotice(buffers,current,generation,slot.time,true);
     decoded_sink_target=old_sink;InterlockedExchange(&history::log_level_value,old_level);
     capture_reserved.store(old_reserved);
 }
@@ -2305,8 +2349,10 @@ void RestartedMp3KeepsMetadataClaim() {
 }
 enum class Mp3ReturnCase { Early, Late, FirstIdentity, Uncertain, WrongGeneration, WrongEpoch,
                            WrongId, StaleMatch, WrongDuration, NoOutput, LostInput, MultipleReady, NoExactId };
-void Mp3ReturnAfterPrefetch(Mp3ReturnCase scenario) {
+void Mp3ReturnAfterPrefetch(Mp3ReturnCase scenario,int notice_level=-1) {
     const bool boundary_late=scenario!=Mp3ReturnCase::Early;
+    const auto old_level=history::LogLevel();
+    if(notice_level>=0)InterlockedExchange(&history::log_level_value,notice_level);
     const auto old_sink=decoded_sink_target;
     const auto old_reserved=capture_reserved.load();
     const auto old_pump=playback_identity_available.load();
@@ -2400,7 +2446,33 @@ void Mp3ReturnAfterPrefetch(Mp3ReturnCase scenario) {
         if(scenario==Mp3ReturnCase::Late)AssertPublishedMp3Rewind(job,full);
         job.capture.reset();job.metadata_counter.Reset();publishing_reserved.fetch_sub(job.reserved);
     }
+    if(notice_level>=0&&!expect_save)
+        AssertPendingPodcastNotice(buffers,current,generation,slot.time,scenario!=Mp3ReturnCase::NoExactId);
+    InterlockedExchange(&history::log_level_value,LONG(old_level));
     decoded_sink_target=old_sink;capture_reserved.store(old_reserved);playback_identity_available=old_pump;
+}
+void SaveQueueNoticesAtDefaultLevel() {
+    const auto old_level=InterlockedExchange(&history::log_level_value,1);
+    diagnostic_lines.clear();
+    auto capture=CompleteOggCapture(100,101);capture->capture_token=17;
+    SaveJob job;assert(saves.Push(SaveJob{})&&saves.Push(SaveJob{}));
+    assert(!QueueRecording(capture,0,false)&&!QueueRecording(capture,0,false));
+    assert(diagnostic_lines.size()==1&&Contains("state=pending capture=17")&&Contains("queue=full"));
+    assert(saves.Pop(job)&&saves.Pop(job)&&QueueRecording(capture,0,false));
+    assert(diagnostic_lines.size()==2&&Contains("state=queued capture=17")&&saves.Pop(job));
+    job.capture.reset();publishing_reserved.fetch_sub(job.reserved);
+    InterlockedExchange(&history::log_level_value,old_level);
+}
+void DefaultRecordingNotices() {
+    SaveQueueNoticesAtDefaultLevel();
+    Mp3SeparateDecoderCompletion(1);
+    Mp3RewindClaim(Mp3RewindCase::NoRewind,1);
+    Mp3ReturnAfterPrefetch(Mp3ReturnCase::WrongId,1);
+    Mp3ReturnAfterPrefetch(Mp3ReturnCase::NoExactId,1);
+    Mp3RewindClaim(Mp3RewindCase::NoRewind,0);
+    Mp3RewindClaim(Mp3RewindCase::ReadyFirst,1);
+    Mp3ReturnAfterPrefetch(Mp3ReturnCase::Late,1);
+    std::puts("PASS: default recording notices explain unresolved podcast sources and actual retirement without changing saves");
 }
 void Mp3ReturnWithNewInstance() {
     for(const auto scenario:{Mp3ReturnCase::Early,Mp3ReturnCase::Late,Mp3ReturnCase::FirstIdentity,
@@ -2720,8 +2792,10 @@ void ReleaseAuditTestPhase() {
 }
 namespace history {
 std::uint64_t MetadataRevision(){return 0;}
-void CaptureLogEvent(LogKind kind,const char*,const std::string& message){
-    if(!LoggingEnabled()||(kind==LogKind::Diagnostic&&!DebugLoggingEnabled()))return;
+void CaptureLogEvent(LogKind kind,const char* event,const std::string& message){
+    if(!LoggingEnabled()||(kind==LogKind::Activity&&LogLevel()<2)||
+       (kind==LogKind::Diagnostic&&!DebugLoggingEnabled()))return;
+    if(!std::strcmp(event,"recording"))assert(kind==LogKind::Notice);
     diagnostic_lines.push_back(message);if(kind==LogKind::Failure)++failure_events;
 }
 bool ReadCurrentItemMedia(Media&){return false;}
@@ -2752,6 +2826,7 @@ int wmain(int argc,wchar_t** argv) {
     if(argc==2&&!wcscmp(argv[1],L"--mp3-separate-decoder")){Mp3SeparateDecoderCompletion();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--mp3-restart-metadata")){RestartedMp3KeepsMetadataClaim();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--mp3-return")){Mp3ReturnWithNewInstance();return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--recording-notices")){DefaultRecordingNotices();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--review-mp3-prefix")){Mp3BoundaryDoesNotProveCompleteness();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--flac-memory-padding")){PaddedFlacFitsNamedSaveBudget();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--aac-extraction-limit")){AacConstructionLimitReleasesRecording(true);return 0;}
@@ -2786,7 +2861,7 @@ int wmain(int argc,wchar_t** argv) {
     FlacMemoryRetryCanContinueAfterIoFailure();CommittedFlacReceiptsSurviveMemoryDenial();
     puts("PASS: FLAC publication recovers from oversized and competing memory requests, preserving I/O retries and committed receipts");
     FlacInputCompletesWithoutDecodedCallbacks();FlacRepeatedInputCompletesWithoutDecodedCallbacks();CompletedSourceQueueLossCannotRelabel();NativeIdentityUsesRecordingLifetime();CalibratedPlaybackBoundarySurvivesIdentityLock();CompletedRecordingFallsBackWithoutNativeIdentity();PrefetchCannotSupplyCurrentIdentity();MatcherToleranceAndLogs();RetirementCannotManufactureMatch();RetiredMetadataCannotManufactureMatch();MatcherCandidateInventory();LateDurationContradictionStaysRejected();ReleaseAuditHonorsBudget();
-    CaptureJournalRoundTrip();RestartedFlacKeepsMetadataClaim();RestartedMp3KeepsMetadataClaim();Mp3ReturnWithNewInstance();
+    CaptureJournalRoundTrip();RestartedFlacKeepsMetadataClaim();RestartedMp3KeepsMetadataClaim();Mp3ReturnWithNewInstance();DefaultRecordingNotices();
     Mp3SeparateDecoderCompletion();Mp3BoundaryDoesNotProveCompleteness();IndependentSaveProgress();
     ReleaseAuditOwnership();CapturePopCopiesOccupiedBytes();CaptureRemovalAccounting();
     RecordingQueueCounters();StreamOwnedCompletion();UnmatchedRetention();UnmatchedWriterRejectsPartial();UnmatchedArchiveRetry();UnmatchedArchiveRetry(true);

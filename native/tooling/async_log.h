@@ -4,7 +4,7 @@
 #include <string_view>
 namespace history {
 void StartLogger();
-enum class LogKind {Finished,Activity,Warning,Failure,Diagnostic};
+enum class LogKind {Finished,Activity,Warning,Failure,Diagnostic,Notice};
 // The producer owns classification. Message wording never selects a destination.
 void LogEvent(LogKind kind,const char* event,const std::string& detail);
 void QueueDiagnostic(const char* message);

@@ -90,22 +90,30 @@ static void ClearQueues() {
     history::activity_queue.omitted.store(0);history::diagnostic_queue.omitted.store(0);
     history::networking_queue.omitted.store(0);history::hook_queue.omitted.store(0);
 }
-static void LevelMatrix() {
+static void LevelMatrix(const std::wstring& root) {
     using namespace history;
     struct Expected {unsigned level,activity,diagnostic;};
-    for(const auto expected:{Expected{0,0,0},Expected{1,3,0},Expected{2,4,0},Expected{4,4,1}}) {
+    for(const auto expected:{Expected{0,0,0},Expected{1,4,0},Expected{2,5,0},Expected{4,5,1}}) {
         InterlockedExchange(&log_level_value,LONG(expected.level));settings.log_level=expected.level;
         LogEvent(LogKind::Finished,"finished","started failed misleading title");
         LogEvent(LogKind::Activity,"activity","finished failed misleading title");
         LogEvent(LogKind::Warning,"ignored","finished misleading warning");
         LogEvent(LogKind::Failure,"ignored","finished misleading failure");
         LogEvent(LogKind::Diagnostic,"debug","finished misleading diagnostic");
+        LogEvent(LogKind::Notice,"recording","state=pending notice-level-one-marker");
         assert(activity_queue.count==expected.activity&&diagnostic_queue.count==expected.diagnostic);
         if(expected.level==1) {
-            Record records[4]{};assert(TakeBatch(activity_queue,records,4)==3);
+            Record records[4]{};assert(TakeBatch(activity_queue,records,4)==4);
             assert(std::string(records[0].event)=="finished");
             assert(std::string(records[1].event)=="warning");
             assert(std::string(records[2].event)=="failed");
+            assert(std::string(records[3].event)=="recording");
+            WriteFixtureBatch(records,4,LogLane::Activity);
+            const auto path=root+L"\\Floggfy.log";
+            const auto written=ReadLog(path);
+            assert(written.find("recording")!=written.npos&&written.find("state=pending notice-level-one-marker")!=written.npos);
+            assert(written.find("finished failed misleading title")==written.npos);
+            assert(DeleteFileW(path.c_str()));
         }
         ClearQueues();
     }
@@ -205,7 +213,7 @@ static void QueueAndSettings() {
     DeleteFileW(normal_path.c_str());DeleteFileW(diagnostic_path.c_str());DeleteFileW(networking_path.c_str());DeleteFileW(hook_path.c_str());
     settings.root=root;settings.data_root=root;settings.log_level=4;
     signal=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(signal);writes=0;
-    LevelMatrix();LocalTimestamp();IndependentLanes(root);
+    LevelMatrix(root);LocalTimestamp();IndependentLanes(root);
     InterlockedExchange(&log_level_value,4);InterlockedExchange(&networking_enabled,0);InterlockedExchange(&hook_diagnostics_enabled,0);
     QueueNetworkingDiagnostic("test disabled");assert(networking_queue.count==0);
     InterlockedExchange(&networking_enabled,1);

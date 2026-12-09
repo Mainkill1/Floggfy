@@ -101,6 +101,13 @@ use sanitized facts and state transitions rather than credentials, request bodie
 or arbitrary client exceptions. See [`async_log.cpp`](../../native/tooling/async_log.cpp)
 and diagnostic handling in [`metadata_bridge.cpp`](../../native/media/metadata_bridge.cpp).
 
+At the default log level, recordings blocked before publication produce a bounded
+`recording state=pending` notice when they have relevant playback evidence. Terminal
+discards and rejections have separate notices with capture IDs, known validation
+state and the blocking reason.
+Unverified metadata is labeled as a candidate. Detailed candidate histories still
+require `LogLevel=4`; enabling it later cannot recover earlier decisions.
+
 For a failed save, correlate these stages in order:
 
 1. capture begin and codec;
