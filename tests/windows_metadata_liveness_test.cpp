@@ -14,6 +14,10 @@ std::atomic<unsigned> polls{0},enrichments{0};
 bool exact_uri_test=false,fallback_test=false;
 std::atomic<unsigned> cache_reads{0},network_reads{0};
 HANDLE second_enrichment_started=nullptr;
+void FrameAdd(history::Base*) {}
+int FrameDrop(history::Base*) {return 0;}
+int FrameReady(history::Frame*) {return 1;}
+void FrameScript(history::Frame*,const history::String*,const history::String*,int) {}
 int Post(int,history::Task* task){
  ++polls;task->execute(task);task->base.release(&task->base);
  // Simulate the renderer's bounded cached-state reply to each native poll.
@@ -275,6 +279,10 @@ int main(int argc,char** argv){
  }
  blocked=CreateEventW(nullptr,TRUE,FALSE,nullptr);release_enrichment=CreateEventW(nullptr,TRUE,FALSE,nullptr);assert(blocked&&release_enrichment);
  history::message_event=CreateEventW(nullptr,FALSE,FALSE,nullptr);history::post_task=Post;
+ // Polling starts only after CEF has delivered an initialized main frame.
+ history::Frame frame{};frame.base={sizeof(frame),FrameAdd,FrameDrop,nullptr,nullptr};
+ frame.methods[0]=frame.methods[15]=reinterpret_cast<void*>(FrameReady);
+ frame.methods[14]=reinterpret_cast<void*>(FrameScript);history::Inject(&frame);
  history::metadata_running=true;history::metadata_polling=true;
  HANDLE worker=CreateThread(nullptr,0,history::MetadataWorker,nullptr,0,nullptr);assert(worker);
  Send(L"2025");assert(WaitForSingleObject(blocked,5000)==WAIT_OBJECT_0);
@@ -305,6 +313,8 @@ int main(int argc,char** argv){
  {history::SharedSrw guard(history::cache_lock);assert(history::observed_metadata==owner);}
  history::metadata_running=false;SetEvent(history::message_event);assert(WaitForSingleObject(worker,5000)==WAIT_OBJECT_0);CloseHandle(worker);
  history::enrichment_running=false;SetEvent(history::enrichment_event);assert(WaitForSingleObject(history::enrichment_thread,5000)==WAIT_OBJECT_0);
+ {history::ExclusiveSrw guard(history::frame_lock);history::polling_frame=nullptr;}
+ history::Release(&frame);
  fail_allocation=true;bool threw=false;try{history::Tags tags;history::EnrichTags(media,tags);}catch(const std::bad_alloc&){threw=true;}
  assert(threw&&TryAcquireSRWLockExclusive(&history::cache_lock));ReleaseSRWLockExclusive(&history::cache_lock);
  puts("PASS: heartbeat and basic metadata survive blocked enrichment, stale enrichment never replaces newer data and allocation failures release cache locks");
