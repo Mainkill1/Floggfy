@@ -21,6 +21,8 @@ public:
         RecordCounter metadata_counter{};
         Quality bound_quality{};
         std::uint64_t bound_playback=0;
+        // Ready timestamps immediately before the rewind and after playback leaves its start.
+        double rewind_after=-1,rewind_left_start=0;
     };
 private:
     std::deque<Record> records_;

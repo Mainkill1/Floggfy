@@ -397,7 +397,8 @@ bool DecoderOwnershipTracker::BindCapture(std::uint64_t capture_token,
 
 bool DecoderOwnershipTracker::BindCaptureExact(std::uint64_t capture_token,
     const std::string& playback_id,const std::string& uri,
-    std::uint64_t listen_generation,double observed,bool source_complete,const char** rejection_reason) {
+    std::uint64_t listen_generation,double observed,bool source_complete,const char** rejection_reason,
+    std::uint64_t mp3_rewind_predecessor) {
     if(rejection_reason)*rejection_reason=nullptr;
     const auto reject=[&](const char* reason) {
         if(rejection_reason)*rejection_reason=reason;
@@ -412,7 +413,7 @@ bool DecoderOwnershipTracker::BindCaptureExact(std::uint64_t capture_token,
     // A validated complete source and its unique exact native identity can be
     // available before PCM output. The caller supplies source validation; the
     // tracker independently requires a completed, non-conflicting lifecycle.
-    const bool complete_without_output=source_complete&&capture->complete&&
+    const bool complete_without_output=source_complete&&capture->complete&&!mp3_rewind_predecessor&&
         (capture->state==OwnershipState::AwaitingOutput||capture->state==OwnershipState::Bound);
     if(!capture->first_output&&!complete_without_output) {
         if(capture->state==OwnershipState::Conflict)return reject("ownership-conflict");
@@ -424,12 +425,14 @@ bool DecoderOwnershipTracker::BindCaptureExact(std::uint64_t capture_token,
     // native identity and complete compressed coverage have been revalidated.
     // Retain the old claim until that proof arrives; weak matching cannot reuse it.
     auto* prior_playback=FindPlayback(playback_id);
+    if(mp3_rewind_predecessor&&(capture->codec!=DecoderCodec::Mp3||!prior_playback||
+       prior_playback->bound_capture!=mp3_rewind_predecessor))return reject("rewind-predecessor-not-claimed");
     bool replace_restart=false;
     if(prior_playback&&prior_playback->bound_capture&&
        prior_playback->bound_capture!=capture->token) {
         const auto* prior=FindCapture(prior_playback->bound_capture);
         if(!source_complete||!capture->complete)return reject("restart-source-not-complete");
-        if(capture->codec!=DecoderCodec::Flac)return reject("restart-codec-not-flac");
+        if(capture->codec!=DecoderCodec::Flac&&!mp3_rewind_predecessor)return reject("restart-codec-not-flac");
         if(!prior)return reject("restart-predecessor-unavailable");
         if(!prior->clean_restart_abort||prior->active||prior->complete||
            prior->state!=OwnershipState::Invalidated||prior->reason!=OwnershipReason::CaptureAborted)

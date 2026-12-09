@@ -767,6 +767,8 @@ static void ResetPlaybackIdentityBridge(bool reset_sequence=false) noexcept {
     playback_identity_metadata_generation=0;
     ReleaseSRWLockExclusive(&playback_identity_lock);
 }
+constexpr double mp3_duration_tolerance=.25;
+constexpr double rewind_start_position=1.0;
 struct Capture {
     RecordCounter stream_counter;
     Stream stream;
@@ -779,7 +781,7 @@ struct Capture {
     size_t retained_reserved=0;
     SpacStream spac;
     Mp3Info mp3_info,mp3_scan;
-    uint64_t mp3_pending_generation=0;
+    uint64_t mp3_pending_generation=0,mp3_rewind_predecessor=0;
     size_t mp3_end_checked_bytes=0;
     size_t mp3_marker=std::numeric_limits<size_t>::max(),mp3_cut=std::numeric_limits<size_t>::max();
     bool mp3_source_staged=false,mp3_prior_uncertain=false;double mp3_bound_duration=0;
@@ -944,7 +946,7 @@ static FinalCaptureValidation ValidateFinalCapture(const Capture& capture) {
         if(!InspectMp3Source(capture.data,parsed,error))return ValidationResult(capture,FinalCaptureValidation::Invalid,"mp3-source-inspection-failed");
         // A source boundary can close a frame-aligned truncated prefix.
         if(!parsed.DeclaredComplete()&&(!capture.mp3_source_closed||capture.mp3_bound_duration<=0||
-            std::fabs(parsed.Duration()-capture.mp3_bound_duration)>.25))
+            std::fabs(parsed.Duration()-capture.mp3_bound_duration)>mp3_duration_tolerance))
             return ValidationResult(capture,FinalCaptureValidation::Incomplete,"mp3-no-declared-completion-or-corroborated-end");
         const bool valid=parsed.rate==capture.mp3_info.rate&&parsed.channels==capture.mp3_info.channels&&
             parsed.frames==capture.mp3_info.frames&&parsed.samples==capture.mp3_info.samples&&
@@ -2184,7 +2186,7 @@ struct CaptureBuffers {
     }
     template<class Streams>
     auto RetainUnresolved(Streams& streams,typename Streams::iterator item,double time,
-                          const char* reason) {
+                          const char* reason,ownership::CaptureAbortReason abort_reason=ownership::CaptureAbortReason::InvalidData) {
         auto& capture=*item->second;
         if(!capture.exact_identity)retired_evidence.RememberCapture(
             {capture.capture_token,capture.born,DeclaredCaptureDuration(capture)});
@@ -2192,7 +2194,7 @@ struct CaptureBuffers {
         capture.stream.active=false;
         TraceCaptureDisposition(capture,"retained-unresolved",reason);
         if(ownership_tracker&&capture.capture_token)
-            ownership_tracker->AbortCapture(capture.capture_token,ownership::CaptureAbortReason::InvalidData);
+            ownership_tracker->AbortCapture(capture.capture_token,abort_reason);
         return MoveToReady(streams,item);
     }
     // Lightweight evidence boundaries survive removal of unmatched bytes/records.
@@ -2520,11 +2522,16 @@ static uint64_t BindDirectReadyCapture(
        media.spotify_uri.rfind("spotify:track:",0)!=0)return 0;
     if(!match_count&&!DebugLoggingEnabled()&&!stream_dump::Enabled())return 0;
     const auto expected_playback=buffers.ownership_tracker->PlaybackToken(media.playback_instance);
+    const auto* record=buffers.history.Find(generation);
     Capture* candidate=nullptr;bool multiple=false;
     const auto inspect=[&](Capture& capture) {
         const auto report=[&](const char* reason){ReportNativeDecision(capture,media,generation,*buffers.ownership_tracker,reason);};
         if(capture.ambiguous){report("reader-marked-ambiguous");return;}
-        if(capture.mp3_source_staged){report("source-staged");return;}
+        const bool mp3_rewind=capture.mp3_source_staged&&capture.mp3_rewind_predecessor&&record&&
+            record->rewind_after>=0&&capture.born>=record->rewind_after&&capture.born<=record->metadata.finish&&
+            (!record->rewind_left_start||capture.born<=record->rewind_left_start)&&
+            capture.mp3_info.DeclaredComplete()&&std::fabs(capture.Duration()-media.duration)<=mp3_duration_tolerance;
+        if(capture.mp3_source_staged&&!mp3_rewind){report("source-staged");return;}
         if(!capture.capture_token||!capture.decoder_owner){report("decoder-owner-unavailable");return;}
         if(!match_count){report("no-native-id-match-for-metadata");return;}
         bool exact=false,inherited=false;
@@ -2540,7 +2547,6 @@ static uint64_t BindDirectReadyCapture(
                     // A first native snapshot can precede the first bytes of a
                     // cold stream. Only an existing metadata/source lifecycle
                     // makes this an inherited ID rather than ordinary UI lag.
-                    const auto* record=buffers.history.Find(generation);
                     inherited=record&&record->metadata.start<capture.born;
                     const auto older_source=[&](const Capture& other) {
                         if(&other==&capture||other.decoder_owner!=capture.decoder_owner||
@@ -2553,7 +2559,9 @@ static uint64_t BindDirectReadyCapture(
                 }
             }
         if(!exact){report("no-native-id-in-capture-lifetime");return;}
-        if(inherited) {
+        if(mp3_rewind) {
+            if(CachedFinalValidation(capture)!=FinalCaptureValidation::Valid){report("invalid-rewind-source");return;}
+        } else if(inherited) {
             // Refreshing unchanged provider bytes is not a new source identity.
             // Same-ID restarts can bind once their full codec coverage and
             // duration corroborate the metadata; a genuinely changed ID need
@@ -2587,15 +2595,17 @@ static uint64_t BindDirectReadyCapture(
         return 0;
     }
     const bool already_bound=candidate->exact_identity&&candidate->listen_generation==generation;
+    const auto rewind_predecessor=candidate->mp3_source_staged?candidate->mp3_rewind_predecessor:0;
     const char* rejection_reason=nullptr;
     if(!buffers.ownership_tracker->BindCaptureExact(candidate->capture_token,
         media.playback_instance,media.spotify_uri,generation,observed,
-        candidate->lossless&&candidate->flac_source.complete,&rejection_reason)) {
+        (candidate->lossless&&candidate->flac_source.complete)||rewind_predecessor,&rejection_reason,rewind_predecessor)) {
         ReportNativeDecision(*candidate,media,generation,*buffers.ownership_tracker,
             rejection_reason?rejection_reason:"exact-bind-rejected");return 0;
     }
     candidate->listen_generation=generation;
     candidate->exact_identity=true;
+    if(rewind_predecessor)candidate->mp3_source_staged=false;
     ReportNativeDecision(*candidate,media,generation,*buffers.ownership_tracker,"bound-native-id");
     const auto binding=buffers.ownership_tracker->Binding(candidate->capture_token);
     if(!already_bound&&(DebugLoggingEnabled()||stream_dump::Enabled())) {
@@ -3160,7 +3170,17 @@ static void ReconcileMp3Bytes(uintptr_t context,CaptureBuffers& buffers,double t
     if(!old.data.SplitSuffix(cut,next->data,available))return;
     next->bytes=next->data.size();old.bytes=old.data.size();old.mp3_pending_generation=0;
     const auto epoch=old.capture_epoch;const auto next_generation=next->mp3_generation;
-    if(old.mp3_prior_uncertain||!CompleteMp3Capture(found,buffers,time)) {
+    if(next->mp3_source_staged&&!old.mp3_prior_uncertain&&old.exact_identity&&old.capture_token&&
+       old.mp3_scan.complete&&!old.mp3_scan.DeclaredComplete()&&
+       old.mp3_bound_duration-old.mp3_scan.Duration()>mp3_duration_tolerance&&
+       (next_info.declared_frames||next_info.declared_bytes)) {
+        // Keep the short predecessor's claim until its complete replacement
+        // and an observed rewind agree.
+        next->mp3_rewind_predecessor=old.capture_token;
+        next->mp3_scan=next_info;
+        buffers.RetainUnresolved(buffers.active,found,time,"MP3 incomplete predecessor at source restart",
+            ownership::CaptureAbortReason::Reinitialized);
+    } else if(old.mp3_prior_uncertain||!CompleteMp3Capture(found,buffers,time)) {
         buffers.RetainUnresolved(buffers.active,found,time,"MP3 source boundary before complete coverage");
     }
     BeginCaptureOwnership(*next,buffers,ownership::DecoderCodec::Mp3,context,0,time,epoch,sequence);
@@ -3411,13 +3431,28 @@ static void ProcessCaptureEvent(const Slot& s,CaptureBuffers& buffers,PlaybackQu
 // The stream reader owns completion. UI observations only enrich and associate
 // recording generations; they never revoke already captured audio.
 static uint64_t ObserveRecordingMetadata(Media media,CaptureBuffers& buffers,Media& current,double time) {
-    if(const auto* latest=buffers.history.Current();latest&&time<latest->metadata.finish)
+    const auto* latest=buffers.history.Current();
+    if(latest&&time<latest->metadata.finish)
         return latest->metadata.generation;
+    const auto prior_observed=latest?latest->metadata.finish:-1;
+    const bool same_spotify_item=latest&&time>prior_observed&&media.source==MediaSource::Spotify&&
+        current.source==MediaSource::Spotify&&!media.spotify_uri.empty()&&media.spotify_uri==current.spotify_uri&&
+        !media.playback_instance.empty()&&media.playback_instance==current.playback_instance;
     CarryBoundReadyIdentity(media,current,!buffers.unidentified_successor_uri.empty());
     RetainMetadata(media);
     const auto before=buffers.history.Starts();
     PrepareUnidentifiedSuccessor(buffers,current,media);
-    const auto& record=buffers.history.Observe(media,time);
+    auto& record=buffers.history.Observe(media,time);
+    if(same_spotify_item&&media.playing) {
+        // Bracket decoder starts with ordered Ready observations. The new
+        // header can precede or follow the first Ready after a seek.
+        if(media.explicit_control&&media.position>=0&&media.position<=rewind_start_position&&
+           current.position-media.position>1.5) {
+            record.rewind_after=prior_observed;record.rewind_left_start=0;
+        } else if(record.rewind_after>=0&&!record.rewind_left_start&&media.position>rewind_start_position) {
+            record.rewind_left_start=time;
+        }
+    }
     current=record.metadata.media;current.position=media.position;current.playing=media.playing;
     if(buffers.history.Starts()!=before)
         LogEvent(LogKind::Activity,"started",Utf8(current.artist)+" - "+Utf8(current.title));
@@ -3902,7 +3937,7 @@ static void CompleteSupersededMp3Captures(CaptureBuffers& buffers,double now) {
         Mp3Info info;std::string error;
         const bool valid=InspectMp3Source(capture.data,info,error);
         // Same allowance as final MP3 validation, including encoder padding.
-        const bool complete=valid&&std::fabs(info.Duration()-capture.mp3_bound_duration)<=.25;
+        const bool complete=valid&&std::fabs(info.Duration()-capture.mp3_bound_duration)<=mp3_duration_tolerance;
         if(DebugLoggingEnabled()||stream_dump::Enabled()) {
             char line[420];snprintf(line,sizeof(line),
                 "mp3_end capture=%llu metadata=%llu successor=%llu bytes=%zu decision=%s source_duration_ms=%.3f expected_duration_ms=%.3f reader_reason=%s",
