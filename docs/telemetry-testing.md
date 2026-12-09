@@ -113,7 +113,8 @@ Keep this branch local until those checks establish the actual supported paths.
 ## Inspecting blocked requests
 
 Set `DumpTelemetry=1` together with `BlockTelemetry=1`, then restart. The optional
-`Floggfy-telemetry.log` is written in the `Floggfy` folder beside `Spotify.exe`. Each entry places its UTC time,
+`Floggfy-telemetry.log` is written in the selected Floggfy data folder, which
+defaults to `Floggfy` beside `Spotify.exe`. Each entry places its UTC time,
 method and destination, blocking rule/hook, content type/encoding and captured/decoded
 byte sizes above the payload. Normal headers are compact; incomplete capture and
 decoding problems produce explicit warnings and relevant part details. JSON is formatted for inspection. Gzip
@@ -140,9 +141,10 @@ identifiers or other account data. Payload contents stay in this separate local
 file and are not copied into normal diagnostics.
 
 Capture is limited to 256 KiB per request, eight queued requests and 32 captured
-requests per process. The log stops accepting entries at 5 MiB; move or remove it
-to start a new investigation. More than 64 body elements are omitted rather than
-materialized. Entries and status reports identify truncation, unsupported/file-backed
+requests per process. The log retains existing entries and stops accepting new
+ones when it reaches the cap set by `[Debug] LogMaxMiB` (1–1024 MiB, default 5).
+Move or remove it to start a new investigation. More than 64 body elements are
+omitted rather than materialized. Entries and status reports identify truncation, unsupported/file-backed
 data and omissions. Logging failure never changes the
 blocking decision. Copying happens before releasing CEF request objects; writing
 and formatting happen outside request callbacks. Disable `DumpTelemetry` and

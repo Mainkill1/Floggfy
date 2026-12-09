@@ -401,10 +401,12 @@ bool EstimateAacConstructionMemory(uint64_t packet_count,uint64_t packet_bytes,
     plan={peak,output,retained,peak-retained};return true;
 }
 bool PlanAacM4a(const AacInfo& info,const std::vector<Bytes>& packets,const Tags& tags,
-               AacMemoryPlan& plan,uint64_t external_retained_source_capacity) noexcept {
-    plan={};MuxMemory construction;
-    if(PlanMux(info,packets,tags,external_retained_source_capacity,construction)!=AacWriteFailure::None)return false;
-    plan=construction.plan;return true;
+               AacMemoryPlan& plan,uint64_t external_retained_source_capacity,AacWriteFailure* failure) noexcept {
+    MuxMemory construction;
+    const auto status=PlanMux(info,packets,tags,external_retained_source_capacity,construction);
+    Failure(failure,status);
+    plan=construction.plan;
+    return status==AacWriteFailure::None;
 }
 bool InspectAacM4a(const uint8_t* source,size_t size,AacFile& out){
     out={};

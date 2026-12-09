@@ -16,5 +16,5 @@ header = Path('build/default_ini.h').read_text()
 text = json.loads(header.split('[]=', 1)[1].removesuffix(';\n'))
 assert text.replace('\r\n', '\n') == Path('SpotifyHistory.ini').read_text(), 'embedded/public defaults differ'
 assert text.index('DebugHookDiagnostics=0') < text.index('DumpStreams=0'), 'DumpStreams must remain last in the diagnostics options'
-assert '; Saves raw streams and matching metadata to Floggfy\\DumpStreams beside Spotify.exe; restart required.\r\nDumpStreams=0' in text, 'DumpStreams needs a concise destination description'
+assert '; Saves raw streams and matching metadata to DumpStreams in the selected data folder; restart required.\r\nDumpStreams=0' in text, 'DumpStreams needs a concise destination description'
 print('PASS: diagnostic format detour absent, shared dispatcher discovery retained, no text classifier, exact embedded defaults')

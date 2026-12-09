@@ -8,7 +8,9 @@ struct FlacInfo {
     uint64_t total_samples=0;
 };
 FlacParse ParseFlacStreamInfo(const uint8_t* source,size_t length,FlacInfo& info);
-FlacParse ParseFlacMetadata(const std::vector<uint8_t>& source,FlacInfo& info,size_t& audio);
+// Optionally return the metadata size after dropping padding blocks.
+FlacParse ParseFlacMetadata(const std::vector<uint8_t>& source,FlacInfo& info,size_t& audio,
+                            size_t* nonpadding_metadata=nullptr);
 FlacParse ParseFlacMetadata(const CompressedBuffer& source,FlacInfo& info,size_t& audio);
 struct FlacCoverage {
     uint64_t samples=0; unsigned frames=0;

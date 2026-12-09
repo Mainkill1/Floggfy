@@ -2,10 +2,12 @@
 #include "windows_path.h"
 #include <string>
 #include <cstdint>
+#include <cstddef>
 #include "../media/recording_limits.h"
 #include "../media/library_layout.h"
 #include "../ui/playlist_options.h"
 namespace history {
+inline constexpr unsigned kDefaultMatcherDurationMs=5;
 struct Settings {
     bool downloads=true,ogg=true,flac=true,aac=false,podcasts=true,menu=true,music_folder=false;
     bool read_spotify_disk_cache=true;
@@ -21,7 +23,7 @@ struct Settings {
     std::wstring music_path_template;
     bool dump_streams=false; // Continuous raw input and metadata files; restart-only.
     bool save_unmatched=true; // Save complete unidentified recordings after matcher_max_queue new starts.
-    unsigned matcher_max_queue=5,matcher_time_offset_ms=10000,matcher_duration_ms=25;
+    unsigned matcher_max_queue=5,matcher_time_offset_ms=10000,matcher_duration_ms=kDefaultMatcherDurationMs;
     bool debug_hook_diagnostics=false; // Extra bounded activity/stall diagnostics, restart-only.
     bool debug_networking=false; // Master deep-diagnostics hook + separate log; restart-only.
     bool debug_connect=false; // Requires LogLevel=4; observes cached Connect state/local actions.
@@ -40,17 +42,22 @@ struct Settings {
     int network_kill_switch=0; // -1 hides/disables; 0=off, 1=on.
     bool network_kill_switch_telemetry_lock=true;
     int hook_all_sub_processes=1; // 0=off, 1=launcher only, 2=every load method.
-    unsigned max_buffered_mib=kDefaultBufferedMiB,log_level=1,generation=0,capture_epoch=0;
+    unsigned max_buffered_mib=kDefaultBufferedMiB,log_level=1,log_max_mib=5,generation=0,capture_epoch=0;
     // Scoped publication revisions exclude pacing and other playback preferences.
     uint64_t artifact_revision=0,destination_revision=0;
     std::wstring root,save_location;
     std::wstring data_root; // Fixed Floggfy runtime folder beside Spotify.exe.
+    unsigned floggfy_data_location=0; // 0=Spotify, 1=music, 2=custom template.
+    bool floggfy_data_location_invalid=false;
+    std::wstring floggfy_log_dir=L"{SpotDir}/Floggfy";
+    bool floggfy_log_dir_invalid=false;
 };
 void InitSettings(HMODULE proxy);
-// Read only the strict default-on startup preference beside the supplied
+// Read only the strict startup preferences beside the supplied
 // module. This does not create files, start persistence, or initialize logs.
 bool ReadBlockUpdatesSetting(HMODULE proxy) noexcept;
 bool ReadDirectCrashDumpsToNullSetting(HMODULE proxy) noexcept;
+std::size_t ReadLogMaxBytesSetting(HMODULE proxy) noexcept;
 bool DirectCrashDumpsToNull();
 Settings GetSettings();
 bool SetDownloads(bool enabled);
@@ -90,6 +97,7 @@ void SetCaptureAccelerationAvailable(bool available);
 void PickSaveLocation(HWND owner);
 bool LoggingEnabled();
 unsigned LogLevel();
+std::size_t LogMaxBytes() noexcept;
 bool DebugLoggingEnabled();
 bool ConnectLoggingEnabled();
 bool NetworkingLoggingEnabled();

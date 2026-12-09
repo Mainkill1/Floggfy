@@ -390,12 +390,13 @@ static void LogHelperNetworkFailure() noexcept {
         const int legacy_log=GetPrivateProfileIntW(L"To Disk",L"LogLevel",1,ini.c_str());
         if(GetPrivateProfileIntW(L"Debug",L"LogLevel",legacy_log,ini.c_str())==0)return;
         const auto root=history::RuntimeDataRoot(ini);
+        const auto log_cap=history::ReadLogMaxBytesSetting(proxy_module);
         SYSTEMTIME t{};GetSystemTime(&t);char line[320];
         std::snprintf(line,sizeof(line),"%04u-%02u-%02uT%02u:%02u:%02uZ warning pid=%lu Network Kill Switch hooks unavailable in Spotify helper; coverage is partial\r\n",
             t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,GetCurrentProcessId());
         if(history::EnsureDirectory(root))
             for(unsigned attempt=0;attempt<3;++attempt) {
-                if(history::WriteCappedLog(root+L"\\Floggfy.log",line))break;
+                if(history::WriteCappedLog(root+L"\\Floggfy.log",line,log_cap))break;
                 Sleep(20);
             }
     } catch(...) {/* A failed diagnostic must not terminate a Spotify helper. */}
@@ -502,7 +503,10 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     // Launcher mode may resume application entry now: the update loader gate
     // is configured and future Spotify helper launches will receive Floggfy.
     startup::SignalReady();
-    history::StartLegacyDiagnosticsMigration(startup_settings.root,startup_settings.data_root);
+    const auto storage_root=history::FloggfyDataRoot(startup_settings,startup_settings.root).native();
+    history::StartLegacyDiagnosticsMigration(startup_settings.root,storage_root);
+    if(storage_root!=startup_settings.data_root)
+        history::StartLegacyDiagnosticsMigration(startup_settings.data_root,storage_root);
     const bool network_patch_enabled=startup_settings.network_patch;
     const bool decoded_messages_enabled=startup_settings.debug_networking;
     bool privacy_started=false;

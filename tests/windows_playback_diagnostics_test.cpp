@@ -4,9 +4,17 @@
 #include "../native/media/client_playback.h"
 #include "../native/tooling/retry_schedule.h"
 #include <atomic>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 namespace {
 std::atomic<bool> fail_retry_node{false};
 std::atomic<unsigned> retry_node_failures{0};
+std::atomic<uint64_t> save_fixture_tick{0}, save_fixture_retry_deadline{0};
+std::atomic<unsigned> save_fixture_retry_count{0};
+ULONGLONG FixtureGetTickCount64() {
+    const auto tick=save_fixture_tick.load();
+    return tick?tick:GetTickCount64();
+}
 }
 namespace history {
 template<class Job> class FaultableRetrySchedule {
@@ -15,6 +23,10 @@ public:
     void Push(Job&& job,uint64_t deadline) {
         if(fail_retry_node.exchange(false)) {++retry_node_failures;throw std::bad_alloc();}
         schedule_.Push(std::move(job),deadline);
+        if(save_fixture_tick.load()) {
+            save_fixture_retry_deadline=deadline;
+            ++save_fixture_retry_count;
+        }
     }
     std::optional<Job> PopDue(uint64_t now){return schedule_.PopDue(now);}
     std::optional<uint64_t> NextDeadline() const{return schedule_.NextDeadline();}
@@ -25,12 +37,15 @@ void ReleaseAuditTestPhase();
 #define FLOGGFY_RELEASE_AUDIT_TEST
 #define LogEvent CaptureLogEvent
 #define RetrySchedule FaultableRetrySchedule
+#define GetTickCount64 FixtureGetTickCount64
 #include "../native/media/audio_history.cpp"
+#undef GetTickCount64
 #undef RetrySchedule
 #undef LogEvent
 #include "../native/tooling/history_settings.cpp"
 #include "recording_fixture.h"
 #include "spac_fixture.h"
+#include "stream_dump_fixture.h"
 #include <cassert>
 #include <iostream>
 #include <random>
@@ -66,7 +81,7 @@ void DumpStreamHooks() {
     InterlockedExchange(&history::log_level_value,prior_level);
     wchar_t temp[MAX_PATH]{};assert(GetTempPathW(MAX_PATH,temp));
     const auto root=std::filesystem::path(temp)/(L"Floggfy-dump-hooks-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
-    assert(stream_dump::Start(root.wstring()));const auto folder=stream_dump::SessionFolder();
+    assert(stream_dump::Start(root.wstring()));const auto folder=WaitForStreamDumpSessionFolder();
     const auto prior_decode=original_decoded_process;const auto prior_calls=decode_calls;
     const auto prior_consumed=decode_consumed;const auto prior_invalid=invalid_decoded_span;const auto prior_epoch=CaptureEpoch();
     original_decoded_process=Decode;decode_consumed=100;
@@ -544,7 +559,7 @@ unsigned ReplayCaptureBuffer(const std::filesystem::path& session,const std::fil
 void CaptureJournalRoundTrip() {
     wchar_t temp[MAX_PATH]{};assert(GetTempPathW(MAX_PATH,temp));
     const auto root=std::filesystem::path(temp)/(L"Floggfy-capture-journal-"+std::to_wstring(GetTickCount64()));
-    assert(stream_dump::Start(root.wstring()));const auto folder=std::filesystem::path(stream_dump::SessionFolder());
+    assert(stream_dump::Start(root.wstring()));const auto folder=std::filesystem::path(WaitForStreamDumpSessionFolder());
     const auto source=recording_fixture::fixture();CaptureBuffers buffers;Slot slot{};
     slot.context=0x8180;slot.time=10;slot.kind=AudioEventKind::FlacBegin;slot.sequence=1;ProcessFlacCapture(slot,buffers);
     size_t at=0;
@@ -954,9 +969,15 @@ void LoggingDisabled() {
     assert(diagnostic_lines.empty()&&!playback.known);
     InterlockedExchange(&history::log_level_value,4);
 }
-std::unique_ptr<Capture> CompleteFlacCapture(double born,double finished) {
+std::unique_ptr<Capture> CompleteFlacCapture(double born,double finished,size_t padding=0) {
     auto capture=std::make_unique<Capture>();capture->lossless=true;capture->born=born;capture->finished=finished;
-    const auto bytes=recording_fixture::fixture(1,16);
+    auto bytes=recording_fixture::fixture(1,16);
+    if(padding) {
+        assert(padding<=0xffffff);
+        bytes[4]=0; // STREAMINFO is followed by a last, type-one PADDING block.
+        bytes.insert(bytes.begin()+42,{0x81,uint8_t(padding>>16),uint8_t(padding>>8),uint8_t(padding)});
+        bytes.insert(bytes.begin()+46,padding,0);
+    }
     assert(capture->data.Append(bytes.data(),bytes.size(),bytes.size()+65536));capture->bytes=bytes.size();
     size_t audio=0;assert(ParseFlacMetadata(capture->data,capture->flac,audio)==FlacParse::Valid);
     capture->metadata=true;capture->flac_audio_offset=audio;capture->flac_source.Scan(capture->data,capture->flac,audio);
@@ -974,19 +995,25 @@ std::unique_ptr<Capture> CompleteOggCapture(double born,double finished,unsigned
     assert(capture->stream.complete&&capture->data.Append(bytes.data(),bytes.size(),bytes.size()+65536));
     capture->bytes=bytes.size();return capture;
 }
-std::unique_ptr<Capture> CompleteAacCapture(double born,double finished,size_t packet_size=2) {
+std::unique_ptr<Capture> CompleteAacCapture(double born,double finished,size_t packet_size=2,
+                                            uint32_t samples=441000) {
     auto capture=std::make_unique<Capture>();capture->aac=true;capture->born=born;capture->finished=finished;
-    constexpr uint32_t samples=441000,priming=100;
-    auto bytes=spac_fixture::page(true,0,{spac_fixture::config(2,samples,priming)});
+    constexpr uint32_t priming=100;
+    const auto append=[&](const std::vector<uint8_t>& page) {
+        const auto result=capture->spac.Push(page.data(),page.size());
+        assert(result==AacParse::NeedMore||result==AacParse::Complete);
+        assert(capture->data.Append(page.data(),page.size(),1024u*1024*1024-capture->data.capacity()));
+    };
+    append(spac_fixture::page(true,0,{spac_fixture::config(2,samples,priming)}));
     const uint32_t frames=(samples+priming+1023)/1024;
+    const auto packets_per_page=uint32_t(std::min<size_t>(50,255/(packet_size/255+1)));
+    assert(packets_per_page);
     for(uint32_t base=0;base<frames;) {
-        const uint32_t count=std::min<uint32_t>(frames-base,50);
-        spac_fixture::append(bytes,spac_fixture::page(false,base,
-            std::vector<std::vector<uint8_t>>(count,std::vector<uint8_t>(packet_size,0x21))));
+        const uint32_t count=std::min(frames-base,packets_per_page);
+        append(spac_fixture::page(false,base,std::vector<std::vector<uint8_t>>(count,std::vector<uint8_t>(packet_size,0x21))));
         base+=count;
     }
-    assert(capture->spac.Push(bytes.data(),bytes.size())==AacParse::Complete);
-    assert(capture->data.Append(bytes.data(),bytes.size(),bytes.size()+65536));capture->bytes=bytes.size();
+    assert(capture->spac.Complete());capture->bytes=capture->data.size();
     return capture;
 }
 void FinalCaptureRevalidation() {
@@ -1514,20 +1541,24 @@ void PrefetchCannotSupplyCurrentIdentity() {
         "unknown current-stream duration cannot make the prefetched source a unique identity match");
 }
 void MatcherToleranceAndLogs() {
+    const auto default_tolerance=Settings{}.matcher_duration_ms;
+    assert(!DurationMismatch(1.0,1.005,default_tolerance));
+    assert(DurationMismatch(1.0,1.006,default_tolerance));
     const auto prior=history::settings;const auto pump=playback_identity_available.load();playback_identity_available=false;
-    for(unsigned scenario=0;scenario<4;++scenario) {
+    for(unsigned scenario=0;scenario<6;++scenario) {
         history::settings.matcher_time_offset_ms=scenario==1?1000:scenario==2?0:10000;
-        history::settings.matcher_duration_ms=scenario==3?100:250;
+        history::settings.matcher_duration_ms=scenario>=4?default_tolerance:scenario==3?100:250;
         CaptureBuffers buffers;auto recording=CompleteOggCapture(100,100.3);recording->retention_start=1;
         buffers.ready.push_back(std::move(recording));Media current;
         diagnostic_lines.clear();
-        ObserveRecordingMetadata(RecordingMedia("delayed-metadata",1.2),buffers,current,109);
+        const double expected_duration=scenario==4?1.005:scenario==5?1.006:1.2;
+        ObserveRecordingMetadata(RecordingMedia("delayed-metadata",expected_duration),buffers,current,109);
         assert(!buffers.ready[0]->association&&"metadata collection never performs the join");
         AssociateRetainedRecordings(buffers);
-        assert(bool(buffers.ready[0]->association)==(scenario==0));
+        assert(bool(buffers.ready[0]->association)==(scenario==0||scenario==4));
         if(scenario==0)assert(Contains("matched-unique-evidence")&&Contains("duration_delta_ms=-200.0")&&Contains("end_delta_ms="));
         if(scenario==1)assert(Contains("outside-start-window"));
-        if(scenario==3)assert(Contains("duration-mismatch"));
+        if(scenario==3||scenario==5)assert(Contains("duration-mismatch"));
     }
     history::settings=prior;playback_identity_available=pump;
 }
@@ -1547,6 +1578,7 @@ void CalibratedPlaybackBoundarySurvivesIdentityLock() {
     assert(playback_identity::ParseInstance("00112233445566778899aabbccddeeff",first));
     assert(playback_identity::ParseInstance("102132435465768798a9bacbdcedfe0f",next));
     QueuePlaybackBoundary(decoder,CaptureEpoch(),first.bytes,Now());assert(count==0);
+    const auto prior_generation=DecoderInputGeneration(decoder,CaptureEpoch());
     memcpy(state.data()+0xa08,next.bytes.data(),next.bytes.size());
     playback_pump_decoder_offset=0x70;playback_id_state_offset=0xa08;
     original_playback_pump=[](void*,void*,void*)->int {
@@ -1558,6 +1590,8 @@ void CalibratedPlaybackBoundarySurvivesIdentityLock() {
     const auto result=PlaybackPumpHook(owner.data(),nullptr,nullptr);const auto error=GetLastError();
     ReleaseSRWLockExclusive(&playback_identity_lock);
     assert(result==17&&error==4321);Slot slot{};assert(Pop(slot)&&slot.kind==AudioEventKind::Mp3Boundary&&!Pop(slot));
+    assert(slot.format==0&&slot.input_length==prior_generation&&slot.input_generation>prior_generation);
+    assert(slot.length==next.bytes.size()&&std::equal(next.bytes.begin(),next.bytes.end(),slot.bytes));
     delete[] queue;CloseHandle(event);queue=prior_queue;event=prior_event;head=prior_head;tail=prior_tail;count=prior_count;
     ResetDecoderInputs();original_playback_pump=prior_pump;playback_pump_decoder_offset=prior_decoder_offset;
     playback_id_state_offset=prior_field_offset;
@@ -2098,11 +2132,14 @@ void CaptureRemovalAccounting() {
 }
 // Replay separate decoder contexts through the real byte reader and publication
 // scheduler. These MP3s have no Xing/VBRI length or decoder-reuse boundary.
-void Mp3SeparateDecoderCompletion() {
+void Mp3SeparateDecoderCompletion(int notice_level=-1) {
     const auto prior=history::settings;
+    const auto old_level=history::LogLevel();
+    if(notice_level>=0)InterlockedExchange(&history::log_level_value,notice_level);
     history::settings.downloads=history::settings.podcasts=true;
     history::settings.capture_epoch=0;
     for(unsigned scenario=0;scenario<8;++scenario) {
+        if(notice_level>=0&&scenario!=5)continue;
         CaptureBuffers buffers;Media current;diagnostic_lines.clear();
         const auto bytes=PodcastFrames(383);const double duration=383.*1152/44100;
         const auto feed=[&](uintptr_t context,const std::vector<uint8_t>& source,double time) {
@@ -2118,7 +2155,9 @@ void Mp3SeparateDecoderCompletion() {
         if(scenario==2||scenario==7)source.pop_back(); // Partial last frame.
         if(scenario==3)source[10+417*10]=0; // Corrupt interior frame.
         feed(0x8000,source,100);
-        const auto generation=ObserveRecordingMetadata(RecordingMedia("podcast-first",scenario==1?100:duration),buffers,current,100.1);
+        auto episode=RecordingMedia("podcast-first",scenario==1?100:duration);
+        if(notice_level>=0)episode.spotify_uri="spotify:episode:0000000000000000000001";
+        const auto generation=ObserveRecordingMetadata(episode,buffers,current,100.1);
         auto& old=*buffers.active.at(0x8000);
         old.association=buffers.history.Find(generation)->metadata;
         old.exact_identity=scenario!=4;old.mp3_bound_duration=old.association->media.duration;
@@ -2141,14 +2180,306 @@ void Mp3SeparateDecoderCompletion() {
             ScheduleStreamPublications(buffers,0,1003);saved=saves.Pop(job);
         }
         assert(saved==(scenario==0||scenario==7)&&"complete MP3 must close when another proven decoder takes over; partial or uncertain sources must stay buffered");
+        if(notice_level>=0) {
+            ScheduleStreamPublications(buffers,0,1003);
+            const auto notices=std::count_if(diagnostic_lines.begin(),diagnostic_lines.end(),[](const auto& line) {
+                return line.find("reason=source-end-unconfirmed")!=line.npos;
+            });
+            assert(notices==1&&Contains("association=native")&&Contains("reader_complete=0 validation=unevaluated")&&
+                Contains("uri=spotify:episode:0000000000000000000001")&&!saves.Pop(job));
+        }
         if(saved) {
             assert(job.capture->association->generation==generation&&job.capture->data.size()==bytes.size());
             assert(ValidateFinalCapture(*job.capture)==FinalCaptureValidation::Valid);
             const auto reserved=job.reserved;job.capture.reset();publishing_reserved.fetch_sub(reserved);
         }
     }
+    InterlockedExchange(&history::log_level_value,LONG(old_level));
     history::settings=prior;
     std::puts("PASS: MP3 separate decoder completion, pauses, prefetch, partial/corrupt input and uncertain identity");
+}
+void AssertPublishedMp3Rewind(SaveJob& job,const std::vector<uint8_t>& source) {
+    wchar_t temp[MAX_PATH]{};assert(GetTempPathW(MAX_PATH,temp));
+    const auto root=std::filesystem::path(temp)/(L"Floggfy-mp3-rewind-"+std::to_wstring(GetCurrentProcessId())+
+        L"-"+std::to_wstring(GetTickCount64()));
+    const auto prior=history::settings;
+    history::settings.root=root.native();history::settings.capture_epoch=job.epoch;
+    history::settings.downloads=history::settings.podcasts=true;
+    history::settings.track_number_in_filename=false;
+    const auto published=Publish(*job.capture,job.heard,job.epoch);
+    if(published!=Publication::Saved&&!diagnostic_lines.empty())std::fprintf(stderr,"%s\n",diagnostic_lines.back().c_str());
+    assert(published==Publication::Saved);
+    const auto path=root/L"Podcasts"/L"Album"/L"Recording.mp3";
+    std::vector<uint8_t> bytes;
+    {
+        std::ifstream file(path,std::ios::binary);assert(file);
+        bytes.assign(std::istreambuf_iterator<char>(file),{});
+    }
+    RecordingFile recording;
+    assert(InspectRecording(bytes.data(),bytes.size(),recording)&&recording.complete&&recording.owned&&
+        recording.quality.codec==Codec::Mp3&&MatchesRecording(recording,CatalogFor(job.heard.media)));
+    Mp3Info saved;std::string error;const auto& original=job.capture->mp3_info;
+    assert(InspectMp3Source(bytes.data(),bytes.size(),saved,error)&&saved.DeclaredComplete()&&saved.audio_size==original.audio_size);
+    assert(std::equal(source.begin()+original.audio_offset,source.begin()+original.audio_offset+original.audio_size,
+                      bytes.begin()+saved.audio_offset));
+    job.reserved=job.capture->publication_reserved;
+    history::settings=prior;std::filesystem::remove_all(root);
+}
+void AssertPendingPodcastNotice(CaptureBuffers& buffers,Media& current,uint64_t generation,double now,bool candidate) {
+    const auto& capture=*buffers.ready.back();
+    const auto id="capture="+std::to_string(capture.capture_token)+" ";
+    const auto state_count=[&](const char* state) {
+        return std::count_if(diagnostic_lines.begin(),diagnostic_lines.end(),[&](const auto& line) {
+            return line.rfind(std::string("state=")+state+" ",0)==0&&line.find(id)!=line.npos;
+        });
+    };
+    const auto failures=failure_events;
+    ScheduleStreamPublications(buffers,0,now+.01);
+    ScheduleStreamPublications(buffers,0,now+.02);
+    assert(state_count("pending")==int(candidate&&LoggingEnabled()));
+    assert(state_count("discarded")==0&&failure_events==failures);
+    if(candidate&&LoggingEnabled()) {
+        assert(Contains("association=none")&&Contains("candidate_uri=spotify:episode:0000000000000000000001"));
+        assert(Contains(("candidate_metadata="+std::to_string(generation)+" ").c_str())&&Contains("native_reason=source-staged"));
+        assert(Contains("bytes=50050")&&Contains("queue=not-queued")&&Contains("source_ms=3134")&&Contains("expected_ms=3108"));
+    }
+    if(!candidate){assert(diagnostic_lines.empty());return;}
+
+    const auto prior=history::settings;
+    history::settings.matcher_max_queue=1;history::settings.save_unmatched=false;
+    ObserveRecordingMetadata(RecordingMedia("expiring-episode"),buffers,current,now+.1);
+    ScheduleStreamPublications(buffers,0,now+.1);
+    assert(buffers.ready.empty()&&state_count("discarded")==int(LoggingEnabled())&&failure_events==failures);
+    if(LoggingEnabled())assert(Contains("reason=save-unmatched-disabled"));
+    else assert(diagnostic_lines.empty());
+    history::settings=prior;
+}
+enum class Mp3RewindCase { ReadyFirst,HeaderFirst,OneCallback,NoRewind,StaleRewind,EarlyPrefetch,
+                           NoDecodedReplay,WrongDuration,Partial,Corrupt };
+void Mp3RewindClaim(Mp3RewindCase scenario,int notice_level=-1) {
+    const auto old_sink=decoded_sink_target;
+    const auto old_level=InterlockedExchange(&history::log_level_value,notice_level<0?4:notice_level);
+    const auto old_reserved=capture_reserved.load();
+    diagnostic_lines.clear();
+    decoded_sink_target=reinterpret_cast<void*>(0x1000);
+    ownership::DecoderOwnershipTracker tracker;tracker.Reset(0);
+    CaptureBuffers buffers;buffers.ownership_tracker=&tracker;
+    Media current;auto media=RecordingMedia("rewound-episode",119.*1152/44100);
+    media.spotify_uri="spotify:episode:0000000000000000000001";media.position=2.5;
+    media.artist.clear();
+    if(scenario==Mp3RewindCase::WrongDuration)media.duration+=.3;
+    const auto generation=ObserveRecordingMetadata(media,buffers,current,100);
+
+    Slot slot{};slot.context=0x8000;slot.time=100;slot.input_generation=1;
+    const auto begin=[&] {
+        slot.kind=AudioEventKind::Mp3Begin;slot.time+=.01;++slot.sequence;
+        ProcessMp3Capture(slot,buffers);
+    };
+    const auto send=[&](const uint8_t* data,size_t size) {
+        slot.kind=AudioEventKind::Mp3Bytes;slot.time+=.01;++slot.sequence;
+        slot.length=unsigned(size);std::memcpy(slot.bytes,data,size);ProcessMp3Capture(slot,buffers);
+    };
+    const auto decoded=[&] {
+        ownership::DecodedActivity output{};output.owner=slot.context;output.calls=1;output.produced_floats=32;
+        output.first=output.last=slot.time;output.sequence=slot.sequence;tracker.ObserveDecoded(output);
+    };
+    const auto bind=[&] {
+        std::array<playback_identity::Match,playback_identity::kObservationCapacity> matches{};
+        auto& match=matches[0];match.metadata_generation=generation;match.decoder=slot.context;
+        match.role=playback_identity::SnapshotRole::PlayerPlaybackId;match.observed_at=slot.time;
+        const auto playback=BindDirectReadyCapture(buffers,current,generation,slot.time,matches,1);
+        if(playback)RememberBoundCaptureIdentity(buffers,current,generation,playback);
+        return playback;
+    };
+    auto tail=PodcastFrames(2);begin();send(tail.data()+10,tail.size()-10);decoded();
+    const auto playback=bind();assert(playback&&buffers.history.Find(generation)->assigned);
+
+    const auto observe=[&] {
+        slot.time+=.1;
+        assert(ObserveRecordingMetadata(media,buffers,current,slot.time)==generation);
+    };
+    const auto rewind=[&] {media.position=0;media.explicit_control=true;observe();media.explicit_control=false;};
+    if(scenario!=Mp3RewindCase::NoRewind&&scenario!=Mp3RewindCase::HeaderFirst&&
+       scenario!=Mp3RewindCase::EarlyPrefetch)rewind();
+    if(scenario==Mp3RewindCase::StaleRewind){media.position=2;observe();}
+    // The native playback ID and decoder input generation stay unchanged.
+    // The raw ID3 boundary must split the rewind from the frame-aligned tail.
+    auto full=PodcastFrames(120);std::memcpy(full.data()+46,"Xing",4);full[53]=1;full[57]=119;
+    if(scenario==Mp3RewindCase::Partial)full.pop_back();
+    if(scenario==Mp3RewindCase::Corrupt)full[10+417*10]=0;
+    const size_t first=scenario==Mp3RewindCase::OneCallback?full.size():10+417*2;
+    send(full.data(),first);
+    if(scenario!=Mp3RewindCase::NoDecodedReplay)decoded();
+    if(scenario==Mp3RewindCase::EarlyPrefetch)observe();
+    if(scenario==Mp3RewindCase::HeaderFirst)rewind();
+    if(scenario==Mp3RewindCase::EarlyPrefetch)rewind();
+    if(first<full.size())send(full.data()+first,full.size()-first);
+    observe();
+    const bool complete=scenario!=Mp3RewindCase::Partial&&scenario!=Mp3RewindCase::Corrupt;
+    assert(buffers.ready.size()==(complete?2u:1u) && buffers.active.empty()==complete);
+    assert(ValidateFinalCapture(*buffers.ready.front())==FinalCaptureValidation::Incomplete);
+    if(complete)assert(ValidateFinalCapture(*buffers.ready.back())==FinalCaptureValidation::Valid);
+    const auto rebound=bind();
+    const bool expect_save=scenario==Mp3RewindCase::ReadyFirst||scenario==Mp3RewindCase::HeaderFirst||
+        scenario==Mp3RewindCase::OneCallback;
+    if(expect_save&&!rebound)for(const auto& line:diagnostic_lines)
+        if(line.find("native_match")!=std::string::npos)std::fprintf(stderr,"%s\n",line.c_str());
+    assert(rebound==(expect_save?playback:0)&&"only a verified complete MP3 replay may replace the partial claim");
+    ScheduleStreamPublications(buffers,0,slot.time);SaveJob job;
+    assert(saves.Pop(job)==expect_save);
+    if(expect_save) {
+        assert(!job.unmatched&&job.heard.generation==generation&&job.capture->data.size()==full.size());
+        std::vector<uint8_t> scratch;
+        const auto* replay=job.capture->data.ReadContiguous(0,full.size(),scratch);
+        assert(replay&&std::equal(full.begin(),full.end(),replay));
+        if(scenario==Mp3RewindCase::ReadyFirst)AssertPublishedMp3Rewind(job,full);
+        job.capture.reset();job.metadata_counter.Reset();publishing_reserved.fetch_sub(job.reserved);
+        ScheduleStreamPublications(buffers,0,slot.time);assert(!saves.Pop(job));
+    }
+    if(notice_level>=0&&!expect_save)AssertPendingPodcastNotice(buffers,current,generation,slot.time,true);
+    decoded_sink_target=old_sink;InterlockedExchange(&history::log_level_value,old_level);
+    capture_reserved.store(old_reserved);
+}
+void RestartedMp3KeepsMetadataClaim() {
+    for(const auto scenario:{Mp3RewindCase::ReadyFirst,Mp3RewindCase::HeaderFirst,Mp3RewindCase::OneCallback,
+                            Mp3RewindCase::NoRewind,Mp3RewindCase::StaleRewind,Mp3RewindCase::EarlyPrefetch,
+                            Mp3RewindCase::NoDecodedReplay,Mp3RewindCase::WrongDuration,Mp3RewindCase::Partial,
+                            Mp3RewindCase::Corrupt})Mp3RewindClaim(scenario);
+    std::puts("PASS: verified same-instance MP3 rewinds save the exact MPEG audio and episode identity; prefetched, partial and corrupt input remain unresolved");
+}
+enum class Mp3ReturnCase { Early, Late, FirstIdentity, Uncertain, WrongGeneration, WrongEpoch,
+                           WrongId, StaleMatch, WrongDuration, NoOutput, LostInput, MultipleReady, NoExactId };
+void Mp3ReturnAfterPrefetch(Mp3ReturnCase scenario,int notice_level=-1) {
+    const bool boundary_late=scenario!=Mp3ReturnCase::Early;
+    const auto old_level=history::LogLevel();
+    if(notice_level>=0)InterlockedExchange(&history::log_level_value,notice_level);
+    const auto old_sink=decoded_sink_target;
+    const auto old_reserved=capture_reserved.load();
+    const auto old_pump=playback_identity_available.load();
+    decoded_sink_target=reinterpret_cast<void*>(0x1000);
+    ownership::DecoderOwnershipTracker tracker;tracker.Reset(0);
+    CaptureBuffers buffers;buffers.ownership_tracker=&tracker;
+    Media current;auto episode=RecordingMedia("episode-first",120.*1152/44100);
+    episode.spotify_uri="spotify:episode:0000000000000000000001";episode.position=2.5;
+    auto generation=ObserveRecordingMetadata(episode,buffers,current,100);
+
+    Slot slot{};slot.context=0x8000;slot.time=100.01;slot.input_generation=1;slot.sequence=1;
+    slot.kind=AudioEventKind::Mp3Begin;ProcessMp3Capture(slot,buffers);
+    const auto send=[&](const uint8_t* data,size_t size) {
+        slot.kind=AudioEventKind::Mp3Bytes;slot.time+=.01;++slot.sequence;
+        slot.length=unsigned(size);std::memcpy(slot.bytes,data,size);ProcessMp3Capture(slot,buffers);
+    };
+    const auto decoded=[&] {
+        ownership::DecodedActivity output{};output.owner=slot.context;output.calls=1;output.produced_floats=32;
+        output.first=output.last=slot.time;output.sequence=slot.sequence;tracker.ObserveDecoded(output);
+    };
+    const auto bind=[&](double observed_at) {
+        std::array<playback_identity::Match,playback_identity::kObservationCapacity> matches{};
+        auto& match=matches[0];match.metadata_generation=generation;match.decoder=slot.context;
+        match.role=playback_identity::SnapshotRole::PlayerPlaybackId;match.observed_at=observed_at;
+        const auto count=scenario==Mp3ReturnCase::NoExactId&&slot.input_generation==2?0u:1u;
+        const auto playback=BindDirectReadyCapture(buffers,current,generation,slot.time,matches,count);
+        if(playback)RememberBoundCaptureIdentity(buffers,current,generation,playback);
+        return playback;
+    };
+    // The first listen supplies all frames, without a Xing/VBRI declaration.
+    // A different Ready item alone cannot close that decoder's source.
+    const auto first_source=PodcastFrames(120);send(first_source.data(),first_source.size());decoded();
+    const auto initial=bind(slot.time);assert(initial);
+    const auto first_generation=generation;
+    slot.time+=.1;ObserveRecordingMetadata(RecordingMedia("music-between"),buffers,current,slot.time);
+    const char* returned_id="102132435465768798a9bacbdcedfe0f";
+    episode.playback_instance=returned_id;episode.position=0;
+    if(scenario!=Mp3ReturnCase::NoExactId)episode.duration-=1152./44100; // Allow the Xing frame difference.
+    if(scenario==Mp3ReturnCase::WrongDuration)episode.duration+=.3;
+    playback_identity::Instance boundary_id{};
+    assert(playback_identity::ParseInstance(scenario==Mp3ReturnCase::WrongId?
+        "00112233445566778899aabbccddeeff":returned_id,boundary_id));
+
+    const auto boundary=[&] {
+        slot.time+=.1;++slot.sequence;slot.kind=AudioEventKind::Mp3Boundary;
+        slot.input_length=slot.input_generation;slot.input_generation=2;
+        slot.length=unsigned(boundary_id.bytes.size());std::memcpy(slot.bytes,boundary_id.bytes.data(),slot.length);
+        slot.format=scenario==Mp3ReturnCase::FirstIdentity?2:scenario==Mp3ReturnCase::Uncertain?1:0;
+        if(slot.format==2){slot.input_generation=slot.input_length;slot.length=0;}
+        if(scenario==Mp3ReturnCase::WrongGeneration){slot.input_length=2;slot.input_generation=3;}
+        if(scenario==Mp3ReturnCase::WrongEpoch)slot.epoch=1;
+        ProcessMp3Capture(slot,buffers);
+    };
+    auto full=PodcastFrames(120);std::memcpy(full.data()+46,"Xing",4);full[53]=1;full[57]=119;
+    const size_t first=10+417*2;
+    send(full.data(),first);if(scenario!=Mp3ReturnCase::NoOutput)decoded();
+    if(!boundary_late)boundary();
+    send(full.data()+first,full.size()-first);
+    assert(buffers.active.empty()&&buffers.ready.size()==2&&buffers.ready.back()->mp3_info.DeclaredComplete());
+    assert(ValidateFinalCapture(*buffers.ready.front())==FinalCaptureValidation::Valid);
+    const auto before_boundary=slot.time;
+    if(scenario==Mp3ReturnCase::MultipleReady) {
+        const auto& staged=*buffers.ready.back();
+        auto competing=std::make_unique<Capture>();
+        competing->mp3=competing->mp3_source_staged=competing->mp3_source_closed=true;
+        competing->capture_context=staged.capture_context;competing->capture_epoch=staged.capture_epoch;
+        competing->mp3_generation=staged.mp3_generation;competing->mp3_info=staged.mp3_info;
+        competing->finished=staged.finished;buffers.ready.push_back(std::move(competing));
+    }
+    if(boundary_late)boundary();
+    if(scenario==Mp3ReturnCase::MultipleReady) {
+        assert(!buffers.ready.back()->mp3_ready_boundary_at);buffers.ready.pop_back();
+    }
+    if(scenario==Mp3ReturnCase::LostInput) {
+        CaptureQueueLossBatch loss;loss.count=1;loss.entries[0]={slot.context,0,1};
+        assert(!ApplyCaptureQueueLosses(buffers,loss,slot.time));
+    }
+    slot.time+=.1;generation=ObserveRecordingMetadata(episode,buffers,current,slot.time);
+    assert(generation!=first_generation);diagnostic_lines.clear();
+    const bool expect_save=scenario==Mp3ReturnCase::Early||scenario==Mp3ReturnCase::Late;
+    const auto rebound=bind(scenario==Mp3ReturnCase::StaleMatch?before_boundary:slot.time);
+    if(expect_save&&!rebound)for(const auto& line:diagnostic_lines)std::fprintf(stderr,"%s\n",line.c_str());
+    assert(bool(rebound)==expect_save&&rebound!=initial&&"the returned episode needs its exact new native ID");
+    if(scenario==Mp3ReturnCase::NoExactId)playback_identity_available=true;
+    ScheduleStreamPublications(buffers,0,slot.time);SaveJob job;
+    assert(saves.Pop(job)&&!job.unmatched&&job.heard.generation==first_generation);
+    job.capture.reset();job.metadata_counter.Reset();publishing_reserved.fetch_sub(job.reserved);
+    assert(saves.Pop(job)==expect_save);
+    if(expect_save) {
+        assert(!job.unmatched&&job.heard.generation==generation);
+        if(scenario==Mp3ReturnCase::Late)AssertPublishedMp3Rewind(job,full);
+        job.capture.reset();job.metadata_counter.Reset();publishing_reserved.fetch_sub(job.reserved);
+    }
+    if(notice_level>=0&&!expect_save)
+        AssertPendingPodcastNotice(buffers,current,generation,slot.time,scenario!=Mp3ReturnCase::NoExactId);
+    InterlockedExchange(&history::log_level_value,LONG(old_level));
+    decoded_sink_target=old_sink;capture_reserved.store(old_reserved);playback_identity_available=old_pump;
+}
+void SaveQueueNoticesAtDefaultLevel() {
+    const auto old_level=InterlockedExchange(&history::log_level_value,1);
+    diagnostic_lines.clear();
+    auto capture=CompleteOggCapture(100,101);capture->capture_token=17;
+    SaveJob job;assert(saves.Push(SaveJob{})&&saves.Push(SaveJob{}));
+    assert(!QueueRecording(capture,0,false)&&!QueueRecording(capture,0,false));
+    assert(diagnostic_lines.size()==1&&Contains("state=pending capture=17")&&Contains("queue=full"));
+    assert(saves.Pop(job)&&saves.Pop(job)&&QueueRecording(capture,0,false));
+    assert(diagnostic_lines.size()==2&&Contains("state=queued capture=17")&&saves.Pop(job));
+    job.capture.reset();publishing_reserved.fetch_sub(job.reserved);
+    InterlockedExchange(&history::log_level_value,old_level);
+}
+void DefaultRecordingNotices() {
+    SaveQueueNoticesAtDefaultLevel();
+    Mp3SeparateDecoderCompletion(1);
+    Mp3RewindClaim(Mp3RewindCase::NoRewind,1);
+    Mp3ReturnAfterPrefetch(Mp3ReturnCase::WrongId,1);
+    Mp3ReturnAfterPrefetch(Mp3ReturnCase::NoExactId,1);
+    Mp3RewindClaim(Mp3RewindCase::NoRewind,0);
+    Mp3RewindClaim(Mp3RewindCase::ReadyFirst,1);
+    Mp3ReturnAfterPrefetch(Mp3ReturnCase::Late,1);
+    std::puts("PASS: default recording notices explain unresolved podcast sources and actual retirement without changing saves");
+}
+void Mp3ReturnWithNewInstance() {
+    for(const auto scenario:{Mp3ReturnCase::Early,Mp3ReturnCase::Late,Mp3ReturnCase::FirstIdentity,
+         Mp3ReturnCase::Uncertain,Mp3ReturnCase::WrongGeneration,Mp3ReturnCase::WrongEpoch,Mp3ReturnCase::WrongId,
+         Mp3ReturnCase::StaleMatch,Mp3ReturnCase::WrongDuration,Mp3ReturnCase::NoOutput,Mp3ReturnCase::LostInput,
+         Mp3ReturnCase::MultipleReady,Mp3ReturnCase::NoExactId})Mp3ReturnAfterPrefetch(scenario);
+    std::puts("PASS: a fresh exact native ID can bind a completed MP3 after returning to an episode");
 }
 void Mp3BoundaryDoesNotProveCompleteness() {
     CaptureBuffers buffers;auto capture=std::make_unique<Capture>();
@@ -2188,6 +2519,252 @@ void IndependentSaveProgress() {
     assert(publishing_reserved.load()==0);
     std::filesystem::remove_all(root);history::settings=prior;
 }
+
+class SaveWorkerFixture {
+    const Settings prior_=history::settings;
+    const HANDLE prior_event_=save_event;
+    HANDLE worker_=nullptr;
+public:
+    const std::filesystem::path root;
+    static constexpr size_t MiB=1024*1024;
+    explicit SaveWorkerFixture(unsigned limit=16):root([] {
+        wchar_t temp[MAX_PATH]{};assert(GetTempPathW(MAX_PATH,temp));
+        return std::filesystem::path(temp)/(L"Floggfy-publication-memory-"+std::to_wstring(GetCurrentProcessId())+
+            L"-"+std::to_wstring(GetTickCount64()));
+    }()) {
+        assert(!workers_running&&!capture_reserved&&!publishing_reserved);
+        diagnostic_lines.clear();
+        history::settings.root=root.wstring();
+        history::settings.save_unmatched=history::settings.downloads=history::settings.flac=true;
+        history::settings.metadata=false;
+        history::settings.capture_epoch=0;
+        history::settings.max_buffered_mib=limit;
+        save_event=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(save_event);
+        save_fixture_retry_count=0;save_fixture_retry_deadline=0;save_fixture_tick=1000;
+    }
+    ~SaveWorkerFixture() {
+        Stop();
+        assert(!publishing_reserved);
+        capture_reserved=0;
+        save_fixture_tick=0;
+        CloseHandle(save_event);save_event=prior_event_;
+        history::settings=prior_;std::filesystem::remove_all(root);
+    }
+    void Start() {
+        workers_running=true;
+        worker_=CreateThread(nullptr,0,SaveWorker,nullptr,0,nullptr);assert(worker_);
+    }
+    void Stop() {
+        if(!worker_)return;
+        workers_running=false;SetEvent(save_event);
+        assert(WaitForSingleObject(worker_,5000)==WAIT_OBJECT_0);CloseHandle(worker_);worker_=nullptr;
+    }
+    void AdvanceTo(uint64_t tick) {
+        save_fixture_tick=tick;SetEvent(save_event);
+    }
+    template<class Condition> static bool WaitFor(const Condition& condition,DWORD timeout=3000) {
+        const auto deadline=GetTickCount64()+timeout;
+        while(!condition()&&GetTickCount64()<deadline)Sleep(10);
+        return condition();
+    }
+    std::filesystem::path QueueNamed(std::unique_ptr<Capture> capture,const wchar_t* title) {
+        auto media=RecordingMedia("flac-memory",capture->Duration());media.title=title;
+        capture->association=Heard{media,101,102,1};
+        const auto path=OutputPath(root.wstring(),CatalogFor(media),capture->Extension(),false);
+        assert(QueueRecording(capture,0,false));
+        return path;
+    }
+    std::filesystem::path QueueNamed(const wchar_t* title) {
+        return QueueNamed(CompleteFlacCapture(101,102),title);
+    }
+};
+void AssertSavedFlac(const std::filesystem::path& path,bool tagged) {
+    RecordingFile saved;
+    assert(ReadRecording(path.wstring(),saved)&&saved.complete&&saved.quality.codec==Codec::Flac);
+    if(tagged)assert(saved.owned&&std::find(saved.tags.fields.begin(),saved.tags.fields.end(),
+        std::make_pair(std::string("TITLE"),std::string("Fresh")))!=saved.tags.fields.end());
+    std::ifstream file(path,std::ios::binary);std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(file),{}};
+    const auto original=recording_fixture::fixture(1,16);
+    assert(bytes.size()>=original.size()&&std::equal(original.begin()+42,original.end(),bytes.end()-(original.size()-42)));
+}
+void PaddedFlacFitsNamedSaveBudget() {
+    SaveWorkerFixture fixture(32);
+    auto capture=CompleteFlacCapture(100,101,4*fixture.MiB);
+    assert(ValidateFinalCapture(*capture)==FinalCaptureValidation::Valid);
+    const auto path=fixture.QueueNamed(std::move(capture),L"Fresh");
+    fixture.Start();
+    assert(fixture.WaitFor([]{return !publishing_reserved;}));
+    assert(std::filesystem::exists(path)&&"legal FLAC padding must fit a 32 MiB named save budget");
+    AssertSavedFlac(path,true);
+    assert(!save_fixture_retry_count.load()&&std::filesystem::file_size(path)<65536);
+}
+void AacConstructionLimitReleasesRecording(bool extraction,bool unmatched=false) {
+    SaveWorkerFixture fixture(1024);
+    history::settings.aac=true;
+    // Single large access units keep the parser work modest. About 262 MiB
+    // triggers extraction's two-copy ceiling. About 129 MiB fits extraction
+    // but crosses the mux ceiling once the output and vendor budget are added.
+    const uint32_t frames=extraction?4470:2200;
+    auto capture=CompleteAacCapture(100,101,60*1024,frames*1024-100);
+    assert(CachedFinalValidation(*capture)==FinalCaptureValidation::Valid);
+    assert(capture->Capacity()<1024*fixture.MiB);
+    const auto oversized=unmatched?fixture.root/L"Unmatched":fixture.QueueNamed(std::move(capture),L"Oversized AAC");
+    if(unmatched)assert(QueueRecording(capture,0,true));
+    fixture.Start();
+    assert(fixture.WaitFor([]{return !publishing_reserved||save_fixture_retry_count.load();},10000));
+    const auto fresh=fixture.QueueNamed(CompleteAacCapture(101,102),L"Fresh AAC");
+    assert(fixture.WaitFor([&]{return std::filesystem::exists(fresh);}));
+    assert(fixture.WaitFor([]{return !publishing_reserved;})&&
+        "a permanent AAC construction limit must release the recording and its reservation");
+    fixture.Stop();
+    assert(!save_fixture_retry_count.load()&&!std::filesystem::exists(oversized));
+    assert(Contains(extraction?"AAC extraction exceeds the 512 MiB codec construction limit":
+                               "AAC mux exceeds the 512 MiB codec construction limit"));
+    RecordingFile published;
+    assert(ReadRecording(fresh.wstring(),published)&&published.complete&&published.owned&&published.quality.codec==Codec::Aac);
+}
+void AacMuxWaitsForSharedMemory() {
+    SaveWorkerFixture fixture(256);
+    history::settings.aac=true;
+    capture_reserved=128*fixture.MiB; // Enough room for extraction, but below mux's vendor allowance plus scratch.
+    const auto path=fixture.QueueNamed(CompleteAacCapture(100,101),L"Fresh AAC");
+    fixture.Start();
+    assert(fixture.WaitFor([]{return save_fixture_retry_count.load()==1;}));
+    assert(save_fixture_retry_deadline.load()==31000&&publishing_reserved>0&&!std::filesystem::exists(path));
+    capture_reserved=0;
+    fixture.AdvanceTo(31000);
+    assert(fixture.WaitFor([]{return !publishing_reserved;}));
+    RecordingFile published;
+    assert(ReadRecording(path.wstring(),published)&&published.complete&&published.owned&&published.quality.codec==Codec::Aac);
+}
+void IntrinsicFlacMemoryDenialFreesBudget() {
+    SaveWorkerFixture fixture;
+    auto oversized=CompleteFlacCapture(100,101,9*fixture.MiB);
+    assert(oversized->Capacity()<16*fixture.MiB&&ValidateFinalCapture(*oversized)==FinalCaptureValidation::Valid);
+    assert(QueueRecording(oversized,0,true));
+    fixture.Start();
+    assert(fixture.WaitFor([]{return !publishing_reserved||save_fixture_retry_count.load();}));
+    const auto fresh=fixture.QueueNamed(L"Fresh");
+    assert(fixture.WaitFor([&]{return std::filesystem::exists(fresh);})&&
+        "an intrinsically impossible complete FLAC must release enough memory for a later named save");
+    assert(fixture.WaitFor([]{return !publishing_reserved;}));
+    assert(!std::filesystem::exists(fixture.root/L"Unmatched")&&save_fixture_retry_count.load()==0);
+    AssertSavedFlac(fresh,true);
+    fixture.Stop();
+    assert(std::count_if(diagnostic_lines.begin(),diagnostic_lines.end(),[](const auto& line) {
+        return line.find("unsaved recording released | configured=16.00 MiB required=18.")!=std::string::npos;
+    })==1);
+}
+void TemporaryFlacMemoryDenialCanRecover(bool fail_node) {
+    SaveWorkerFixture fixture(32);
+    auto capture=CompleteFlacCapture(100,101);
+    auto media=RecordingMedia("flac-memory",capture->Duration());media.title=L"Fresh";
+    capture->association=Heard{media,100,101,1};
+    const auto path=OutputPath(fixture.root.wstring(),CatalogFor(media),L".flac",false);
+    const auto retained=capture->Capacity();
+    capture_reserved=32*fixture.MiB-retained; // Leaves no room for the flatten copy.
+    assert(QueueRecording(capture,0,false));
+    const auto failures=retry_node_failures.load();fail_retry_node=fail_node;
+    fixture.Start();
+    assert(fixture.WaitFor([&]{return fail_node?retry_node_failures.load()>failures:save_fixture_retry_count.load()==1;}));
+    assert(publishing_reserved>=retained&&!std::filesystem::exists(path));
+    if(!fail_node)assert(save_fixture_retry_deadline.load()==31000);
+    capture_reserved=0;
+    fixture.AdvanceTo(31000);
+    assert(fixture.WaitFor([]{return !publishing_reserved;}));
+    assert(save_fixture_retry_count.load()==(fail_node?0u:1u)&&!fail_retry_node.load());
+    AssertSavedFlac(path,true);
+}
+void FlacMemoryRetryCanContinueAfterIoFailure() {
+    SaveWorkerFixture fixture;
+    auto capture=CompleteFlacCapture(100,101);
+    capture_reserved=16*fixture.MiB-capture->Capacity();
+    assert(QueueRecording(capture,0,true));
+    fixture.Start();
+    assert(fixture.WaitFor([]{return save_fixture_retry_count.load()==1;}));
+    assert(save_fixture_retry_deadline.load()==31000);
+    capture_reserved=0;
+    assert(std::filesystem::create_directories(fixture.root));
+    const auto archive=fixture.root/L"Unmatched";
+    {std::ofstream blocker(archive);assert(blocker);blocker<<"temporary directory conflict";}
+    fixture.AdvanceTo(31000);
+    assert(fixture.WaitFor([]{return save_fixture_retry_count.load()==2;}));
+    assert(save_fixture_retry_deadline.load()==32000&&publishing_reserved>0);
+    assert(std::filesystem::remove(archive));
+    fixture.AdvanceTo(32000);
+    assert(fixture.WaitFor([]{return !publishing_reserved;}));
+    size_t archived=0;
+    for(const auto& entry:std::filesystem::directory_iterator(archive)) {
+        if(entry.path().extension()==L".flac") {++archived;AssertSavedFlac(entry.path(),false);}
+    }
+    assert(archived==1);
+}
+void CommittedFlacReceiptsSurviveMemoryDenial() {
+    SaveWorkerFixture fixture;
+    const auto path=fixture.QueueNamed(L"Fresh");
+    fixture.Start();
+    assert(fixture.WaitFor([]{return !publishing_reserved;}));
+    fixture.Stop();
+    AssertSavedFlac(path,true);
+    const auto saved=recording_counters.saved.load();
+    {
+        ExclusiveSrw guard(history::lock);
+        history::settings.max_buffered_mib=8; // Even the verification scratch plus the receipt cannot fit.
+    }
+    for(const bool upgrade:{false,true}) {
+        auto capture=CompleteFlacCapture(100,101);
+        auto media=RecordingMedia("flac-memory",capture->Duration());media.title=L"Fresh";
+        capture->association=Heard{media,100,101,1};
+        const auto catalog=CatalogFor(media);
+        if(upgrade) {
+            auto& receipt=capture->format_receipt;
+            receipt.committed=true;receipt.metadata_preserved=true;receipt.catalog=catalog;
+            receipt.destination=path.wstring();receipt.source=(fixture.root/L"retired.ogg").wstring();
+            receipt.quality=capture->Encoding();receipt.source_quality={Codec::Vorbis,1,2,0,0};
+        } else {
+            capture->publication_committed=true;capture->committed_destination=path.wstring();
+            capture->committed_quality=capture->Encoding();capture->publication_artifact.catalog=catalog;
+            capture->committed_bytes=std::filesystem::file_size(path);
+        }
+        assert(QueueRecording(capture,0,false));
+    }
+    fixture.Start();
+    assert(fixture.WaitFor([]{return save_fixture_retry_count.load()==2;}));
+    fixture.AdvanceTo(31000);
+    assert(fixture.WaitFor([]{return save_fixture_retry_count.load()==4;}));
+    assert(publishing_reserved>0&&recording_counters.saved.load()==saved);
+    AssertSavedFlac(path,true);
+    {
+        ExclusiveSrw guard(history::lock);
+        history::settings.max_buffered_mib=16;
+    }
+    fixture.AdvanceTo(61000);
+    assert(fixture.WaitFor([]{return !publishing_reserved;}));
+    assert(recording_counters.saved.load()==saved+2);
+    AssertSavedFlac(path,true);
+}
+void MutuallyBlockedFlacJobsFreeBudget() {
+    SaveWorkerFixture fixture;
+    for(unsigned i=0;i<2;++i) {
+        auto capture=CompleteFlacCapture(100,101,6*fixture.MiB);
+        assert(QueueRecording(capture,0,true));
+    }
+    fixture.Start();
+    assert(fixture.WaitFor([]{return save_fixture_retry_count.load()==2;}));
+    assert(publishing_reserved>12*fixture.MiB&&save_fixture_retry_deadline.load()==31000);
+    fixture.AdvanceTo(31000);
+    assert(fixture.WaitFor([]{return !publishing_reserved;})&&
+        "a second memory denial must release one job so the other can save at the same retry deadline");
+    assert(save_fixture_retry_count.load()==2);
+    size_t archived=0;
+    for(const auto& entry:std::filesystem::directory_iterator(fixture.root/L"Unmatched")) {
+        if(entry.path().extension()==L".flac") {++archived;AssertSavedFlac(entry.path(),false);}
+    }
+    assert(archived==1);
+    const auto fresh=fixture.QueueNamed(L"Fresh");
+    assert(fixture.WaitFor([]{return !publishing_reserved;}));
+    AssertSavedFlac(fresh,true);
+}
 void PublicationLogging() {
     assert(PublicationLogKind(Publication::Saved,true)==LogKind::Finished);
     assert(PublicationLogKind(Publication::Saved,false)==LogKind::Activity);
@@ -2215,8 +2792,10 @@ void ReleaseAuditTestPhase() {
 }
 namespace history {
 std::uint64_t MetadataRevision(){return 0;}
-void CaptureLogEvent(LogKind kind,const char*,const std::string& message){
-    if(!LoggingEnabled()||(kind==LogKind::Diagnostic&&!DebugLoggingEnabled()))return;
+void CaptureLogEvent(LogKind kind,const char* event,const std::string& message){
+    if(!LoggingEnabled()||(kind==LogKind::Activity&&LogLevel()<2)||
+       (kind==LogKind::Diagnostic&&!DebugLoggingEnabled()))return;
+    if(!std::strcmp(event,"recording"))assert(kind==LogKind::Notice);
     diagnostic_lines.push_back(message);if(kind==LogKind::Failure)++failure_events;
 }
 bool ReadCurrentItemMedia(Media&){return false;}
@@ -2245,7 +2824,17 @@ int wmain(int argc,wchar_t** argv) {
     if(argc==2&&!wcscmp(argv[1],L"--review-capture-removal")){CaptureRemovalAccounting();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--review-retry-allocation")){UnmatchedArchiveRetry(true);return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--mp3-separate-decoder")){Mp3SeparateDecoderCompletion();return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--mp3-restart-metadata")){RestartedMp3KeepsMetadataClaim();return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--mp3-return")){Mp3ReturnWithNewInstance();return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--recording-notices")){DefaultRecordingNotices();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--review-mp3-prefix")){Mp3BoundaryDoesNotProveCompleteness();return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--flac-memory-padding")){PaddedFlacFitsNamedSaveBudget();return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--aac-extraction-limit")){AacConstructionLimitReleasesRecording(true);return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--aac-mux-limit")){AacConstructionLimitReleasesRecording(false);return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--aac-unmatched-extraction-limit")){AacConstructionLimitReleasesRecording(true,true);return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--aac-mux-shared-memory")){AacMuxWaitsForSharedMemory();return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--flac-memory-intrinsic")){IntrinsicFlacMemoryDenialFreesBudget();return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--flac-memory-mutual")){MutuallyBlockedFlacJobsFreeBudget();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--review-save-progress")){IndependentSaveProgress();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--review-native-identity")){NativeIdentityUsesRecordingLifetime();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--review-native-fallback")){CompletedRecordingFallsBackWithoutNativeIdentity();return 0;}
@@ -2265,8 +2854,15 @@ int wmain(int argc,wchar_t** argv) {
     if(argc==2&&(!wcscmp(argv[1],L"--podcast-reuse")||!wcscmp(argv[1],L"--pause-continuity")||
         !wcscmp(argv[1],L"--podcast-end"))) {StreamOwnedCompletion();UnmatchedRetention();return 0;}
     assert(argc==1);
+    PaddedFlacFitsNamedSaveBudget();AacConstructionLimitReleasesRecording(true);AacConstructionLimitReleasesRecording(false);
+    AacConstructionLimitReleasesRecording(true,true);AacMuxWaitsForSharedMemory();
+    IntrinsicFlacMemoryDenialFreesBudget();TemporaryFlacMemoryDenialCanRecover(false);
+    TemporaryFlacMemoryDenialCanRecover(true);MutuallyBlockedFlacJobsFreeBudget();
+    FlacMemoryRetryCanContinueAfterIoFailure();CommittedFlacReceiptsSurviveMemoryDenial();
+    puts("PASS: FLAC publication recovers from oversized and competing memory requests, preserving I/O retries and committed receipts");
     FlacInputCompletesWithoutDecodedCallbacks();FlacRepeatedInputCompletesWithoutDecodedCallbacks();CompletedSourceQueueLossCannotRelabel();NativeIdentityUsesRecordingLifetime();CalibratedPlaybackBoundarySurvivesIdentityLock();CompletedRecordingFallsBackWithoutNativeIdentity();PrefetchCannotSupplyCurrentIdentity();MatcherToleranceAndLogs();RetirementCannotManufactureMatch();RetiredMetadataCannotManufactureMatch();MatcherCandidateInventory();LateDurationContradictionStaysRejected();ReleaseAuditHonorsBudget();
-    CaptureJournalRoundTrip();RestartedFlacKeepsMetadataClaim();Mp3SeparateDecoderCompletion();Mp3BoundaryDoesNotProveCompleteness();IndependentSaveProgress();
+    CaptureJournalRoundTrip();RestartedFlacKeepsMetadataClaim();RestartedMp3KeepsMetadataClaim();Mp3ReturnWithNewInstance();DefaultRecordingNotices();
+    Mp3SeparateDecoderCompletion();Mp3BoundaryDoesNotProveCompleteness();IndependentSaveProgress();
     ReleaseAuditOwnership();CapturePopCopiesOccupiedBytes();CaptureRemovalAccounting();
     RecordingQueueCounters();StreamOwnedCompletion();UnmatchedRetention();UnmatchedWriterRejectsPartial();UnmatchedArchiveRetry();UnmatchedArchiveRetry(true);
     Connectivity();PodcastCatalog();PublicationLogging();ReadyUpgradesPreboundPlaybackGeneration();

@@ -143,6 +143,9 @@ static void PollExecute(Task*) {
 }
 static void SchedulePoll(){
  if(!post_task)return;
+ // A mapped CEF DLL can precede the host's API-version initialization. Only
+ // Inject publishes a main frame observed through an initialized load callback.
+ {SharedSrw guard(frame_lock);if(!polling_frame)return;}
  poll_again=true;
  if(poll_pending.exchange(true))return;
  poll_again=false;

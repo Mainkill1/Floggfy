@@ -18,8 +18,8 @@ inline bool PlanTagConstructionMemory(Codec codec,size_t source_bytes,size_t met
     size_t output=source_bytes;
     if(!scaled(output,tags.cover.size(),codec==Codec::Vorbis?2:1)||!add(output,fields)||!add(output,65536))return false;
     size_t peak=output;
-    // FLAC copies metadata blocks/comments, Ogg buffers complete packets and
-    // lacing in its two streams. Neither writer duplicates the audio payload.
+    // FLAC scratch scales with non-padding metadata. Ogg buffers complete
+    // packets and lacing in its two streams. Output still bounds the full source.
     if(codec==Codec::Flac&&!scaled(peak,metadata_bytes,8))return false;
     if(codec==Codec::Vorbis&&!scaled(peak,largest_packet,8))return false;
     // Covers/comments coexist in input tags, serialization scratch, validation

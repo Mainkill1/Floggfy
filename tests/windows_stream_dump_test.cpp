@@ -1,4 +1,4 @@
-#include "../native/media/stream_dump.h"
+#include "stream_dump_fixture.h"
 #include "../native/tooling/async_log.h"
 #include <filesystem>
 #include <algorithm>
@@ -9,11 +9,31 @@
 #include <sstream>
 namespace history {void LogEvent(LogKind,const char*,const std::string&) {}}
 static std::string Read(const std::filesystem::path& path) {std::ifstream f(path,std::ios::binary);assert(f);return {std::istreambuf_iterator<char>(f),{}};}
+static void SessionFolderCollision(const std::filesystem::path& root) {
+    using namespace history::stream_dump;
+    const auto sessions=root/L"DumpStreams";
+    last_session=Utc()+10000;
+    const auto existing=sessions/Stamp(last_session+1);
+    assert(std::filesystem::create_directories(existing));
+    const auto previous_log=existing/L"session.jsonl";
+    {std::ofstream previous(previous_log);assert(previous);previous<<"existing session";}
+    const auto existing_file=sessions/Stamp(last_session+2);
+    {std::ofstream previous(existing_file);assert(previous);previous<<"existing file";}
+    const auto available=sessions/Stamp(last_session+3);
+    assert(Start(root.wstring()));
+    const auto folder=std::filesystem::path(WaitForStreamDumpSessionFolder());
+    const unsigned char bytes[]={1,2,3};
+    Input(1,7,bytes,sizeof(bytes),1,2);
+    assert(Stop());
+    assert(folder==available&&Read(previous_log)=="existing session"&&Read(existing_file)=="existing file");
+    assert(Read(folder/L"session.jsonl").find("session_end")!=std::string::npos);
+    last_session=0;
+}
 // These checks fail if worker payloads are replaced with decoded-consumption
 // bytes, empty lifecycle events are skipped, or capture loss poisons input logs.
 static void CaptureJournal(const std::filesystem::path& root) {
     using namespace history::stream_dump;
-    assert(Start(root.wstring()));const auto folder=std::filesystem::path(SessionFolder());
+    assert(Start(root.wstring()));const auto folder=std::filesystem::path(WaitForStreamDumpSessionFolder());
     const unsigned char accepted[]={0,255,17,0,85},consumed[]={9,8};
     const unsigned char frame[]={1,0,3,0};
     std::array<unsigned char,16> identity{};identity[0]=1;
@@ -61,6 +81,7 @@ static void CaptureJournal(const std::filesystem::path& root) {
     assert(second_log.find("\"format\":9,\"error_source\":2,\"requested\":123,\"returned\":456")!=std::string::npos);
 
     auto pending=std::make_unique<State>();pending->folder=(root/L"DumpStreams"/L"capture-pressure").wstring();
+    assert(std::filesystem::create_directories(pending->folder));
     pending->records=std::make_unique<Record[]>(kCapacity);pending->signal=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(pending->signal);
     state=pending.get();enabled.store(true);
     // Leave the writer stopped so overflow is deterministic and producer calls
@@ -94,6 +115,7 @@ static void CaptureJournal(const std::filesystem::path& root) {
     // Consumed-input loss and even saturation of capture loss bookkeeping must
     // retain separate namespaces and never invent missing payload bytes.
     pending=std::make_unique<State>();pending->folder=(root/L"DumpStreams"/L"capture-gap-saturation").wstring();
+    assert(std::filesystem::create_directories(pending->folder));
     pending->records=std::make_unique<Record[]>(kCapacity);pending->signal=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(pending->signal);
     state=pending.get();enabled.store(true);
     Input(4096,7,consumed,sizeof(consumed),0,1);
@@ -110,7 +132,7 @@ static void CaptureJournal(const std::filesystem::path& root) {
     }
     assert(global_capture_gap);
 
-    assert(Start(root.wstring()));const auto consumed_loss=std::filesystem::path(SessionFolder());
+    assert(Start(root.wstring()));const auto consumed_loss=std::filesystem::path(WaitForStreamDumpSessionFolder());
     Input(4096,7,reinterpret_cast<const unsigned char*>(1),5*1024*1024,0,1);
     CaptureEvent(4096,7,1,"begin",nullptr,0,1);
     assert(Stop());const auto consumed_loss_session=Read(consumed_loss/L"session.jsonl");
@@ -138,7 +160,7 @@ int wmain(int argc,wchar_t** argv) {
     Input(1,0,reinterpret_cast<const unsigned char*>(1),100,0,1);
     assert(!Enabled()&&!std::filesystem::exists(root/L"DumpStreams"));
     assert(Start(root.wstring()));assert(!Start(root.wstring()));
-    const auto folder=std::filesystem::path(SessionFolder());
+    const auto folder=std::filesystem::path(WaitForStreamDumpSessionFolder());
     std::array<unsigned char,16> first{},second{},third{};first.back()=1;second.back()=2;third.back()=0xab;
     const unsigned char a[]={0,1,2},b[]={3,4,5},c[]={9,8};
     std::array<unsigned char,32> native_field{};native_field[0]=0x50;native_field[23]=1;
@@ -169,7 +191,7 @@ int wmain(int argc,wchar_t** argv) {
     const auto session=Read(folder/L"session.jsonl");assert(session.find("session_end")!=std::string::npos&&session.find("gap")==std::string::npos);
     assert(session.find("\"message\":\"capture event=queued\"")!=std::string::npos);
     assert(session.find("\"native_field\":\"5000000000000000000000000000000000000000000000010000000000000000\"")!=std::string::npos);
-    assert(Start(root.wstring()));const auto overflow_folder=std::filesystem::path(SessionFolder());
+    assert(Start(root.wstring()));const auto overflow_folder=std::filesystem::path(WaitForStreamDumpSessionFolder());
     Input(1,0,reinterpret_cast<const unsigned char*>(1),5*1024*1024,0,1);
     Input(1,0,a,sizeof(a),1,2);
     assert(Stop());assert(Read(overflow_folder/L"session.jsonl").find("\"kind\":\"gap\"")!=std::string::npos);
@@ -178,7 +200,7 @@ int wmain(int argc,wchar_t** argv) {
         const auto log=Read(entry.path());located=log.find("\"logical_offset\":5242880")!=std::string::npos&&log.find("\"stream\":1")!=std::string::npos&&log.find("\"epoch\":0")!=std::string::npos;
     }
     assert(located&&"omitted bytes must retain stream identity and an explicit logical hole");
-    assert(Start(root.wstring()));const auto lost_identity_folder=std::filesystem::path(SessionFolder());
+    assert(Start(root.wstring()));const auto lost_identity_folder=std::filesystem::path(WaitForStreamDumpSessionFolder());
     Playback(0x1000,7,first,4);
     Metadata("00000000000000000000000000000001","spotify:episode:0000000000000000000001","Before gap","Poet","Book",30,0,true,4.1);
     AcquireSRWLockExclusive(&history::stream_dump::lock);
@@ -191,7 +213,7 @@ int wmain(int argc,wchar_t** argv) {
             unresolved=line.find("\"association\":\"unresolved\"")!=std::string::npos;
     }
     assert(unresolved&&"a missing native transition cannot leave a falsely confirmed metadata association");
-    assert(Start(root.wstring()));const auto saturated=std::filesystem::path(SessionFolder());
+    assert(Start(root.wstring()));const auto saturated=std::filesystem::path(WaitForStreamDumpSessionFolder());
     AcquireSRWLockExclusive(&history::stream_dump::lock);
     for(unsigned i=0;i<64;++i)Omitted(*history::stream_dump::state,1,1,Kind::Input,0x3000+i,7,5);
     auto& retained=Next(*history::stream_dump::state,Kind::Playback,0x1000,7,5.1,5.1);
@@ -210,6 +232,7 @@ int wmain(int argc,wchar_t** argv) {
     // slots or turn their own overflow into missing input/identity evidence.
     const auto decisions_folder=root/L"DumpStreams"/L"decision-pressure";
     auto pending=std::make_unique<State>();pending->folder=decisions_folder.wstring();
+    assert(std::filesystem::create_directories(pending->folder));
     pending->records=std::make_unique<Record[]>(kCapacity);
     pending->signal=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(pending->signal);
     state=pending.get();enabled.store(true);
@@ -250,6 +273,7 @@ int wmain(int argc,wchar_t** argv) {
     assert(decisions.find("\"logical_offset\":4128768,\"complete\":true")!=std::string::npos);
     assert(decisions.find("\"kind\":\"session_end\"")!=std::string::npos);
     CaptureJournal(root);
+    SessionFolderCollision(root/L"collision-test");
     std::cout<<"PASS: opt-in raw input survives rejection, decoder reuse and metadata ordering; per-stream logs/offsets, bounded omissions and shutdown flush verified\n";
     return 0;
 }

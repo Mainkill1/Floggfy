@@ -25,6 +25,7 @@ static bool IsMusic(std::wstring root) {
         _wcsicmp(root.c_str(),(music_path+L"\\Spotify").c_str())==0);
 }
 static volatile LONG downloads_enabled=1,ogg_enabled=1,flac_enabled=1,aac_enabled=0,capture_epoch=0,capture_speed_value=-1,capture_acceleration_available=0,log_level_value=1,networking_enabled=0,connect_logging_enabled=0,hook_diagnostics_enabled=0;
+static volatile LONG log_max_mib_value=5;
 static HANDLE settings_signal=nullptr,persist_done=nullptr;
 // A failed attempt is observable without acknowledging bytes never committed.
 static volatile LONG persisted_generation=-1,failed_generation=-1;
@@ -235,6 +236,12 @@ static bool ParseUnsignedSetting(const settings_file::IniValue& value,unsigned m
     }
     return parsed>=minimum;
 }
+static bool ReadLogMaxMiB(Settings& target,std::wstring_view text) {
+    unsigned value=0;
+    const bool valid=ParseUnsignedSetting(settings_file::Find(text,L"LogMaxMiB",L"[Debug]"),1,1024,value);
+    target.log_max_mib=valid?value:5;
+    return !valid;
+}
 static MusicLayout ReadMusicLayout(const settings_file::IniValue& layout) {
     if(!layout.present || layout.duplicate)return MusicLayout::Organized;
     if(layout.value==L"1" || settings_file::EqualKey(layout.value,L"artist-album"))return MusicLayout::ArtistAlbum;
@@ -289,7 +296,7 @@ struct MatcherOption {const wchar_t* key;unsigned Settings::*member;unsigned ini
 static constexpr std::array<MatcherOption,3> matcher_options{{
     {L"MaxMatchQueue",&Settings::matcher_max_queue,5,1,100},
     {L"TimeOffsetToleranceMs",&Settings::matcher_time_offset_ms,10000,0,120000},
-    {L"DurationToleranceMs",&Settings::matcher_duration_ms,25,0,2000}
+    {L"DurationToleranceMs",&Settings::matcher_duration_ms,kDefaultMatcherDurationMs,0,2000}
 }};
 static bool ReadMatcherOptionsText(Settings& target,std::wstring_view text) {
     const auto legacy=settings_file::Find(text,L"TimingToleranceSeconds",L"[Matcher]");
@@ -330,9 +337,17 @@ static void InsertMissingRestartDefaults(std::wstring& text) {
         settings_file::Set(text,L"MetadataCacheReadMiB",L"256",L"[History]");
     if(!settings_file::Find(text,L"HookAllSubProcesses",L"[Misc]").present)
         settings_file::Set(text,L"HookAllSubProcesses",L"1",L"[Misc]");
+    // Storage is INI-only. Keep edits made after the process read its settings.
+    if(!settings_file::Find(text,L"FloggfyDataLocation",L"[Storage]").present)
+        settings_file::Set(text,L"FloggfyDataLocation",L"0",L"[Storage]");
+    if(!settings_file::Find(text,L"FloggfyLogDir",L"[Storage]").present)
+        settings_file::Set(text,L"FloggfyLogDir",L"\"{SpotDir}/Floggfy\"",L"[Storage]");
     const auto log=settings_file::Find(text,L"LogLevel",L"[Debug]");
     if(!log.present||log.duplicate||(log.raw_value!=L"0"&&log.raw_value!=L"1"&&log.raw_value!=L"2"&&log.raw_value!=L"4"))
         settings_file::Set(text,L"LogLevel",L"1",L"[Debug]");
+    unsigned log_mib=0;
+    if(!ParseUnsignedSetting(settings_file::Find(text,L"LogMaxMiB",L"[Debug]"),1,1024,log_mib))
+        settings_file::Set(text,L"LogMaxMiB",L"5",L"[Debug]");
     for(const auto& flag:restart_flags) {
         const auto* option=SectionFor(flag.key);const auto* section=option?option->section:L"[To Disk]";
         if(!settings_file::Find(text,flag.key,section).present)
@@ -421,6 +436,22 @@ static bool ReadDownloads(const std::wstring& path) {
     const auto legacy=GetPrivateProfileIntW(L"History",L"Enabled",1,path.c_str());
     return GetPrivateProfileIntW(L"To Disk",L"Downloads",legacy,path.c_str())!=0;
 }
+// Keep templates raw for persistence; resolving them performs no filesystem I/O.
+static bool ReadStorageOptions(Settings& target,std::wstring_view text) {
+    const auto location=settings_file::Find(text,L"FloggfyDataLocation",L"[Storage]");
+    unsigned parsed=0;
+    const bool valid=ParseUnsignedSetting(location,0,2,parsed);
+    target.floggfy_data_location=valid?parsed:0;
+    target.floggfy_data_location_invalid=location.present&&!valid;
+    const auto directory=settings_file::Find(text,L"FloggfyLogDir",L"[Storage]");
+    if(directory.present) {
+        target.floggfy_log_dir=std::wstring(directory.value);
+        const auto& raw=target.floggfy_log_dir;
+        target.floggfy_log_dir_invalid=directory.duplicate||raw.size()<2||raw.front()!=L'"'||raw.back()!=L'"';
+        if(!target.floggfy_log_dir_invalid)target.floggfy_log_dir=raw.substr(1,raw.size()-2);
+    }
+    return !location.present||!directory.present;
+}
 void InitSettings(HMODULE proxy) {
     ini=StartupSettingsPath(proxy);
     if(ini.empty())return;
@@ -437,6 +468,7 @@ void InitSettings(HMODULE proxy) {
     settings.flac=GetPrivateProfileIntW(L"To Disk",L"FLAC",1,ini.c_str())!=0;
     bool startup_options_pending=false;
     settings.marked_when_downloaded=ReadCategorizedInt(file,L"MarkedWhenDownloaded",1,&startup_options_pending)!=0;
+    startup_options_pending|=ReadStorageOptions(settings,file.text);
     startup_options_pending|=ReadFilenameOptions(settings,file);
     startup_options_pending|=ReadCaptureSpeed(settings,file);
     startup_options_pending|=ReadEnrichmentFallbacks(settings,file);
@@ -449,6 +481,7 @@ void InitSettings(HMODULE proxy) {
     startup_options_pending|=ReadBlockUpdates(settings,file);
     startup_options_pending|=ReadDirectCrashDumpsToNull(settings,file);
     startup_options_pending|=file.ReadChoice(CategorizedValue(file.text,L"LogLevel"),settings.log_level,1,{0,1,2,4});
+    startup_options_pending|=ReadLogMaxMiB(settings,file.text);
     startup_options_pending|=file.readable&&(settings_file::Find(file.text,L"Log").present||settings_file::Find(file.text,L"DebugLog").present);
     startup_options_pending|=ReadRestartOptions(settings,file);
     startup_options_pending|=ReadMatcherOptions(settings,file);
@@ -468,7 +501,10 @@ void InitSettings(HMODULE proxy) {
     downloads_enabled=settings.downloads; ogg_enabled=settings.ogg; flac_enabled=settings.flac; aac_enabled=settings.aac;
     capture_speed_value=LONG(settings.capture_speed);
     log_level_value=LONG(settings.log_level);networking_enabled=settings.debug_networking;connect_logging_enabled=settings.debug_connect;hook_diagnostics_enabled=settings.debug_hook_diagnostics;
+    InterlockedExchange(&log_max_mib_value,LONG(settings.log_max_mib));
     StartLogger();
+    if(FloggfyDataRoot(settings,settings.root).empty())
+        LogEvent(LogKind::Warning,"warning","Floggfy storage setting is invalid; catalog persistence unavailable and logs remain local until corrected");
     settings_signal=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     persist_done=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     HANDLE thread=settings_signal&&persist_done ? CreateThread(nullptr,0,PersistSettings,nullptr,0,nullptr) : nullptr;
@@ -513,11 +549,21 @@ bool ReadDirectCrashDumpsToNullSetting(HMODULE proxy) noexcept {
 bool DirectCrashDumpsToNull() {
     SharedSrw guard(lock);return settings.downloads&&settings.direct_crash_dumps_to_null;
 }
+std::size_t ReadLogMaxBytesSetting(HMODULE proxy) noexcept {
+    try {
+        const auto path=StartupSettingsPath(proxy);
+        if(path.empty())return 5u*1024*1024;
+        const settings_file::Snapshot file(path);
+        Settings parsed;ReadLogMaxMiB(parsed,file.text);
+        return std::size_t(parsed.log_max_mib)*1024*1024;
+    }catch(...){return 5u*1024*1024;}
+}
 Settings GetSettings() {
     SharedSrw guard(lock);return settings;
 }
 bool LoggingEnabled() { return LogLevel()!=0; }
 unsigned LogLevel() {return unsigned(InterlockedCompareExchange(&log_level_value,0,0));}
+std::size_t LogMaxBytes() noexcept {return std::size_t(InterlockedCompareExchange(&log_max_mib_value,0,0))*1024*1024;}
 bool DebugLoggingEnabled() { return LogLevel()>=4; }
 bool ConnectLoggingEnabled() { return connect_logging_enabled!=0 && DebugLoggingEnabled(); }
 bool NetworkingLoggingEnabled() { return networking_enabled!=0 && DebugLoggingEnabled(); }
@@ -601,7 +647,7 @@ bool SetCaptureSpeed(unsigned speed) {
 }
 bool SetSaveLocation(const std::wstring& root) {
     if(root.empty() || root.size()>2047 || !(root.size()>2 && (root[1]==L':' || root.rfind(L"\\\\",0)==0))) return false;
-    DWORD attributes=GetFileAttributesW(WindowsPath(root).c_str());
+    const auto attributes=win32::DirectoryAttributes(WindowsPath(root));
     if(attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&FILE_ATTRIBUTE_DIRECTORY)) return false;
     if(attributes==INVALID_FILE_ATTRIBUTES && !win32::PathMissing(GetLastError())) return false;
     auto next_root=root,next_location=root;const bool music=IsMusic(root);

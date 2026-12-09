@@ -74,13 +74,14 @@ void Publish(const std::shared_ptr<Job>& job,const PlaylistDetails& details) {
 }
 DWORD WINAPI DetailsWorker(void* value) {
     const std::unique_ptr<std::shared_ptr<Job>> owner(static_cast<std::shared_ptr<Job>*>(value));
-    const auto job=*owner;bool updated=false;
+    const auto job=*owner;bool updated=false,missing=false;
     try {
         PlaylistDetails details;std::wstring error;
         if(CurrentRoot(job.get())) {
             updated=job->work==Work::ReadDetails?
                 ReadPlaylistDetails(job->options.root,job->context_uri,details,error):
                 UpdatePlaylistDetails(job->assembly.snapshot,job->options,details,error,CurrentRoot,job.get());
+            missing=!updated&&job->work==Work::ReadDetails&&error.empty();
             if(updated&&CurrentRoot(job.get()))Publish(job,details);
         }
     }catch(...) {/* Background reads never interrupt playback with dialogs. */}
@@ -91,6 +92,8 @@ DWORD WINAPI DetailsWorker(void* value) {
             state.retries=0;
             if(job->work==Work::UpdateDetails)state.snapshot_pending=false;
             state.next_refresh=state.snapshot_pending?0:GetTickCount64()+60000;
+        }else if(missing) {
+            state.snapshot_pending=true;state.next_refresh=0;
         }else if(job->work==Work::UpdateDetails||!state.snapshot_pending)RetryDetails(state);
     }
     return 0;

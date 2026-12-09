@@ -47,6 +47,9 @@ struct AacFile {
 inline constexpr uint64_t AacConstructionMemoryLimit=uint64_t{512}<<20;
 // Includes both retained source and extracted packets. Implemented by SpAC.
 bool AacExtractionFitsBudget(size_t source_capacity,size_t source_size,size_t packet_count);
+// Checks the codec ceiling and reports scratch beyond the retained source.
+bool PlanAacExtraction(const AacInfo&,size_t source_capacity,size_t source_size,size_t& incremental_peak);
+enum class AacWriteFailure { None,InvalidOrUnsupported,ResourceLimit };
 struct AacMemoryPlan {
     uint64_t peak_bytes=0,output_capacity=0;
     uint64_t retained_bytes=0,incremental_peak_bytes=0;
@@ -67,8 +70,7 @@ bool EstimateAacConstructionMemory(uint64_t packet_count,uint64_t packet_bytes,
 // Failure leaves plan empty and all caller inputs intact.
 bool PlanAacM4a(const AacInfo&,const std::vector<std::vector<uint8_t>>& packets,
                const Tags&,AacMemoryPlan& plan,
-               uint64_t external_retained_source_capacity=0) noexcept;
-enum class AacWriteFailure { None,InvalidOrUnsupported,ResourceLimit };
+               uint64_t external_retained_source_capacity=0,AacWriteFailure* failure=nullptr) noexcept;
 // Remux original access units into M4A, including known source priming/trimming.
 // Clears/releases an old output before construction; output cannot alias input.
 // Callers retaining source/prior artifact bytes must supply their live capacities.

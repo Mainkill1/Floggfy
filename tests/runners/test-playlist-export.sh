@@ -9,5 +9,5 @@ x86_64-w64-mingw32-gcc -std=c11 -Os -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DQS=0 
 x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" -municode -ffunction-sections -fdata-sections \
  tests/windows_playlist_export_test.cpp native/ui/playlist_store.cpp native/ui/playlist_export_protocol.cpp native/media/library_layout.cpp \
  native/media/marked_recording.cpp native/media/marked_recording_windows.cpp \
- "$floggfy_playlist_root/sqlite3.o" -Wl,--gc-sections -o "$floggfy_playlist_root/export-test.exe"
+ "$floggfy_playlist_root/sqlite3.o" -Wl,--gc-sections,--wrap=sqlite3_step -lole32 -o "$floggfy_playlist_root/export-test.exe"
 "$floggfy_playlist_root/export-test.exe" "$(wslpath -w "$floggfy_playlist_root/Media")"

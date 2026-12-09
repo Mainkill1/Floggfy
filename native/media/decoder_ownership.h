@@ -101,7 +101,8 @@ public:
     bool BindCaptureExact(std::uint64_t capture_token,const std::string& playback_id,
                           const std::string& uri,std::uint64_t listen_generation,
                           double observed,bool source_complete=false,
-                          const char** rejection_reason=nullptr);
+                          const char** rejection_reason=nullptr,
+                          std::uint64_t mp3_rewind_predecessor=0);
     void ObservePlayback(const std::string& playback_id,const std::string& uri,
                          std::uint64_t listen_generation,double observed);
     void ObserveTransition(const std::string& playback_id,const std::string& uri,

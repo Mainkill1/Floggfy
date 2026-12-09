@@ -198,14 +198,31 @@ AacParse SpacStream::Push(const uint8_t* bytes,size_t size) {
     if(complete_)std::vector<uint8_t>().swap(pending_);
     return complete_?AacParse::Complete:AacParse::NeedMore;
 }
-bool AacExtractionFitsBudget(size_t source_capacity,size_t source_size,size_t packet_count) {
+static size_t ExtractionPacketSlots(const AacInfo& info) noexcept {
+    if(!info.samples_per_packet)return 0;
+    const uint64_t samples=uint64_t(info.total_samples)+info.priming;
+    const auto expected=(samples+info.samples_per_packet-1)/info.samples_per_packet;
+    return expected<=frame_limit?size_t(std::min(frame_limit,expected+1)):0;
+}
+static bool ExtractionMemory(size_t source_capacity,size_t source_size,size_t packet_count,
+                             size_t& incremental_peak) noexcept {
+    incremental_peak=0;
     if(source_size>source_capacity || source_capacity>AacConstructionMemoryLimit ||
        !packet_count || packet_count>frame_limit) return false;
     // Original source + restored packets + exact reserved vector slots. A shared
     // prefix adds at most one byte per packet; allow 32 allocator bytes each.
     const uint64_t packet_objects=uint64_t(packet_count)*(sizeof(std::vector<uint8_t>)+33);
-    const uint64_t required=uint64_t(source_capacity)+source_size+packet_objects+page_limit+config_limit;
-    return required<=AacConstructionMemoryLimit;
+    const uint64_t additional=source_size+packet_objects+page_limit+config_limit;
+    if(additional>AacConstructionMemoryLimit-source_capacity)return false;
+    incremental_peak=size_t(additional);
+    return true;
+}
+bool AacExtractionFitsBudget(size_t source_capacity,size_t source_size,size_t packet_count) {
+    size_t incremental_peak;
+    return ExtractionMemory(source_capacity,source_size,packet_count,incremental_peak);
+}
+bool PlanAacExtraction(const AacInfo& info,size_t source_capacity,size_t source_size,size_t& incremental_peak) {
+    return ExtractionMemory(source_capacity,source_size,ExtractionPacketSlots(info),incremental_peak);
 }
 bool ReadSpac(const std::vector<uint8_t>& source,AacInfo& info,std::vector<std::vector<uint8_t>>& packets,std::string& error) {
     // Capture already has a tighter global memory budget; this publication API
@@ -235,8 +252,7 @@ bool ReadSpac(const std::vector<uint8_t>& source,AacInfo& info,std::vector<std::
         const auto result=stream.ParsePage(source.data()+cursor,layout,&extracted);
         if(result==AacParse::Invalid||result==AacParse::Unsupported){error="SpAC checksum, codec or frame continuity rejected";return false;}
         if(layout.setup) {
-            const auto& config=stream.info;
-            const auto expected=std::min(frame_limit,(uint64_t(config.total_samples)+config.priming+config.samples_per_packet-1)/config.samples_per_packet+1);
+            const auto expected=ExtractionPacketSlots(stream.info);
             if(!AacExtractionFitsBudget(size_t(source.capacity()+retained),source.size(),size_t(expected))) {
                 error="SpAC extraction memory budget exceeded";return false;
             }

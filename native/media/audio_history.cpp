@@ -4,6 +4,7 @@
 #include "ogg_tags.h"
 #include "flac_history_core.h"
 #include "../tooling/history_settings.h"
+#include "../tooling/runtime_paths.h"
 #include "download_policy.h"
 #include "../tooling/hook_init_state.h"
 #include "../tooling/hook_rollback.h"
@@ -48,6 +49,7 @@
 #include "recording_formats.h"
 #include "recording_file.h"
 #include "../vendor/minhook/include/MinHook.h"
+#include <objbase.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -285,7 +287,7 @@ static void QueuePlaybackBoundary(uintptr_t context,unsigned epoch,
     probe->generation=++decoder_input_generation;
     probe->playback_id=instance;if(probe->state!=DecoderInputState::Capturing)probe->state=DecoderInputState::Probing;
     if(count==capacity){RecordCaptureQueueLossLocked(context,epoch,0);probe->state=DecoderInputState::Rejected;return;}
-    auto& boundary=PushEncodedSlotLocked(context,AudioEventKind::Mp3Boundary,nullptr,0,time,epoch,probe->generation);
+    auto& boundary=PushEncodedSlotLocked(context,AudioEventKind::Mp3Boundary,instance.data(),instance.size(),time,epoch,probe->generation);
     boundary.format=probe->prior_inflight?1:0;boundary.input_length=prior_generation;
     if(event)SetEvent(event);
 }
@@ -765,6 +767,8 @@ static void ResetPlaybackIdentityBridge(bool reset_sequence=false) noexcept {
     playback_identity_metadata_generation=0;
     ReleaseSRWLockExclusive(&playback_identity_lock);
 }
+constexpr double mp3_duration_tolerance=.25;
+constexpr double rewind_start_position=1.0;
 struct Capture {
     RecordCounter stream_counter;
     Stream stream;
@@ -777,10 +781,12 @@ struct Capture {
     size_t retained_reserved=0;
     SpacStream spac;
     Mp3Info mp3_info,mp3_scan;
-    uint64_t mp3_pending_generation=0;
+    uint64_t mp3_pending_generation=0,mp3_rewind_predecessor=0;
     size_t mp3_end_checked_bytes=0;
     size_t mp3_marker=std::numeric_limits<size_t>::max(),mp3_cut=std::numeric_limits<size_t>::max();
     bool mp3_source_staged=false,mp3_prior_uncertain=false;double mp3_bound_duration=0;
+    double mp3_ready_boundary_at=0;
+    std::array<unsigned char,playback_identity::kInstanceBytes> mp3_ready_playback_id{};
     FlacInfo flac;
     FlacCoverage coverage;
     FlacCaptureReader flac_source;
@@ -819,14 +825,24 @@ struct Capture {
     std::wstring unmatched_name;
     std::vector<UnmatchedAttempt> unmatched_attempts;
     std::string publication_error;
+    std::optional<ConstructionMemoryDenial> construction_memory_denial;
     std::string retention_reason;
     std::map<uint64_t,unsigned> matcher_reports;
     std::map<uint64_t,const char*> native_decisions;
+    struct NativeNotice {
+        uint64_t generation=0;
+        double duration=0;
+        const char* reason="unknown";
+        std::array<char,sizeof("spotify:episode:0000000000000000000000")> uri{};
+    } native_notice;
     MatcherSnapshot matcher_snapshot;
     MatcherSnapshotEmissionState matcher_emission;
     uint64_t matcher_signature=0,matcher_diagnostic_id=0;
-    bool queue_wait_reported=false;
+    bool queue_wait_reported=false,pending_notice_reported=false;
     CompressedBuffer data;
+    bool UncommittedConstructionMemoryDenial() const {
+        return construction_memory_denial&&!publication_committed&&!format_receipt.committed;
+    }
     size_t Capacity() const {
         size_t size=sizeof(Capture)+data.capacity()+flac_source.MemoryUsage()+(aac?spac.MemoryUsage():0)+
             publication_source.capacity()+publication_artifact.Capacity()+format_receipt.Capacity()+committed_destination.capacity()*sizeof(wchar_t)+
@@ -938,7 +954,7 @@ static FinalCaptureValidation ValidateFinalCapture(const Capture& capture) {
         if(!InspectMp3Source(capture.data,parsed,error))return ValidationResult(capture,FinalCaptureValidation::Invalid,"mp3-source-inspection-failed");
         // A source boundary can close a frame-aligned truncated prefix.
         if(!parsed.DeclaredComplete()&&(!capture.mp3_source_closed||capture.mp3_bound_duration<=0||
-            std::fabs(parsed.Duration()-capture.mp3_bound_duration)>.25))
+            std::fabs(parsed.Duration()-capture.mp3_bound_duration)>mp3_duration_tolerance))
             return ValidationResult(capture,FinalCaptureValidation::Incomplete,"mp3-no-declared-completion-or-corroborated-end");
         const bool valid=parsed.rate==capture.mp3_info.rate&&parsed.channels==capture.mp3_info.channels&&
             parsed.frames==capture.mp3_info.frames&&parsed.samples==capture.mp3_info.samples&&
@@ -1009,7 +1025,8 @@ struct ReleaseAuditLease {
     }
 };
 static void EmitMatcherSnapshot(Capture&,MatcherReason) noexcept;
-static void TraceCaptureDisposition(const Capture&,const char*,const char*) noexcept;
+static void TraceCaptureDisposition(const Capture&,const char*,const char*,const char* queue="not-queued",
+                                    const char* release_reason=nullptr) noexcept;
 static bool UnboundOggSequenceGap(const Capture& capture) noexcept {
     return !capture.mp3&&!capture.aac&&!capture.lossless&&
         capture.bound_identity.empty()&&capture.stream.rejection==OggRejection::Sequence;
@@ -1057,7 +1074,7 @@ static void CheckBeforeRelease(Capture& capture,const char* reason,
         ownership::OwnershipReasonName(binding.reason),
         static_cast<unsigned long long>(capture.capture_token));
     DecisionLog(line);
-    TraceCaptureDisposition(capture,"released",result);
+    TraceCaptureDisposition(capture,"released",result,"not-queued",reason);
 }
 using Heard=RecordingMetadata;
 static double DeclaredCaptureDuration(const Capture& capture) {
@@ -1071,6 +1088,42 @@ static double DeclaredCaptureDuration(const Capture& capture) {
 }
 static bool DurationMismatch(double duration,double expected,unsigned tolerance_ms) {
     return std::fabs(duration-expected)>tolerance_ms/1000.0+1e-6;
+}
+static bool NoticeSourceComplete(const Capture& capture) noexcept {
+    return capture.final_validation==int(FinalCaptureValidation::Valid)||
+        (capture.mp3?capture.mp3_info.DeclaredComplete():capture.CompleteCoverage());
+}
+static void LogRecordingStatus(const Capture& capture,const char* state,const char* reason,const char* queue) noexcept {
+    if(!LoggingEnabled())return;
+    const auto& candidate=capture.native_notice;
+    const auto* associated=capture.association?&*capture.association:nullptr;
+    const auto* uri=associated&&ValidSpotifyMediaUri(associated->media.spotify_uri)?associated->media.spotify_uri.c_str():"unknown";
+    const auto expected=associated?associated->media.duration:candidate.duration;
+    const auto declared=DeclaredCaptureDuration(capture);
+    const auto duration=capture.mp3&&!declared?capture.mp3_scan.Duration():declared;
+    char source_ms[32]="unknown",expected_ms[32]="unknown";
+    if(duration>0)snprintf(source_ms,sizeof(source_ms),"%.3f",duration*1000);
+    if(expected>0)snprintf(expected_ms,sizeof(expected_ms),"%.3f",expected*1000);
+    const char* validation=capture.final_validation<0?"unevaluated":
+        capture.final_validation==int(FinalCaptureValidation::Valid)?"valid":
+        capture.final_validation==int(FinalCaptureValidation::Incomplete)?"incomplete":"invalid";
+    char line[700];
+    snprintf(line,sizeof(line),
+        "state=%s capture=%llu epoch=%u codec=%s bytes=%llu reader_complete=%d validation=%s validation_reason=%s source_ms=%s expected_ms=%s metadata=%llu association=%s uri=%s candidate_metadata=%llu candidate_uri=%s native_reason=%s queue=%s committed=%d reason=%s",
+        state,static_cast<unsigned long long>(capture.capture_token),capture.capture_epoch,
+        capture.mp3?"mp3":capture.lossless?"flac":capture.aac?"aac":"vorbis",
+        static_cast<unsigned long long>(capture.bytes),NoticeSourceComplete(capture),validation,
+        capture.final_validation<0?"unevaluated":capture.validation_reason,source_ms,expected_ms,
+        static_cast<unsigned long long>(associated?associated->generation:0),
+        associated?(capture.exact_identity?"native":"weak"):"none",uri,
+        static_cast<unsigned long long>(candidate.generation),candidate.uri[0]?candidate.uri.data():"unknown",
+        candidate.reason,queue,capture.publication_committed||capture.format_receipt.committed,reason);
+    try {LogEvent(LogKind::Notice,"recording",line);}catch(...) { /* Logging cannot change publication or release. */ }
+}
+static void ReportPendingRecording(Capture& capture,const char* reason) noexcept {
+    if(!LoggingEnabled()||capture.pending_notice_reported||capture.queue_wait_reported)return;
+    capture.pending_notice_reported=true;
+    LogRecordingStatus(capture,"pending",reason,"not-queued");
 }
 static const char* FlacReaderDetail(const char* reason) noexcept {
     if(!reason)return "reader reason unavailable";
@@ -1089,7 +1142,12 @@ static const char* FlacReaderDetail(const char* reason) noexcept {
     if(!std::strcmp(reason,"complete")||!std::strcmp(reason,"complete_recovered"))return "all declared source samples verified";
     return "source verification incomplete";
 }
-static void TraceCaptureDisposition(const Capture& capture,const char* event,const char* reason) noexcept {
+static void TraceCaptureDisposition(const Capture& capture,const char* event,const char* reason,
+                                    const char* queue,const char* release_reason) noexcept {
+    if(!std::strcmp(event,"released")&&capture.bytes&&
+       (capture.association||capture.native_notice.generation||NoticeSourceComplete(capture)))
+        LogRecordingStatus(capture,capture.publication_committed||capture.format_receipt.committed?"released":"discarded",
+            release_reason?release_reason:reason,queue);
     if(capture.lossless&&!capture.flac_source.complete&&!capture.bound_identity.empty()&&
        !std::strcmp(event,"released")) {
         char detail[640];snprintf(detail,sizeof(detail),
@@ -1367,8 +1425,10 @@ static bool ReserveConstruction(Capture& capture,size_t incremental_peak) {
     const auto accounted=capture.publication_reserved;
     const auto other=pending>=accounted?pending-accounted:0;
     const auto active=capture_reserved.load();
-    if(active>limit||other>limit-active||owned>limit-active-other||
-       incremental_peak>limit-active-other-owned)return false;
+    if(const auto denial=CheckConstructionMemory(owned,incremental_peak,other,active,limit)) {
+        capture.construction_memory_denial=denial;
+        return false;
+    }
     // Direct nonqueued publication probes have no global job lease. Normal
     // worker jobs keep their construction charge until ownership reconciles.
     if(accounted) {
@@ -1378,15 +1438,20 @@ static bool ReserveConstruction(Capture& capture,size_t incremental_peak) {
     }
     return true;
 }
-struct PublicationSourceError {Publication status;const char* detail;};
-static std::optional<PublicationSourceError> PreparePublicationSource(Capture& capture) {
+struct PublicationPreparationError {Publication status;std::string detail;};
+static constexpr char aac_extraction_limit[]="AAC extraction exceeds the 512 MiB codec construction limit; no file published";
+static std::optional<PublicationPreparationError> PreparePublicationSource(Capture& capture) {
     if(capture.publication_source_validated)return {};
     auto& source=capture.publication_source;
     if(source.empty()) {
         if(CachedFinalValidation(capture)!=FinalCaptureValidation::Valid)
-            return PublicationSourceError{Publication::Rejected,"final cached capture validation failed; no file published"};
-        if(!ReserveConstruction(capture,capture.data.size()))
-            return PublicationSourceError{Publication::Blocked,"flatten construction memory unavailable; source retained"};
+            return PublicationPreparationError{Publication::Rejected,"final cached capture validation failed; no file published"};
+        const auto source_size=capture.data.size();
+        size_t extraction;
+        if(capture.aac&&!PlanAacExtraction(capture.spac.info,source_size,source_size,extraction))
+            return PublicationPreparationError{Publication::Rejected,aac_extraction_limit};
+        if(!ReserveConstruction(capture,source_size))
+            return PublicationPreparationError{Publication::Blocked,"flatten construction memory unavailable; source retained"};
         source=capture.data.Flatten();
     }
     if(!capture.aac&&!capture.mp3) {
@@ -1396,27 +1461,42 @@ static std::optional<PublicationSourceError> PreparePublicationSource(Capture& c
            recording.quality.codec!=expected.codec||recording.quality.rate!=expected.rate||
            recording.quality.channels!=expected.channels||recording.quality.bits!=expected.bits) {
             if(recording.inspection_resource_failure)
-                return PublicationSourceError{Publication::Blocked,"capture inspection resources unavailable; source retained"};
-            return PublicationSourceError{Publication::Rejected,"flattened capture integrity validation failed; no file published"};
+                return PublicationPreparationError{Publication::Blocked,"capture inspection resources unavailable; source retained"};
+            return PublicationPreparationError{Publication::Rejected,"flattened capture integrity validation failed; no file published"};
         }
     }
     capture.publication_source_validated=true;
     return {};
 }
-enum class AacPreparation { Ready,ExtractionMemory,InvalidSource,MuxMemory,MuxFailed };
-static AacPreparation PreparePublicationAac(Capture& capture,const Tags& tags,
-                                            std::vector<uint8_t>& output,std::string& error) {
+static std::optional<PublicationPreparationError> PreparePublicationAac(Capture& capture,const Tags& tags,
+                                                                         std::vector<uint8_t>& output) {
     const auto& source=capture.publication_source;
+    size_t extraction;
+    if(!PlanAacExtraction(capture.spac.info,source.capacity(),source.size(),extraction))
+        return PublicationPreparationError{Publication::Rejected,aac_extraction_limit};
+    if(!ReserveConstruction(capture,extraction))
+        return PublicationPreparationError{Publication::Blocked,"AAC extraction memory unavailable; source retained"};
     AacInfo info;
     std::vector<std::vector<uint8_t>> packets;
-    const auto extraction=source.size()+size_t(capture.SourceUnits())*(sizeof(std::vector<uint8_t>)+16);
-    if(!ReserveConstruction(capture,extraction))return AacPreparation::ExtractionMemory;
-    if(!ReadSpac(source,info,packets,error))return AacPreparation::InvalidSource;
+    std::string error;
+    if(!ReadSpac(source,info,packets,error))
+        return PublicationPreparationError{Publication::Rejected,"AAC extraction failed: "+error};
     AacMemoryPlan plan;
+    AacWriteFailure failure;
     const auto external=source.capacity()+capture.publication_artifact.bytes.capacity();
-    if(!PlanAacM4a(info,packets,tags,plan,external)||plan.peak_bytes<external||
-       !ReserveConstruction(capture,size_t(plan.peak_bytes-external)))return AacPreparation::MuxMemory;
-    return MakeAacM4a(info,packets,tags,output,error,nullptr,external)?AacPreparation::Ready:AacPreparation::MuxFailed;
+    if(!PlanAacM4a(info,packets,tags,plan,external,&failure)) {
+        const auto detail=failure==AacWriteFailure::ResourceLimit
+            ?"AAC mux exceeds the 512 MiB codec construction limit; no file published"
+            :"AAC mux inputs are unsupported; no file published";
+        return PublicationPreparationError{Publication::Rejected,detail};
+    }
+    if(!ReserveConstruction(capture,size_t(plan.peak_bytes-external)))
+        return PublicationPreparationError{Publication::Blocked,"AAC mux construction memory unavailable; source retained"};
+    if(!MakeAacM4a(info,packets,tags,output,error,&failure,external)) {
+        const auto status=failure==AacWriteFailure::InvalidOrUnsupported?Publication::Rejected:Publication::RetryIO;
+        return PublicationPreparationError{status,"AAC mux failed: "+error};
+    }
+    return {};
 }
 static bool VerifiedExistingPublication(const std::wstring& path,const Catalog& catalog,RecordingFile* inspected=nullptr,
     bool allow_external=false) {
@@ -1452,12 +1532,15 @@ struct PublicationMemoryBudget {
     bool Reset() {peak=0;return ReserveConstruction(capture,0);}
 };
 static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch) {
+    c.construction_memory_denial.reset();
     PublicationMemoryBudget inspection_budget(c);
     RecordingReadMemoryScope inspection_memory(PublicationMemoryBudget::Admit,&inspection_budget);
     const std::string identity=Utf8(heard.media.artist)+" - "+Utf8(heard.media.title);
     auto finish=[&](Publication status,const char* event,const std::string& detail,bool newly_saved=false) {
         if(inspection_memory.Denied()&&(status==Publication::AlreadyPresent||status==Publication::Replan||status==Publication::RetryIO))
             status=Publication::Blocked;
+        if(status==Publication::Blocked&&c.UncommittedConstructionMemoryDenial())
+            return status; // SaveWorker logs the specific memory disposition.
         if(status==Publication::RetryIO||status==Publication::Blocked) {
             if(c.publication_error==detail)return status;
             c.publication_error=detail;
@@ -1587,37 +1670,33 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
     // object is locked. Do not take a separate stale preservation snapshot here.
     const bool had_artwork=inspected.has_artwork || superseded_vorbis.recording.has_artwork;
     resolved.recording={}; // No planning metadata retained across construction.
-    std::vector<uint8_t> tagged; std::string error;
+    std::vector<uint8_t> tagged;
     auto artifact_key=PublicationArtifactKey(catalog,tags);
     if(c.publication_artifact.bytes.empty()||!(c.publication_artifact.key==artifact_key)) {
         if(!inspection_budget.Reset())return finish(Publication::Blocked,"deferred","publication construction memory unavailable; source retained");
-        if(c.aac&&c.publication_source.empty()&&
-           !AacExtractionFitsBudget(c.data.capacity(),c.data.size(),size_t(c.SourceUnits())))
-            return finish(Publication::RetryIO,"failed","AAC extraction memory budget exceeded; no file published");
         if(const auto error=PreparePublicationSource(c))
             return finish(error->status,error->status==Publication::Blocked?"deferred":"failed",error->detail);
-        const auto& source=c.publication_source;
-        bool tagged_ok=false;
         if(c.aac) {
-            const auto prepared=PreparePublicationAac(c,tags,tagged,error);
-            if(prepared==AacPreparation::ExtractionMemory)
-                return finish(Publication::Blocked,"deferred","AAC extraction memory unavailable; source retained");
-            if(prepared==AacPreparation::MuxMemory)
-                return finish(Publication::Blocked,"deferred","AAC mux construction memory unavailable; source retained");
-            tagged_ok=prepared==AacPreparation::Ready;
+            if(const auto error=PreparePublicationAac(c,tags,tagged))
+                return finish(error->status,error->status==Publication::Blocked?"deferred":"failed",error->detail);
         } else {
+            const auto& source=c.publication_source;
             size_t metadata_bytes=0,largest_packet=0;
-            if(c.lossless) {FlacInfo info;if(ParseFlacMetadata(source,info,metadata_bytes)!=FlacParse::Valid)return finish(Publication::Blocked,"failed","invalid source metadata; source retained");}
-            else if(!c.mp3&&!LargestOggPacket(source.data(),source.size(),largest_packet))
+            if(c.lossless) {
+                FlacInfo info;size_t audio;
+                if(ParseFlacMetadata(source,info,audio,&metadata_bytes)!=FlacParse::Valid)
+                    return finish(Publication::Blocked,"failed","invalid source metadata; source retained");
+            } else if(!c.mp3&&!LargestOggPacket(source.data(),source.size(),largest_packet))
                 return finish(Publication::Blocked,"failed","invalid source packet boundaries; source retained");
             TagMemoryPlan plan;
             if(!PlanTagConstructionMemory(quality.codec,source.size(),metadata_bytes,largest_packet,tags,plan)||
                !ReserveConstruction(c,plan.incremental_peak))
                 return finish(Publication::Blocked,"deferred","tag construction memory unavailable; source retained");
-            if(c.mp3)tagged_ok=MakeOwnedMp3(source.data(),source.size(),tags,tagged,error);
-            else tagged_ok=c.lossless ? TagFlac(source,tags,tagged,error) : TagOgg(source,tags,tagged,error);
+            std::string error;
+            const bool tagged_ok=c.mp3?MakeOwnedMp3(source.data(),source.size(),tags,tagged,error):
+                c.lossless?TagFlac(source,tags,tagged,error):TagOgg(source,tags,tagged,error);
+            if(!tagged_ok)return finish(Publication::RetryIO,"failed","tagging failed: "+error);
         }
-        if(!tagged_ok)return finish(Publication::RetryIO,"failed","tagging failed: "+error);
         RecordingFile prepared;
         if(!InspectCaptureRecording(c,tagged,prepared,tagged.capacity())||!prepared.complete||!MatchesRecording(prepared,catalog)) {
             if(prepared.inspection_resource_failure)
@@ -1664,7 +1743,8 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
         SavedAudioDetails(quality,published_bytes),publication==FilePublication::Saved);
 }
 struct SaveJob {std::unique_ptr<Capture> capture;Heard heard;unsigned epoch=0;size_t reserved=0;
-    bool unmatched=false;std::string correlation;unsigned retry_attempt=0;RecordCounter metadata_counter;};
+    bool unmatched=false;std::string correlation;unsigned retry_attempt=0,memory_retry_attempt=0;
+    RecordCounter metadata_counter;};
 static BoundedQueue<SaveJob,2> saves;
 struct ReleaseAuditJob {
     std::unique_ptr<Capture> capture;
@@ -1839,6 +1919,9 @@ static void ProcessFilenameCheck(const FilenameCheck& check) {
                         LogEvent(LogKind::Failure,"failed","metadata update failed; existing file retained | "+identity);
                 }
                 if(!current())return true;
+                // An unchanged recording can still be absent from the Saved index.
+                if(result==FileMetadataUpdate::Skipped&&resolved.recording.owned&&check.settings.marked_when_downloaded)
+                    QueueMarkedFile(check.settings.root,resolved.path);
                 const auto playback_key=check.catalog.spotify_uri+"\x1f"+check.playback_instance;
                 if(result!=FileMetadataUpdate::Failed&&resolved.recording.owned&&check.settings.auto_skip_downloaded&&
                    check.catalog.kind!=MediaKind::Podcast&&playback_key!=last_auto_skip_playback&&
@@ -1872,7 +1955,9 @@ struct ArchiveReservation {
     ~ArchiveReservation(){if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);}
 };
 static Publication PublishUnmatched(SaveJob& job) {
-    auto& capture=*job.capture;const auto settings=GetSettings();
+    auto& capture=*job.capture;
+    capture.construction_memory_denial.reset();
+    const auto settings=GetSettings();
     const auto outcome=[&](Publication status,const char* reason) {
         TraceCaptureDisposition(capture,"unmatched-publication-detail",reason);return status;
     };
@@ -1880,7 +1965,7 @@ static Publication PublishUnmatched(SaveJob& job) {
         return outcome(Publication::Cancelled,"downloads-disabled-capture-epoch-changed-or-save-unmatched-disabled");
     if(const auto error=PreparePublicationSource(capture)) {
         if(error->status==Publication::Rejected)LogEvent(LogKind::Failure,"failed",error->detail);
-        return outcome(error->status,error->detail);
+        return outcome(error->status,error->detail.c_str());
     }
     const auto fail=[&](const char* reason) {
         if(capture.publication_error!=reason) {
@@ -1898,14 +1983,11 @@ static Publication PublishUnmatched(SaveJob& job) {
         capture.unmatched_name=std::wstring(stamp)+guid;
     }
     if(capture.aac&&capture.publication_artifact.bytes.empty()) {
-        std::string error;
         std::vector<uint8_t> packaged;
-        switch(PreparePublicationAac(capture,{},packaged,error)) {
-            case AacPreparation::Ready:break;
-            case AacPreparation::ExtractionMemory:return outcome(Publication::Blocked,"aac-extraction-memory-unavailable");
-            case AacPreparation::InvalidSource:return fail("could not extract unmatched AAC");
-            case AacPreparation::MuxMemory:return outcome(Publication::Blocked,"aac-packaging-plan-or-memory-unavailable");
-            case AacPreparation::MuxFailed:return fail("could not package unmatched AAC");
+        if(const auto error=PreparePublicationAac(capture,{},packaged)) {
+            if(error->status==Publication::RetryIO)return fail(error->detail.c_str());
+            if(error->status==Publication::Rejected)LogEvent(LogKind::Failure,"failed",error->detail);
+            return outcome(error->status,error->detail.c_str());
         }
         capture.publication_artifact.bytes=std::move(packaged);
     }
@@ -2014,12 +2096,31 @@ static DWORD WINAPI SaveWorker(LPVOID) {
             const DWORD wait=deadline?DWORD(*deadline<=now?0:std::min<uint64_t>(200,*deadline-now)):200;
             WaitForSingleObject(save_event,wait);continue;
         }
+        auto& capture=*job.capture;
         auto result=Publication::RetryIO;
         try {
-            result=job.unmatched?PublishUnmatched(job):Publish(*job.capture,job.heard,job.epoch);
+            result=job.unmatched?PublishUnmatched(job):Publish(capture,job.heard,job.epoch);
         } catch(...) {
             TraceCaptureDisposition(*job.capture,"publication-retry","publication-exception");
             Log(LogKind::Failure,"publication exception; completed recording retained for retry");
+        }
+        const bool memory_blocked=result==Publication::Blocked&&capture.UncommittedConstructionMemoryDenial();
+        if(memory_blocked) {
+            const auto& denial=*capture.construction_memory_denial;
+            const bool release=denial.intrinsic_oversize||job.memory_retry_attempt!=0;
+            const auto* disposition=denial.intrinsic_oversize?"recording exceeds the configured budget":
+                release?"memory still unavailable after retry":"waiting 30 seconds to retry";
+            constexpr double MiB=1024*1024;
+            char detail[384];snprintf(detail,sizeof(detail),
+                "publication memory: %s; %s | configured=%.2f MiB required=%.2f MiB (%zu bytes) "
+                "required_with_other_captures=%.2f MiB (%zu bytes) capture=%llu",
+                disposition,release?"unsaved recording released":"recording retained",
+                denial.limit/MiB,denial.intrinsic_peak/MiB,denial.intrinsic_peak,
+                denial.global_peak/MiB,denial.global_peak,static_cast<unsigned long long>(capture.capture_token));
+            Log(release?LogKind::Failure:LogKind::Warning,detail);
+            capture.publication_error.clear();
+            if(release)result=Publication::Rejected;
+            else ++job.memory_retry_attempt;
         }
         const char* outcome=result==Publication::Saved?"saved":result==Publication::AlreadyPresent?"already-present":
             result==Publication::Replan?"settings-or-metadata-changed":result==Publication::RetryIO?"retry-io":
@@ -2041,7 +2142,7 @@ static DWORD WINAPI SaveWorker(LPVOID) {
             // All retained jobs remain included in publishing_reserved, so the
             // configured RAM budget bounds this backlog without blocking fresh jobs.
             const auto after=GetTickCount64()+delay;
-            if(DebugLoggingEnabled()||stream_dump::Enabled()) {
+            if(!memory_blocked&&(DebugLoggingEnabled()||stream_dump::Enabled())) {
                 char line[220];snprintf(line,sizeof(line),
                     "publication_retry capture=%llu epoch=%u attempt=%u delay_ms=%u memory_bytes=%zu reason=%s",
                     static_cast<unsigned long long>(job.capture->capture_token),job.capture->capture_epoch,
@@ -2057,22 +2158,25 @@ static DWORD WINAPI SaveWorker(LPVOID) {
             if(check)try {ProcessFilenameCheck(*check);}catch(...) {Log(LogKind::Diagnostic,"filename check deferred");}
             continue;
         }
+        if(result==Publication::Rejected)
+            LogRecordingStatus(capture,"rejected",memory_blocked?"publication-memory-release":"publication-rejected","save-worker");
+        if(result==Publication::Cancelled)LogRecordingStatus(capture,"discarded","publication-cancelled","save-worker");
         if(result==Publication::AlreadyPresent||result==Publication::Cancelled)recording_counters.skipped.fetch_add(1,std::memory_order_relaxed);
         else if(result==Publication::Saved)
             (job.unmatched?recording_counters.unmatched:recording_counters.saved).fetch_add(1,std::memory_order_relaxed);
         job.capture.reset();job.metadata_counter.Reset();publishing_reserved.fetch_sub(job.reserved);
     }
     while(auto retry=retries.PopDue(UINT64_MAX)) {
-        TraceCaptureDisposition(*retry->capture,"released","shutdown-pending-retry");
+        TraceCaptureDisposition(*retry->capture,"released","shutdown-pending-retry","retry-pending");
         publishing_reserved.fetch_sub(retry->reserved);
     }
     if(emergency_retry) {
-        TraceCaptureDisposition(*emergency_retry->capture,"released","shutdown-emergency-retry");
+        TraceCaptureDisposition(*emergency_retry->capture,"released","shutdown-emergency-retry","retry-pending");
         publishing_reserved.fetch_sub(emergency_retry->reserved);
     }
     SaveJob pending;
     while(saves.Pop(pending)) {
-        TraceCaptureDisposition(*pending.capture,"released","shutdown-pending-publication");
+        TraceCaptureDisposition(*pending.capture,"released","shutdown-pending-publication","queued");
         pending.capture.reset();pending.metadata_counter.Reset();publishing_reserved.fetch_sub(pending.reserved);
     }
     DrainReleaseAudits();
@@ -2138,7 +2242,7 @@ struct CaptureBuffers {
     }
     template<class Streams>
     auto RetainUnresolved(Streams& streams,typename Streams::iterator item,double time,
-                          const char* reason) {
+                          const char* reason,ownership::CaptureAbortReason abort_reason=ownership::CaptureAbortReason::InvalidData) {
         auto& capture=*item->second;
         if(!capture.exact_identity)retired_evidence.RememberCapture(
             {capture.capture_token,capture.born,DeclaredCaptureDuration(capture)});
@@ -2146,7 +2250,7 @@ struct CaptureBuffers {
         capture.stream.active=false;
         TraceCaptureDisposition(capture,"retained-unresolved",reason);
         if(ownership_tracker&&capture.capture_token)
-            ownership_tracker->AbortCapture(capture.capture_token,ownership::CaptureAbortReason::InvalidData);
+            ownership_tracker->AbortCapture(capture.capture_token,abort_reason);
         return MoveToReady(streams,item);
     }
     // Lightweight evidence boundaries survive removal of unmatched bytes/records.
@@ -2448,7 +2552,14 @@ static uint64_t BindReadyCapture(CaptureBuffers& buffers,const Media& media,
     return buffers.ownership_tracker->Binding(candidate->capture_token).playback_token;
 }
 static void ReportNativeDecision(Capture& capture,const Media& media,uint64_t generation,
-                                 const ownership::DecoderOwnershipTracker& tracker,const char* reason) noexcept {
+                                 const ownership::DecoderOwnershipTracker& tracker,const char* reason,
+                                 bool candidate=false) noexcept {
+    if(candidate&&LoggingEnabled()&&capture.mp3&&capture.finished&&
+       generation>=capture.native_notice.generation&&ValidSpotifyMediaUri(media.spotify_uri)) {
+        auto& notice=capture.native_notice;
+        notice.generation=generation;notice.duration=media.duration;notice.reason=reason;
+        std::memcpy(notice.uri.data(),media.spotify_uri.c_str(),media.spotify_uri.size()+1);
+    }
     if(!DebugLoggingEnabled()&&!stream_dump::Enabled())return;
     try {
         auto& prior=capture.native_decisions[generation];
@@ -2474,11 +2585,30 @@ static uint64_t BindDirectReadyCapture(
        media.spotify_uri.rfind("spotify:track:",0)!=0)return 0;
     if(!match_count&&!DebugLoggingEnabled()&&!stream_dump::Enabled())return 0;
     const auto expected_playback=buffers.ownership_tracker->PlaybackToken(media.playback_instance);
+    const auto* record=buffers.history.Find(generation);
     Capture* candidate=nullptr;bool multiple=false;
     const auto inspect=[&](Capture& capture) {
-        const auto report=[&](const char* reason){ReportNativeDecision(capture,media,generation,*buffers.ownership_tracker,reason);};
+        const auto report=[&](const char* reason) {
+            // Traversing historical metadata is not itself evidence that it
+            // belongs to this capture. Store one relevant native observation.
+            const bool relevant=LoggingEnabled()&&capture.mp3&&capture.finished&&capture.decoder_owner&&
+                record&&record->started&&std::any_of(matches.begin(),matches.begin()+match_count,[&](const auto& match) {
+                    return match.metadata_generation==generation&&match.role==playback_identity::SnapshotRole::PlayerPlaybackId&&
+                        match.decoder==capture.decoder_owner&&match.epoch==capture.capture_epoch&&match.observed_at>0&&
+                        match.ObservedDuring(capture.born,capture.identity_closed_at);
+                });
+            ReportNativeDecision(capture,media,generation,*buffers.ownership_tracker,reason,relevant);
+        };
         if(capture.ambiguous){report("reader-marked-ambiguous");return;}
-        if(capture.mp3_source_staged){report("source-staged");return;}
+        const bool complete_mp3=capture.mp3_source_staged&&capture.mp3_info.DeclaredComplete()&&
+            std::fabs(capture.Duration()-media.duration)<=mp3_duration_tolerance;
+        const bool mp3_rewind=complete_mp3&&!capture.mp3_ready_boundary_at&&capture.mp3_rewind_predecessor&&record&&
+            record->rewind_after>=0&&capture.born>=record->rewind_after&&capture.born<=record->metadata.finish&&
+            (!record->rewind_left_start||capture.born<=record->rewind_left_start);
+        playback_identity::Instance expected{};
+        const bool mp3_ready_boundary=complete_mp3&&capture.mp3_ready_boundary_at&&
+            playback_identity::ParseInstance(media.playback_instance,expected)&&expected.bytes==capture.mp3_ready_playback_id;
+        if(capture.mp3_source_staged&&!mp3_rewind&&!mp3_ready_boundary){report("source-staged");return;}
         if(!capture.capture_token||!capture.decoder_owner){report("decoder-owner-unavailable");return;}
         if(!match_count){report("no-native-id-match-for-metadata");return;}
         bool exact=false,inherited=false;
@@ -2489,12 +2619,12 @@ static uint64_t BindDirectReadyCapture(
                matches[index].role==playback_identity::SnapshotRole::PlayerPlaybackId&&
                matches[index].decoder==capture.decoder_owner) {
                 const auto& match=matches[index];
-                if(match.ObservedDuring(capture.born,capture.identity_closed_at))exact=true;
+                if(match.ObservedDuring(capture.born,capture.identity_closed_at)&&
+                   (!mp3_ready_boundary||(match.epoch==capture.capture_epoch&&match.observed_at>=capture.mp3_ready_boundary_at)))exact=true;
                 if(!inherited&&match.observed_at>0&&match.observed_at<capture.born) {
                     // A first native snapshot can precede the first bytes of a
                     // cold stream. Only an existing metadata/source lifecycle
                     // makes this an inherited ID rather than ordinary UI lag.
-                    const auto* record=buffers.history.Find(generation);
                     inherited=record&&record->metadata.start<capture.born;
                     const auto older_source=[&](const Capture& other) {
                         if(&other==&capture||other.decoder_owner!=capture.decoder_owner||
@@ -2507,7 +2637,9 @@ static uint64_t BindDirectReadyCapture(
                 }
             }
         if(!exact){report("no-native-id-in-capture-lifetime");return;}
-        if(inherited) {
+        if(mp3_rewind||mp3_ready_boundary) {
+            if(CachedFinalValidation(capture)!=FinalCaptureValidation::Valid){report("invalid-staged-mp3-source");return;}
+        } else if(inherited) {
             // Refreshing unchanged provider bytes is not a new source identity.
             // Same-ID restarts can bind once their full codec coverage and
             // duration corroborate the metadata; a genuinely changed ID need
@@ -2537,20 +2669,23 @@ static uint64_t BindDirectReadyCapture(
     };
     buffers.ForEachCapture(inspect);
     if(!candidate||multiple) {
-        if(multiple)ReportNativeDecision(*candidate,media,generation,*buffers.ownership_tracker,"multiple-native-candidates");
+        if(multiple)ReportNativeDecision(*candidate,media,generation,*buffers.ownership_tracker,
+            "multiple-native-candidates",record&&record->started);
         return 0;
     }
     const bool already_bound=candidate->exact_identity&&candidate->listen_generation==generation;
+    const auto rewind_predecessor=candidate->mp3_source_staged&&!candidate->mp3_ready_boundary_at?candidate->mp3_rewind_predecessor:0;
     const char* rejection_reason=nullptr;
     if(!buffers.ownership_tracker->BindCaptureExact(candidate->capture_token,
         media.playback_instance,media.spotify_uri,generation,observed,
-        candidate->lossless&&candidate->flac_source.complete,&rejection_reason)) {
+        (candidate->lossless&&candidate->flac_source.complete)||rewind_predecessor,&rejection_reason,rewind_predecessor)) {
         ReportNativeDecision(*candidate,media,generation,*buffers.ownership_tracker,
-            rejection_reason?rejection_reason:"exact-bind-rejected");return 0;
+            rejection_reason?rejection_reason:"exact-bind-rejected",record&&record->started);return 0;
     }
     candidate->listen_generation=generation;
     candidate->exact_identity=true;
-    ReportNativeDecision(*candidate,media,generation,*buffers.ownership_tracker,"bound-native-id");
+    if(rewind_predecessor||candidate->mp3_ready_boundary_at)candidate->mp3_source_staged=false;
+    ReportNativeDecision(*candidate,media,generation,*buffers.ownership_tracker,"bound-native-id",record&&record->started);
     const auto binding=buffers.ownership_tracker->Binding(candidate->capture_token);
     if(!already_bound&&(DebugLoggingEnabled()||stream_dump::Enabled())) {
         char line[220];snprintf(line,sizeof(line),
@@ -2603,7 +2738,7 @@ static void BeginCaptureOwnership(Capture& capture,CaptureBuffers& buffers,
     capture.inherited_native_generations.clear();
     capture.listen_generation=0;capture.mp3_bound_duration=0;capture.mp3_source_closed=false;
     capture.matcher_reports.clear();capture.native_decisions.clear();capture.bound_identity.clear();capture.retention_reason.clear();
-    capture.queue_wait_reported=false;
+    capture.native_notice={};capture.queue_wait_reported=capture.pending_notice_reported=false;
     capture.retention_start=std::max(uint64_t(1),buffers.history.Starts());
     GetSystemTime(&capture.started_utc);
     capture.capture_epoch=epoch;
@@ -3114,7 +3249,17 @@ static void ReconcileMp3Bytes(uintptr_t context,CaptureBuffers& buffers,double t
     if(!old.data.SplitSuffix(cut,next->data,available))return;
     next->bytes=next->data.size();old.bytes=old.data.size();old.mp3_pending_generation=0;
     const auto epoch=old.capture_epoch;const auto next_generation=next->mp3_generation;
-    if(old.mp3_prior_uncertain||!CompleteMp3Capture(found,buffers,time)) {
+    if(next->mp3_source_staged&&!old.mp3_prior_uncertain&&old.exact_identity&&old.capture_token&&
+       old.mp3_scan.complete&&!old.mp3_scan.DeclaredComplete()&&
+       old.mp3_bound_duration-old.mp3_scan.Duration()>mp3_duration_tolerance&&
+       (next_info.declared_frames||next_info.declared_bytes)) {
+        // Keep the short predecessor's claim until its complete replacement
+        // and an observed rewind agree.
+        next->mp3_rewind_predecessor=old.capture_token;
+        next->mp3_scan=next_info;
+        buffers.RetainUnresolved(buffers.active,found,time,"MP3 incomplete predecessor at source restart",
+            ownership::CaptureAbortReason::Reinitialized);
+    } else if(old.mp3_prior_uncertain||!CompleteMp3Capture(found,buffers,time)) {
         buffers.RetainUnresolved(buffers.active,found,time,"MP3 source boundary before complete coverage");
     }
     BeginCaptureOwnership(*next,buffers,ownership::DecoderCodec::Mp3,context,0,time,epoch,sequence);
@@ -3124,10 +3269,30 @@ static void ReconcileMp3Bytes(uintptr_t context,CaptureBuffers& buffers,double t
         probe.prior_inflight=false;break;
     }}
 }
+static void RememberReadyMp3Boundary(const Slot& slot,CaptureBuffers& buffers) {
+    if(slot.format!=0||slot.length!=playback_identity::kInstanceBytes||!slot.input_length||
+       slot.input_generation<=slot.input_length||slot.time<=0)return;
+    Capture* selected=nullptr;
+    for(const auto& capture:buffers.ready) {
+        if(!capture->mp3||!capture->mp3_source_staged||capture->ambiguous||capture->mp3_prior_uncertain||
+           capture->capture_context!=slot.context||capture->capture_epoch!=slot.epoch||
+           capture->mp3_generation!=slot.input_length||capture->identity_closed_at||
+           !capture->mp3_source_closed||!capture->mp3_info.DeclaredComplete()||capture->finished>slot.time)continue;
+        if(selected)return;
+        selected=capture.get();
+    }
+    // A source can close while it is still staged for a successor ID. Keep
+    // the actual encoded generation for loss accounting and await exact binding.
+    if(selected&&!selected->mp3_ready_boundary_at) {
+        selected->mp3_ready_boundary_at=slot.time;
+        std::memcpy(selected->mp3_ready_playback_id.data(),slot.bytes,slot.length);
+    }
+}
 static void ProcessMp3Capture(const Slot& s,CaptureBuffers& buffers) {
     auto& active=buffers.active;auto found=active.find(s.context);
     if(s.kind==AudioEventKind::Mp3Boundary) {
-        if(found==active.end()||!found->second->mp3||found->second->capture_epoch!=s.epoch)return;
+        if(found==active.end()){RememberReadyMp3Boundary(s,buffers);return;}
+        if(!found->second->mp3||found->second->capture_epoch!=s.epoch)return;
         auto& capture=*found->second;
         if(s.format==2) {
             if(capture.mp3_source_staged) {
@@ -3365,13 +3530,28 @@ static void ProcessCaptureEvent(const Slot& s,CaptureBuffers& buffers,PlaybackQu
 // The stream reader owns completion. UI observations only enrich and associate
 // recording generations; they never revoke already captured audio.
 static uint64_t ObserveRecordingMetadata(Media media,CaptureBuffers& buffers,Media& current,double time) {
-    if(const auto* latest=buffers.history.Current();latest&&time<latest->metadata.finish)
+    const auto* latest=buffers.history.Current();
+    if(latest&&time<latest->metadata.finish)
         return latest->metadata.generation;
+    const auto prior_observed=latest?latest->metadata.finish:-1;
+    const bool same_spotify_item=latest&&time>prior_observed&&media.source==MediaSource::Spotify&&
+        current.source==MediaSource::Spotify&&!media.spotify_uri.empty()&&media.spotify_uri==current.spotify_uri&&
+        !media.playback_instance.empty()&&media.playback_instance==current.playback_instance;
     CarryBoundReadyIdentity(media,current,!buffers.unidentified_successor_uri.empty());
     RetainMetadata(media);
     const auto before=buffers.history.Starts();
     PrepareUnidentifiedSuccessor(buffers,current,media);
-    const auto& record=buffers.history.Observe(media,time);
+    auto& record=buffers.history.Observe(media,time);
+    if(same_spotify_item&&media.playing) {
+        // Bracket decoder starts with ordered Ready observations. The new
+        // header can precede or follow the first Ready after a seek.
+        if(media.explicit_control&&media.position>=0&&media.position<=rewind_start_position&&
+           current.position-media.position>1.5) {
+            record.rewind_after=prior_observed;record.rewind_left_start=0;
+        } else if(record.rewind_after>=0&&!record.rewind_left_start&&media.position>rewind_start_position) {
+            record.rewind_left_start=time;
+        }
+    }
     current=record.metadata.media;current.position=media.position;current.playing=media.playing;
     if(buffers.history.Starts()!=before)
         LogEvent(LogKind::Activity,"started",Utf8(current.artist)+" - "+Utf8(current.title));
@@ -3698,6 +3878,9 @@ static void AssociateTimingMatches(CaptureBuffers& buffers,const Settings& prefe
             continue;
         }
         if(!duration) {RecordMatcherDecision(*candidate,metadata,MatcherReason::WaitingDuration,true);continue;}
+        if(candidate->mp3_source_staged&&candidate->mp3_ready_boundary_at) {
+            RecordMatcherDecision(*candidate,metadata,MatcherReason::WaitingNativeIdentity,true,true);continue;
+        }
         if(native_fallback&&!CanMatchWithoutNativeIdentity(buffers,*candidate,metadata))continue;
         if(!native_fallback&&candidate->decoder_owner&&buffers.ownership_tracker) {
             const bool reconcile=buffers.unidentified_successor_uri==metadata.media.spotify_uri&&
@@ -3819,10 +4002,17 @@ static bool QueueRecording(std::unique_ptr<Capture>& capture,unsigned epoch,bool
     const auto capture_id=capture->capture_token;
     const auto capture_epoch=capture->capture_epoch;
     const bool matched=!unmatched&&capture->association.has_value();
+    const bool report_queued=LoggingEnabled()&&(capture->pending_notice_reported||capture->queue_wait_reported);
     if(history&&metadata_generation)job.metadata_counter=history->TakePending(metadata_generation);
     capture->publication_reserved=job.reserved;
     job.capture=std::move(capture);publishing_reserved.fetch_add(job.reserved);
     if(saves.Push(std::move(job))){
+        if(report_queued) {
+            char line[200];snprintf(line,sizeof(line),"state=queued capture=%llu epoch=%u metadata=%llu queue=%s",
+                static_cast<unsigned long long>(capture_id),capture_epoch,static_cast<unsigned long long>(metadata_generation),
+                unmatched?"unmatched":"named");
+            try {LogEvent(LogKind::Notice,"recording",line);}catch(...) { /* The queue already owns the recording. */ }
+        }
         if(DebugLoggingEnabled()||stream_dump::Enabled()) {
             char line[220];snprintf(line,sizeof(line),
                 "capture_disposition capture=%llu epoch=%u metadata=%llu event=queued reason=%s",
@@ -3836,6 +4026,7 @@ static bool QueueRecording(std::unique_ptr<Capture>& capture,unsigned epoch,bool
     }
     publishing_reserved.fetch_sub(job.reserved);capture=std::move(job.capture);capture->publication_reserved=0;
     if(!capture->queue_wait_reported) {
+        LogRecordingStatus(*capture,"pending","publication-queue-full","full");
         TraceCaptureDisposition(*capture,"retained","publication-queue-full");capture->queue_wait_reported=true;
     }
     if(history)history->ReturnPending(metadata_generation,std::move(job.metadata_counter));
@@ -3856,7 +4047,7 @@ static void CompleteSupersededMp3Captures(CaptureBuffers& buffers,double now) {
         Mp3Info info;std::string error;
         const bool valid=InspectMp3Source(capture.data,info,error);
         // Same allowance as final MP3 validation, including encoder padding.
-        const bool complete=valid&&std::fabs(info.Duration()-capture.mp3_bound_duration)<=.25;
+        const bool complete=valid&&std::fabs(info.Duration()-capture.mp3_bound_duration)<=mp3_duration_tolerance;
         if(DebugLoggingEnabled()||stream_dump::Enabled()) {
             char line[420];snprintf(line,sizeof(line),
                 "mp3_end capture=%llu metadata=%llu successor=%llu bytes=%zu decision=%s source_duration_ms=%.3f expected_duration_ms=%.3f reader_reason=%s",
@@ -3916,6 +4107,9 @@ static void ScheduleStreamPublications(CaptureBuffers& buffers,unsigned epoch,do
             if(QueueRecording(*item,epoch,false,{},&buffers.history)){item=buffers.ready.erase(item);continue;}
         } else if(expired(capture.retention_start)&&retire_capture(*item,false)) {
             item=buffers.ready.erase(item);continue;
+        } else if(capture.mp3&&NoticeSourceComplete(capture)&&(capture.association||capture.native_notice.generation)) {
+            ReportPendingRecording(capture,capture.ambiguous?"ownership-ambiguous":capture.mp3_source_staged?"source-staged":
+                capture.association?"publication-eligibility-unconfirmed":"awaiting-verified-metadata");
         }
         ++item;
     }
@@ -3927,6 +4121,12 @@ static void ScheduleStreamPublications(CaptureBuffers& buffers,unsigned epoch,do
         }
     };
     retire(buffers.active);retire(buffers.ogg_active);
+    if(const auto* current=buffers.history.Current();LoggingEnabled()&&current&&current->started)for(auto& item:buffers.active) {
+        auto& capture=*item.second;
+        if(capture.mp3&&capture.exact_identity&&capture.association&&capture.bytes&&
+           capture.association->generation!=current->metadata.generation&&current->start_number>capture.retention_start)
+            ReportPendingRecording(capture,"source-end-unconfirmed");
+    }
     for(const auto& record:buffers.history.Records())
         if(expired(record.start_number)) {
             if(DebugLoggingEnabled()||stream_dump::Enabled()) {
@@ -3986,11 +4186,8 @@ static DWORD WINAPI Worker(LPVOID) {
     };
     try {
         const auto dump_preferences=GetSettings();
-        if(dump_preferences.dump_streams) {
-            const bool started=stream_dump::Start(dump_preferences.data_root);
-            if(started)LogEvent(LogKind::Activity,"dump","DumpStreams started: "+Utf8(stream_dump::SessionFolder()));
-            else LogEvent(LogKind::Warning,"warning","DumpStreams could not start");
-        }
+        if(dump_preferences.dump_streams&&!stream_dump::Start(FloggfyDataRoot(dump_preferences,dump_preferences.root).native()))
+            LogEvent(LogKind::Warning,"warning","DumpStreams could not start");
         while(workers_running.load(std::memory_order_acquire)) {
             NoteCaptureProgress();
             double now=Now();

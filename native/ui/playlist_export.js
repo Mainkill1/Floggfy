@@ -7,7 +7,7 @@
     const playlistUri = /^spotify:playlist:[A-Za-z0-9]{22}$/;
     const mediaUri = /^spotify:(?:track|episode):[A-Za-z0-9]{22}$/;
     let service, serviceRank=0, lastRequest = 0;
-    let metadataView = {uri:"", signature:"", next:0}, probeSequence=0;
+    let metadataView = {uri:"", signature:"", next:0}, probeSequence=0, wasPlaying=false;
     const compatible = api => method(api, "getContents") && method(api, "getMetadata");
     const rememberService=(api,rank)=>{
         if(compatible(api)&&rank>serviceRank){service=api;serviceRank=rank;}
@@ -58,6 +58,14 @@
         const limit=own(page,"limit");
         return Math.min(Number.isSafeInteger(limit)&&limit>0&&limit<=250?limit:250,total-offset);
     };
+    const rowRevision = response => {
+        for(const key of ["snapshotId","snapshot_id","revision"]) {
+            const value=own(response,key);
+            if((typeof value==="string"&&value.length&&value.length<=512)||Number.isSafeInteger(value))
+                return JSON.stringify([key,value]);
+        }
+        return "";
+    };
     // A metadata revision detects same-length edits without paging the playlist.
     // Count/name still catch additions/removals/renames on older API versions.
     const metadataSignature = metadata => {
@@ -95,9 +103,12 @@
     // Context reports are cheap and continue while a user export owns the native
     // worker. Only native-assigned positive requests fetch the complete list.
     window.__floggfyPlaylistDetailsPoll = request => {
-        let uri;
-        try {uri=own(own(window.__floggfyMarkedCurrentPlayer?.()?.getState?.(), "context"), "uri");} catch (_) {}
+        let uri,state;
+        try {state=window.__floggfyMarkedCurrentPlayer?.()?.getState?.();uri=own(own(state,"context"),"uri");} catch (_) {}
         const playing=playlistUri.test(uri)?uri:"";
+        const active=!!playing&&(own(state,"isPaused")===false||own(state,"isPlaying")===true);
+        if(active&&!wasPlaying)metadataView.next=0;
+        wasPlaying=active;
         console.log("FLOGGFY_PLAYLIST_V1:0|context|"+playing);
         if(metadataView.uri!==playing) {
             metadataView={uri:playing,signature:"",next:0};++probeSequence;
@@ -132,6 +143,13 @@
                 const rows = [], identities = [],occurrences=new Set();
                 let total;
                 let pagesRead = 0;
+                let revision;
+                // Metadata and cached rows can describe different versions.
+                // Only carry an opaque token supplied alongside all the rows.
+                const observeRevision = response => {
+                    const current = rowRevision(response);
+                    revision = revision === undefined || revision === current ? current : "";
+                };
                 const consume=items=>{
                     for (const row of items) {
                         const item = itemOf(row);
@@ -153,6 +171,7 @@
                 if(snapshot) {
                     total=snapshot.items.length;
                     if(total>10000)throw Error("The playlist exceeds the 10,000-entry export limit.");
+                    observeRevision(snapshot);
                     consume(snapshot.items);
                 }else do {
                     const offset = rows.length;
@@ -164,7 +183,7 @@
                         !pageOffsetMatches(page,offset) ||
                         offset + items.length > length || (!items.length && offset < length))
                         throw Error("Could not read the complete playlist. Try exporting again.");
-                    total = length;consume(items);
+                    total = length;observeRevision(page);consume(items);
                 } while (rows.length < total);
                 // Pagination without a stable revision can mix two versions
                 // of a playlist. Verify occurrence order before publishing.
@@ -175,6 +194,7 @@
                         !pageOffsetMatches(page,offset) ||
                         offset + items.length > total || items.some((row, index) => identity(row) !== identities[offset + index]))
                         throw Error("The playlist changed while its contents were being read. Try again.");
+                    observeRevision(page);
                     offset += items.length;
                 }
                 if (own(own(player.getState(), "context"), "uri") !== uri)
@@ -183,7 +203,9 @@
                 rememberMetadata(uri,metadata);
                 const label = name(snapshot) || name(metadata) || text(own(own(metadata, "metadata"), "name")) ||
                     text(own(own(state,"context")?.metadata,"context_description")) || "Playlist";
-                emit([request, "begin", uri, encodeURIComponent(label), total]);
+                const header=[request, "begin", uri, encodeURIComponent(label), total];
+                if(revision)header.push(encodeURIComponent(revision));
+                emit(header);
                 let batch = "";
                 rows.forEach((row, index) => {
                     const line = [request, "item", index, row[0],

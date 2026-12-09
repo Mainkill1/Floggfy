@@ -1,7 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
-#include "windows_handle.h"
+#include "log_file_lock.h"
 #include "async_log.h"
 #include "history_settings.h"
+#include "runtime_paths.h"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -12,18 +13,27 @@
 #include "hook_diagnostics.h"
 #include <atomic>
 namespace history {namespace {
-constexpr size_t cap=5*1024*1024,retained_tail=4*1024*1024,batch_size=16;
+constexpr size_t batch_size=16;
+constexpr size_t line_capacity=1100;
+constexpr size_t retained_limit=8*1024*1024;
 enum class LogLane {Activity,Diagnostic,Networking,Hook};
+enum class LogWrite {Written,Busy,Failed};
+static LogWrite TryWriteCappedLog(const std::wstring& path,std::string_view line,size_t cap,DWORD wait_ms);
 struct Record {
  char event[16]{};
  char detail[768]{};
  SYSTEMTIME utc{};
  ULONGLONG observed_ms=0,sequence=0;
 };
+using RecordBatch=std::array<Record,batch_size+1>;
 struct LogQueue {
  std::array<Record,128> records{};
  size_t head=0,tail=0,count=0;
  ULONGLONG sequence=0,next_omission_report=0;
+ // Retry the same serialized batch before taking another from the queue.
+ std::array<char,(batch_size+1)*line_capacity> pending{};
+ size_t pending_size=0;
+ ULONGLONG retry_at=0;
  std::atomic<unsigned long> omitted{0};
  SRWLOCK lock=SRWLOCK_INIT;
 };
@@ -91,18 +101,20 @@ static LocalStamp ToLocalStamp(const SYSTEMTIME& utc) noexcept {
  result.offset_minutes=(LONGLONG(local_ticks.QuadPart)-LONGLONG(utc_ticks.QuadPart))/600000000LL;
  return result;
 }
-static std::string FormatLogRecord(const Record& record,bool diagnostics) {
+static size_t FormatLogRecord(const Record& record,bool diagnostics,char* line) noexcept {
  const auto stamp=ToLocalStamp(record.utc);const auto& t=stamp.time;
- const auto offset=stamp.offset_minutes<0?-stamp.offset_minutes:stamp.offset_minutes;char line[1100];
- const int length=diagnostics?std::snprintf(line,sizeof(line),
+ const auto offset=stamp.offset_minutes<0?-stamp.offset_minutes:stamp.offset_minutes;
+ const int length=diagnostics?std::snprintf(line,line_capacity,
   "%04u-%02u-%02uT%02u:%02u:%02u.%03u%c%02lld:%02lld pid=%lu mono_ms=%llu seq=%llu %s %s\r\n",
   t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,t.wMilliseconds,
   stamp.offset_minutes<0?'-':'+',offset/60,offset%60,
-  GetCurrentProcessId(),record.observed_ms,record.sequence,record.event,record.detail):std::snprintf(line,sizeof(line),
+  GetCurrentProcessId(),record.observed_ms,record.sequence,record.event,record.detail):std::snprintf(line,line_capacity,
   "%04u-%02u-%02uT%02u:%02u:%02u%c%02lld:%02lld %s %s\r\n",
   t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,
   stamp.offset_minutes<0?'-':'+',offset/60,offset%60,record.event,record.detail);
- return length>0&&length<int(sizeof(line))?std::string(line,size_t(length)):std::string{};
+ if(length>0&&length<int(line_capacity))return size_t(length);
+ SecureZeroMemory(line,line_capacity);
+ return 0;
 }
 static bool LaneEnabled(LogLane lane) noexcept {
  if(lane==LogLane::Activity)return LoggingEnabled();
@@ -122,76 +134,129 @@ static const char* LaneName(LogLane lane) noexcept {
  if(lane==LogLane::Hook)return "hook";
  return "diagnostic";
 }
-static void WriteBatch(const Record* records,size_t count,LogLane lane) noexcept {
+static LogWrite WriteBatch(std::string_view batch,LogLane lane) noexcept {
  try {
   const auto settings=GetSettings();
-  if(settings.data_root.empty()||!LaneEnabled(lane))return;
-  const bool diagnostics=lane!=LogLane::Activity;
-  std::string batch;batch.reserve(count*1100);
-  for(size_t i=0;i<count;++i)batch+=FormatLogRecord(records[i],diagnostics);
-  if(batch.empty()||!EnsureDirectory(settings.data_root))return;
-  WriteCappedLog(settings.data_root+LaneFile(lane),batch);
- }catch(...) {/* Logging failures must not stop capture or either log queue. */}
-}
-static bool Drain(LogQueue& queue,LogLane lane) noexcept {
- std::array<Record,batch_size+1> records{};
- auto count=TakeBatch(queue,records.data(),batch_size);
- const auto now=GetTickCount64();
- if(now>=queue.next_omission_report) {
-  const auto omitted=queue.omitted.exchange(0,std::memory_order_relaxed);
-  if(omitted) {
-   auto& record=records[count++];Stamp(record);
-   CopyText(record.event,sizeof(record.event),lane==LogLane::Activity?"warning":
-       lane==LogLane::Networking?"network":lane==LogLane::Hook?"hook":"debug");
-   std::snprintf(record.detail,sizeof(record.detail),"logger %s records omitted=%lu; evidence incomplete",LaneName(lane),omitted);
-   // Queue sequences describe producer records only; zero identifies this
-   // worker-generated aggregate. Never requeue it into a saturated lane.
-   queue.next_omission_report=now+5000;
+  if(settings.data_root.empty()||!LaneEnabled(lane)||batch.empty())return LogWrite::Failed;
+  const auto directory=LogDirectory(settings);
+  const auto cap=LogMaxBytes();
+  static bool storage_warning=false;
+  if(EnsureDirectory(directory)) {
+   const auto result=TryWriteCappedLog(directory+LaneFile(lane),batch,cap,0);
+   if(result==LogWrite::Written)storage_warning=false;
+   if(result!=LogWrite::Failed)return result;
   }
+  if(directory!=settings.data_root&&EnsureDirectory(settings.data_root)) {
+   if(!storage_warning) {
+    Record warning;Stamp(warning);CopyText(warning.event,sizeof(warning.event),"warning");
+    CopyText(warning.detail,sizeof(warning.detail),"configured Floggfy storage unavailable; writing logs locally");
+    char line[line_capacity];
+    const auto length=FormatLogRecord(warning,false,line);
+    storage_warning=TryWriteCappedLog(settings.data_root+L"\\Floggfy.log",{line,length},cap,0)==LogWrite::Written;
+   }
+   return TryWriteCappedLog(settings.data_root+LaneFile(lane),batch,cap,0);
+  }
+ }catch(...) {/* Logging failures must not stop capture or either log queue. */}
+ return LogWrite::Failed;
+}
+static bool Drain(LogQueue& queue,LogLane lane,RecordBatch& records) noexcept {
+ const auto now=GetTickCount64();
+ if(now<queue.retry_at)return false;
+ if(!queue.pending_size) {
+  auto count=TakeBatch(queue,records.data(),batch_size);
+  if(now>=queue.next_omission_report) {
+   const auto omitted=queue.omitted.exchange(0,std::memory_order_relaxed);
+   if(omitted) {
+    auto& record=records[count++];Stamp(record);
+    CopyText(record.event,sizeof(record.event),lane==LogLane::Activity?"warning":
+        lane==LogLane::Networking?"network":lane==LogLane::Hook?"hook":"debug");
+    std::snprintf(record.detail,sizeof(record.detail),"logger %s records omitted=%lu; evidence incomplete",LaneName(lane),omitted);
+    // Queue sequences describe producer records only; zero identifies this
+    // worker-generated aggregate. Never requeue it into a saturated lane.
+    queue.next_omission_report=now+5000;
+   }
+  }
+  if(!count)return false;
+  if(LaneEnabled(lane)){
+   for(size_t i=0;i<count;++i)
+    queue.pending_size+=FormatLogRecord(records[i],lane!=LogLane::Activity,queue.pending.data()+queue.pending_size);
+  }
+  SecureZeroMemory(records.data(),count*sizeof(Record));
  }
- if(count)WriteBatch(records.data(),count,lane);
- return count!=0;
+ if(queue.pending_size&&WriteBatch({queue.pending.data(),queue.pending_size},lane)==LogWrite::Busy) {
+  queue.retry_at=GetTickCount64()+100;
+  return false;
+ }
+ SecureZeroMemory(queue.pending.data(),queue.pending_size);
+ queue.pending_size=0;queue.retry_at=0;
+ return true;
 }
 static DWORD WINAPI Run(LPVOID) {
+ RecordBatch records{};
  for(;;) {
   PollHookDiagnostics();
   // A bounded batch from each lane keeps disk work fair. Optional observations
   // never reserve normal activity slots, including basic debug messages.
-  const bool activity=Drain(activity_queue,LogLane::Activity);
-  const bool diagnostics=Drain(diagnostic_queue,LogLane::Diagnostic);
-  const bool networking=Drain(networking_queue,LogLane::Networking);
-  const bool hook=Drain(hook_queue,LogLane::Hook);
-  if(!activity&&!diagnostics&&!networking&&!hook)WaitForSingleObject(signal,HookDiagnosticsEnabled()?500:1000);
+  const bool activity=Drain(activity_queue,LogLane::Activity,records);
+  const bool diagnostics=Drain(diagnostic_queue,LogLane::Diagnostic,records);
+  const bool networking=Drain(networking_queue,LogLane::Networking,records);
+  const bool hook=Drain(hook_queue,LogLane::Hook,records);
+  if(!activity&&!diagnostics&&!networking&&!hook) {
+   const bool retry=activity_queue.pending_size||diagnostic_queue.pending_size||networking_queue.pending_size||hook_queue.pending_size;
+   WaitForSingleObject(signal,retry?100:HookDiagnosticsEnabled()?500:1000);
+  }
  }
 }
+static bool CompactLog(HANDLE file,LONGLONG size,size_t budget){
+ std::array<char,64*1024> buffer;
+ LARGE_INTEGER source{},destination{};
+ source.QuadPart=budget?size-static_cast<LONGLONG>(budget)-1:size;
+ bool at_record_boundary=false;
+ while(source.QuadPart<size){
+  const auto request=DWORD(std::min<LONGLONG>(buffer.size(),size-source.QuadPart));
+  DWORD read=0;
+  if(!SetFilePointerEx(file,source,nullptr,FILE_BEGIN)||
+     !ReadFile(file,buffer.data(),request,&read,nullptr)||read!=request)return false;
+  source.QuadPart+=read;
+  DWORD offset=0;
+  if(!at_record_boundary){
+   const auto newline=static_cast<const char*>(std::memchr(buffer.data(),'\n',read));
+   if(!newline)continue;
+   offset=DWORD(newline-buffer.data()+1);
+   at_record_boundary=true;
+  }
+  const auto keep=read-offset;
+  if(!keep)continue;
+  // Copy forward within the file. The destination only overlaps bytes already read.
+  DWORD written=0;
+  if(!SetFilePointerEx(file,destination,nullptr,FILE_BEGIN)||
+     !WriteFile(file,buffer.data()+offset,keep,&written,nullptr)||written!=keep)return false;
+  destination.QuadPart+=written;
+ }
+ return SetFilePointerEx(file,destination,nullptr,FILE_BEGIN)&&SetEndOfFile(file);
 }
-bool WriteCappedLog(const std::wstring& path,const std::string& line){
- if(line.empty()||line.size()>cap||line.back()!='\n')return false;
- HANDLE h=CreateFileW(WindowsPath(path).c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
- if(h==INVALID_HANDLE_VALUE)return false;
- win32::Handle owner{h};
+static LogWrite TryWriteCappedLog(const std::wstring& path,std::string_view line,size_t cap,DWORD wait_ms){
+ if(cap>MAXDWORD||line.empty()||line.size()>cap||line.back()!='\n')return LogWrite::Failed;
+ const win32::LockedLogFile file{WindowsPath(path).c_str(),wait_ms};
+ if(!file)return file.busy()?LogWrite::Busy:LogWrite::Failed;
+ const auto h=file.get();
  LARGE_INTEGER size{},pos{};bool ok=GetFileSizeEx(h,&size)!=0;
  if(ok&&size.QuadPart<0)ok=false;
  if(ok&&size.QuadPart>static_cast<LONGLONG>(cap-line.size())) {
-  // Reclaim ~1 MiB of append headroom. Cutting only after a newline preserves
-  // complete records and UTF-8 boundaries; a record larger than the tail is lost.
-  const auto budget=std::min(retained_tail,cap-line.size());std::string tail;
-  if(budget) {
-   pos.QuadPart=size.QuadPart-static_cast<LONGLONG>(budget)-1;
-   tail.assign(budget+1,'\0');DWORD read=0;
-   ok=SetFilePointerEx(h,pos,nullptr,FILE_BEGIN)&&ReadFile(h,tail.data(),DWORD(tail.size()),&read,nullptr)&&read==tail.size();
-   if(ok) {
-    const auto boundary=tail.find('\n');
-    if(boundary==std::string::npos)tail.clear();
-    else tail.erase(0,boundary+1);
-   }
-  }
-  if(ok) {
-   pos.QuadPart=0;DWORD retained=0;
-   ok=SetFilePointerEx(h,pos,nullptr,FILE_BEGIN)&&WriteFile(h,tail.data(),DWORD(tail.size()),&retained,nullptr)&&retained==tail.size()&&SetEndOfFile(h);
-  }
+  // Keep recent complete lines and bound the copy when the configured cap is large.
+  const auto budget=std::min({size_t(4ULL*cap/5),cap-line.size(),retained_limit});
+  ok=CompactLog(h,size.QuadPart,budget);
  }else if(ok)ok=SetFilePointerEx(h,pos,nullptr,FILE_END)!=0;
- DWORD written=0;if(ok)ok=WriteFile(h,line.data(),DWORD(line.size()),&written,nullptr)&&written==line.size();return ok;
+ DWORD written=0;
+ if(ok)ok=WriteFile(h,line.data(),DWORD(line.size()),&written,nullptr)&&written==line.size();
+ return ok?LogWrite::Written:LogWrite::Failed;
+}
+}
+bool WriteCappedLog(const std::wstring& path,const std::string& line){
+ return WriteCappedLog(path,line,LogMaxBytes());
+}
+bool WriteCappedLog(const std::wstring& path,const std::string& line,std::size_t max_bytes){
+ return TryWriteCappedLog(path,line,max_bytes,500)==LogWrite::Written;
 }
 void StartLogger(){if(signal)return;signal=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!signal)return;auto thread=CreateThread(nullptr,0,Run,nullptr,0,nullptr);if(thread){SetThreadPriority(thread,THREAD_PRIORITY_BELOW_NORMAL);CloseHandle(thread);
  QueueNetworkingDiagnostic("direction=local source=session coverage=decoded-connect,client-state,local-actions,own-enrichment unknown=other-traffic,command-execution mode=read-only raw-payloads=excluded credentials=excluded media=excluded");

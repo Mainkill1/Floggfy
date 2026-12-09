@@ -22,8 +22,8 @@ int main() {
     check(defaults.downloads && defaults.lyrics && defaults.menu && defaults.ogg && defaults.flac &&
           defaults.metadata && defaults.log_level==1,
           "generated INI loads complete default switches");
-    check(defaults.save_location.empty() && defaults.max_buffered_mib==512 && defaults.podcasts,
-          "generated INI uses default Music location, 512 MiB buffer and enabled podcasts");
+    check(defaults.save_location.empty() && defaults.max_buffered_mib==1024 && defaults.podcasts,
+          "generated INI uses default Music location, 1024 MiB buffer and enabled podcasts");
     check(defaults.capture_speed==-1 && CaptureSpeed()==1 && !CaptureSpeedAvailable(1),
           "capture speed starts at 1x with the speed menu and acceleration disabled");
     check(SetSaveLocation(dir+L"\\History-test-logs"),"test logging stays beside temporary fixtures");

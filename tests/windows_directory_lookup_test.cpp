@@ -5,6 +5,7 @@
 #include <cwchar>
 #include <atomic>
 static std::atomic<unsigned> saved_playlist_updates{0};
+static unsigned saved_date_updates=0;
 static unsigned listings=0,attribute_checks=0,recording_opens=0,signature_checks=0;
 static bool deny_listing=false,interrupt_listing=false,endless_listing=false;
 static HANDLE WINAPI CountFindFirst(LPCWSTR path,FINDEX_INFO_LEVELS level,LPVOID data,
@@ -39,7 +40,10 @@ static HANDLE WINAPI CountOpen(LPCWSTR path,DWORD access,DWORD sharing,LPSECURIT
 #define QueueMarkedFile QueueMarkedFileForTest
 #include "../native/media/audio_history.cpp"
 #undef QueueMarkedFile
-namespace history {void QueueMarkedFileForTest(const std::wstring&,const std::wstring&,const Catalog* track) {if(track)++saved_playlist_updates;}}
+namespace history {void QueueMarkedFileForTest(const std::wstring&,const std::wstring&,const Catalog* track) {
+    if(track)++saved_playlist_updates;
+    else ++saved_date_updates;
+}}
 #undef CreateFileW
 #include "../native/tooling/history_settings.cpp"
 static BOOL WINAPI CountSignature(LPCWSTR path,GET_FILEEX_INFO_LEVELS level,LPVOID data) {
@@ -138,6 +142,35 @@ void Lookups(const std::wstring& root) {
     assert(DeleteFileW(WindowsPath(fixed).c_str()));
     assert(ResolveRecordingDestination(fixed,custom).state==RecordingDestinationState::Vacant);
     endless_listing=false;
+}
+void SavedDateReplay(const std::wstring& root) {
+    const auto prior=GetSettings();
+    const auto catalog=Song(L"Saved date replay");
+    const auto path=OutputPath(root,catalog,L".ogg",prior.music_folder,false);
+    Tags date;date.fields={{"HISTORY_SAVED_UTC","2026-12-01T12:34:56Z"}};
+    std::vector<uint8_t> bytes;std::string error;
+    assert(TagOgg(Audio(catalog,16,true),date,bytes,error));
+    Write(path,bytes);
+    {ExclusiveSrw guard(history::lock);
+     history::settings.root=root;history::settings.downloads=true;history::settings.metadata=true;
+     history::settings.update_existing_metadata=true;history::settings.marked_when_downloaded=true;
+     history::settings.auto_skip_downloaded=true;history::settings.convert_numbered_filenames=false;
+     history::settings.track_number_in_filename=false;}
+    FilenameCheck check;check.catalog=catalog;check.settings=GetSettings();check.serial=filename_check_serial.load();
+    check.media_identity=42;check.playback_instance="saved-date-replay";
+    check.quality.identity=check.media_identity;check.quality.format=PlaybackFormat::Ogg;
+    check.quality.rate=44100;check.quality.channels=2;check.quality.decoder_bound=true;
+    check.quality.SetPlaybackInstance(check.playback_instance);
+    const auto skips=ReadAutoSkipRequest().token,updates=saved_date_updates;
+    ProcessFilenameCheck(check);
+    assert(ReadAutoSkipRequest().token>skips);
+    assert(saved_date_updates==updates+1&&"a verified auto-skipped file must refresh a missing Saved index row without requiring a tag change");
+    assert(FixtureBytes(path)==bytes&&"index repair must preserve the saved timestamp and all audio bytes");
+    {ExclusiveSrw guard(history::lock);history::settings.marked_when_downloaded=false;}
+    check.settings=GetSettings();ProcessFilenameCheck(check);assert(saved_date_updates==updates+1);
+    assert(DeleteFileW(WindowsPath(path).c_str()));
+    {ExclusiveSrw guard(history::lock);history::settings=prior;}
+    puts("PASS: auto-skipped recordings refresh Saved evidence without changing audio or dates; disabled marking stays disabled");
 }
 void Conversion(const std::wstring& root) {
     const auto c=Song(L"Convert");const auto title=OutputPath(root,c,L".ogg");
@@ -647,6 +680,7 @@ int wmain(int argc,wchar_t** argv) {
     wchar_t executable[32768];assert(GetModuleFileNameW(nullptr,executable,32768));
     const std::wstring exe=executable,root=exe.substr(0,exe.find_last_of(L'\\'))+L"\\Music-\u97f3\u697d";
     history::log_level_value=0;
+    if(argc==2&&std::wstring(argv[1])==L"--saved-date-replay") {SavedDateReplay(root);return 0;}
     if(argc==2&&std::wstring(argv[1]).rfind(L"--layout-",0)==0) {
         const auto mode=std::wstring(argv[1]).substr(9);
         const std::wstring organized=L"Music\\Artists\\Artist\\Album\\";
@@ -690,7 +724,7 @@ int wmain(int argc,wchar_t** argv) {
         puts("PASS: verified Song cache avoids directory listings; misses back off; refresh bypasses cooldown; enriched artist tags retain stable folder lookup, prefix conversion and equal-quality reuse");
         return 0;
     }
-    Lookups(root);Conversion(root);MenuLookup(root);PreferredPublication(root);NativePodcastPublication(root);StableArtistFolder(root);UnresolvedDuplicates(root);
+    Lookups(root);Conversion(root);SavedDateReplay(root);MenuLookup(root);PreferredPublication(root);NativePodcastPublication(root);StableArtistFolder(root);UnresolvedDuplicates(root);
     puts("PASS: one directory listing per lookup across formats; only listed recordings inspected; collision/best-quality reuse, casefold, recovery, blocked/partial/bounded enumeration, conversion and menu cache");
     return 0;
 }

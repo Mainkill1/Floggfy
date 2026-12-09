@@ -153,6 +153,9 @@ Playlists are exported as UTF-8 M3U8 files under `Save Location\PlayLists`.
 - Completed recordings automatically populate matching saved playlists.
 - Quality and format upgrades update existing playlist paths.
 - Live playlist details remain separate from the original extracted order.
+- Statistics sync when playback starts from a playlist in every storage mode.
+  Shared databases retain a separate current view for each client; cached views
+  expire after seven days and are fetched again as needed.
 - Re-extract a playlist to apply changes to its source order or extraction policy.
 
 **Rebuild Playlists** refreshes existing exports using the Saved database.
@@ -260,10 +263,14 @@ playback information. All require an INI edit and restart.
 |---|---|---|---|
 | `MaxMatchQueue` | `5` | 1–100 | Number of subsequent media starts before an unmatched stream is retired. |
 | `TimeOffsetToleranceMs` | `10000` | 0–120000 ms | Permitted timing difference when correlating captured audio with playback. |
-| `DurationToleranceMs` | `25` | 0–2000 ms | Permitted duration difference during matching. |
+| `DurationToleranceMs` | `5` | 0–2000 ms | Permitted duration difference during matching. |
 | `SaveUnmatched` | `1` | 0, 1 | Saves complete, validated streams that cannot be identified. |
 
 Exact playback identifiers can match outside the normal timing window.
+
+With `WindowsPlaybackFallback`, `TimeOffsetToleranceMs=100` is a trial start
+window to verify against matcher logs. `DurationToleranceMs=5` controls duration
+differences independently.
 
 Unmatched recordings are saved under `Save Location\Unmatched`.
 Incomplete or corrupt streams are discarded regardless of the
@@ -278,12 +285,26 @@ Both settings are INI only.
 
 | Setting | Default | Accepted Values | Description |
 |---|---|---|---|
-| `MaxBufferedMiB` | `512` | 8–1024 MiB | Sets the memory budget for buffered recording data. |
+| `MaxBufferedMiB` | `1024` | 8–1024 MiB | Sets the memory budget for capture and publication. |
 | `MetadataCacheReadMiB` | `256` | 1–4096 MiB | Limits disk reads per cached metadata lookup. |
 
 Metadata cache searches run in the background without a fixed time
 cutoff. The recording-buffer budget is not a limit on total Spotify
-process memory usage.
+process memory usage. An existing explicit `MaxBufferedMiB=512` stays in effect.
+
+### [Storage] — Floggfy Data Folder
+
+These INI-only settings select where Floggfy stores Saved databases, logs,
+and raw stream dumps. Restart Spotify after editing them.
+
+| Setting | Default | Accepted Values | Description |
+|---|---|---|---|
+| `FloggfyDataLocation` | `0` | 0, 1, 2 | `0` uses the `Floggfy` folder beside `Spotify.exe`. `1` uses `Save Location\Floggfy`. `2` uses `FloggfyLogDir`. |
+| `FloggfyLogDir` | `"{SpotDir}/Floggfy"` | Quoted absolute path or template | Selects the data folder when `FloggfyDataLocation=2`. |
+
+`{SpotDir}` expands to the folder containing `Spotify.exe` and `{SaveDir}`
+expands to the music Save Location. Windows environment variables expand too.
+Both slash styles work. For example, `"{SaveDir}/Floggfy"` is equivalent to mode 1.
 
 ### [Telemetry] — Privacy Controls
 
@@ -324,6 +345,7 @@ All diagnostic settings are INI only and require restarting Spotify.
 | Setting | Default | Accepted Values | Description |
 |---|---|---|---|
 | `LogLevel` | `1` | 0, 1, 2, 4 | Controls logging verbosity. |
+| `LogMaxMiB` | `5` | 1–1024 MiB | Caps each text log. Invalid values use 5 MiB. |
 | `DebugConnect` | `0` | 0, 1 | Enables additional Spotify Connect observations. Requires LogLevel 4. |
 | `DebugNetworking` | `0` | 0, 1 | Enables additional networking diagnostics and an optional network observation hook. Requires LogLevel 4. |
 | `DebugHookDiagnostics` | `0` | 0, 1 | Enables callback timing, worker activity and stall diagnostics. Requires LogLevel 4. |
@@ -335,12 +357,24 @@ All diagnostic settings are INI only and require restarting Spotify.
 | Value | Level | Information Recorded |
 |---|---|---|
 | `0` | Disabled | Logging disabled |
-| `1` | Standard | Completed outcomes, warnings and failures |
+| `1` | Standard | Save outcomes, blocked recordings, discards, warnings and failures |
 | `2` | Activity | Standard logging plus recording lifecycle and operational activity |
 | `4` | Diagnostics | Detailed matching, capture, hook and worker diagnostics |
 
+At level 1, `recording state=pending` identifies retained audio waiting for matching,
+a verified source end or space in the save queue. The bytes remain available
+for retry.
+`recording state=discarded` and `recording state=rejected` report terminal outcomes.
+These records include capture IDs, byte counts, known completion and validation
+state, matching reasons, durations and queue status. Unverified metadata is
+explicitly labeled as a candidate.
+
+Standard logs trim old complete lines when another write would exceed the cap.
+The telemetry log keeps its existing entries and stops accepting new entries
+when full. `LogMaxMiB` applies only to text logs. Raw stream dumps and validated
+unmatched recordings have their own folders.
+
 Diagnostic logging can increase processing overhead and disk usage.
-Raw stream dumps are separate from validated unmatched recordings.
 
 ### Additional Menu Functions
 
@@ -373,17 +407,16 @@ Floggfy separates the recording library from its internal runtime data.
 | Location | Contents |
 |---|---|
 | `SpotifyHistory.ini` | User configuration |
-| `Floggfy\` beside Spotify.exe | Runtime logs, diagnostics and recovery state |
-| `Floggfy\Catalogs\<library id>\` | Per-library Saved databases and playlist records |
-| `Floggfy\DumpStreams\` | Raw stream diagnostics |
-| `Floggfy\Floggfy-telemetry.log` | Blocked telemetry diagnostics when enabled |
+| `Floggfy\` beside `Spotify.exe` | Update-permission recovery state and the normal-exit cleanup log |
+| Selected data folder | Activity, diagnostic and optional `Floggfy-telemetry.log` files |
+| `Catalogs\<library id>\` in the selected data folder | Per-library Saved databases and playlist records |
+| `DumpStreams\` in the selected data folder | Raw stream diagnostics |
 | `Save Location\PlayLists\` | Exported M3U8 playlists |
 | `Save Location\Unmatched\` | Complete unidentified recordings |
 | `Save Location\Duplicates\` | Recordings requiring collision-safe filenames |
 
-Individual runtime log files are capped at 5 MiB. Startup migration moves
-known legacy logs and verified dump sessions when possible. Dump sessions
-move only within the same volume. Unrelated files, locked files and
+Startup migration moves known legacy logs and verified dump sessions when
+possible. Dump sessions move only within the same volume. Unrelated files, locked files and
 destination conflicts remain in place for recovery.
 
 See [Audio History](AUDIO-HISTORY.md)

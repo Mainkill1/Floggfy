@@ -2,6 +2,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
 mkdir -p build
+floggfy_build_epoch=${SOURCE_DATE_EPOCH:-$(date +%s)}
 floggfy_proxy_output=${FLOGGFY_PROXY_OUTPUT:-build/version.dll}
 floggfy_proxy_test_sources=()
 if [[ ${FLOGGFY_TEST_KNOWN_FOLDER:-0} == 1 ]]; then
@@ -33,13 +34,12 @@ x86_64-w64-mingw32-g++ -std=c++17 -O2 -DNDEBUG -Wall -Wextra -shared \
     native/media/recording_file.cpp native/media/aac_container.cpp native/media/spac_stream.cpp native/media/mp3_stream.cpp build/minimp4.o native/media/vorbis_headers.cpp build/vorbis-headers-stb.o native/media/existing_quality.cpp native/media/file_publication.cpp native/media/metadata_update_core.cpp native/media/metadata_update_windows.cpp native/ui/recent_downloads.cpp native/media/marked_recording.cpp native/media/marked_recording_windows.cpp native/ui/marked_catalog.cpp native/ui/playlist_store.cpp native/ui/playlist_export.cpp native/ui/playlist_export_protocol.cpp native/ui/playlist_export_controller.cpp build/sqlite3.o native/ui/song_destination.cpp native/ui/to_disk_menu.cpp native/ui/hook_failure_alert.cpp native/media/rich_metadata.cpp native/media/artwork_reply.cpp native/media/cached_metadata.cpp native/media/cached_metadata_windows.cpp native/media/cached_artwork_windows.cpp native/media/artwork_image.cpp native/media/metadata_bridge.cpp native/tooling/async_log.cpp native/version_exports.S native/version.def \
     build/minhook-*.o build/ogg-framing.o -I native/vendor/libogg/include \
     "${floggfy_proxy_test_sources[@]}" -o "$floggfy_proxy_output" build/artwork-codecs-release/libwebpdecoder.a -lole32 -luuid -liphlpapi -lws2_32 -lruntimeobject -lshell32 -lwinhttp -ladvapi32
-# PE rewriting by strip otherwise inserts the current time even though the
-# linker timestamp is disabled, producing a different DLL hash on every build.
-SOURCE_DATE_EPOCH=1 x86_64-w64-mingw32-strip --strip-unneeded "$floggfy_proxy_output"
+# Stamp every release binary with the build time; an explicit epoch permits reproducible rebuilds.
+SOURCE_DATE_EPOCH="$floggfy_build_epoch" x86_64-w64-mingw32-strip --strip-unneeded "$floggfy_proxy_output"
 
 python3 tools/embed_icon.py
 x86_64-w64-mingw32-windres -I . native/floggfy_launcher.rc -O coff -o build/launcher-resources.o
 x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -Werror -municode -mwindows \
     -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp,--dynamicbase,--nxcompat \
     native/floggfy_launcher.cpp native/tooling/startup_launcher.cpp native/tooling/process_startup_loader.cpp build/launcher-resources.o -o build/Floggfy.exe
-SOURCE_DATE_EPOCH=1 x86_64-w64-mingw32-strip --strip-unneeded build/Floggfy.exe
+SOURCE_DATE_EPOCH="$floggfy_build_epoch" x86_64-w64-mingw32-strip --strip-unneeded build/Floggfy.exe

@@ -1,4 +1,5 @@
 #include "marked_catalog.h"
+#include "catalog_storage.h"
 #include "playlist_export.h"
 #include "playlist_export_controller.h"
 #include "../media/marked_recording.h"
@@ -8,7 +9,6 @@
 #include "../tooling/windows_file_write.h"
 #include "../media/recording_formats.h"
 #include "../tooling/sqlite.h"
-#include "../tooling/runtime_paths.h"
 #include <algorithm>
 #include <condition_variable>
 #include <chrono>
@@ -26,6 +26,7 @@ namespace fs = std::filesystem;
 constexpr std::size_t kFileQueueLimit = 512;
 constexpr std::size_t kQueryLimit = 256;
 constexpr std::size_t kRowsPerPage = 32;
+constexpr ULONGLONG kDataPollMs = 2000;
 
 struct Query {
     std::string request;
@@ -41,6 +42,30 @@ struct PendingFile {
     bool warned=false;
     bool index_pending=true,playlist_pending=false;
 };
+
+enum class QueueSource { NewEvent, Retry };
+
+// A retry may meet a newer notification for the same path. Keep independent
+// index and playlist work, giving the newer playlist payload precedence.
+bool QueueFile(std::deque<PendingFile>& files, PendingFile file, QueueSource source) {
+    const auto existing = std::find_if(files.begin(), files.end(), [&](const auto& pending) {
+        return pending.path == file.path;
+    });
+    if (existing == files.end()) {
+        if (source == QueueSource::NewEvent && files.size() >= kFileQueueLimit) return false;
+        files.push_back(std::move(file));
+        return true;
+    }
+
+    existing->index_pending |= file.index_pending;
+    if (file.saved_track && (source == QueueSource::NewEvent || !existing->saved_track)) {
+        existing->saved_track = std::move(file.saved_track);
+        existing->playlist_pending = file.playlist_pending;
+    }
+    existing->retry_at = std::min(existing->retry_at, file.retry_at);
+    existing->warned |= file.warned;
+    return true;
+}
 
 struct State {
     std::mutex mutex;
@@ -109,12 +134,6 @@ bool AllowedDirectory(const fs::path& name) {
     return !Equal(name.c_str(), L"Unmatched") && !Equal(name.c_str(), L"DumpStreams");
 }
 
-bool IsPlainDirectory(const std::wstring& native_path) {
-    const auto attributes = GetFileAttributesW(native_path.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) &&
-        !(attributes & FILE_ATTRIBUTE_REPARSE_POINT);
-}
-
 bool SupportedFile(const fs::path& path) {
     const auto extension = path.extension();
     return std::any_of(kRecordingFormats.begin(), kRecordingFormats.end(),
@@ -171,7 +190,7 @@ public:
     FileStatus Check(const fs::path& relative, Stamp* stamp = nullptr) {
         if (relative.has_root_path() || (stamp && !SupportedFile(relative))) return FileStatus::Missing;
         path_.resize(root_size_);
-        if (!IsPlainDirectory(path_)) return FileStatus::Unavailable;
+        if (!win32::IsPlainDirectory(win32::DirectoryAttributes(path_))) return FileStatus::Unavailable;
         path_.reserve(root_size_ + 1 + relative.native().size());
         // Check every directory, since GetFileAttributesExW follows intermediate junctions.
         WIN32_FILE_ATTRIBUTE_DATA data{};
@@ -203,65 +222,90 @@ struct Row {
 
 enum class Mutation { Unchanged, Changed, Failed };
 
-// Run only on the catalog worker. SQLite backup includes committed WAL state;
-// publishing the completed snapshot never replaces an existing destination.
-bool MigrateLegacyCatalog(const fs::path& root,const fs::path& destination) {
-    const auto target=GetFileAttributesW(WindowsPath(destination.native()).c_str());
-    if(target!=INVALID_FILE_ATTRIBUTES)
-        return win32::IsFile(target)&&!(target&FILE_ATTRIBUTE_REPARSE_POINT);
-    if(!win32::PathMissing(GetLastError()))return false;
-    const auto source=root/L"Floggfy-marked.db";
-    const auto attributes=GetFileAttributesW(WindowsPath(source.wstring()).c_str());
-    if(attributes==INVALID_FILE_ATTRIBUTES)return win32::PathMissing(GetLastError());
-    if(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))return false;
-    auto staging=destination;
-    staging+=L".migration-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
+// Run only on the catalog worker. SQLite backup includes committed WAL state.
+bool CopyCatalog(const fs::path& source, const fs::path& destination) {
+    const auto staging = UniqueSibling((destination.parent_path() / L".floggfy").native(), L".catalog-migration-") +
+        L"-" + std::to_wstring(GetTickCount64());
+    const auto staging_path = WindowsPath(staging);
+    const auto encoded_staging = fs::path(staging).u8string();
+    const auto encoded_source = source.u8string();
+    const auto target_path = WindowsPath(destination.native());
     {
-        win32::Handle reserve{CreateFileW(WindowsPath(staging.wstring()).c_str(),GENERIC_WRITE,0,nullptr,
-                                         CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr)};
-        if(reserve.value==INVALID_HANDLE_VALUE)return false;
+        win32::Handle reserve{CreateFileW(staging_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                         CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
+        if (reserve.value == INVALID_HANDLE_VALUE) return false;
     }
-    bool copied=false;
+    bool copied = false;
     {
-        auto old=sqlite::Open(source.u8string(),SQLITE_OPEN_READONLY|SQLITE_OPEN_NOMUTEX,"win32-longpath");
-        auto next=sqlite::Open(staging.u8string(),SQLITE_OPEN_READWRITE|SQLITE_OPEN_NOMUTEX,"win32-longpath");
-        if(old&&next) {
-            sqlite3_busy_timeout(old.get(),100);
-            if(auto* backup=sqlite3_backup_init(next.get(),"main",old.get(),"main")) {
-                const int status=sqlite3_backup_step(backup,-1);
-                const int finished=sqlite3_backup_finish(backup);
-                copied=status==SQLITE_DONE&&finished==SQLITE_OK;
+        auto old = sqlite::Open(encoded_source, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, "win32-longpath");
+        auto next = sqlite::Open(encoded_staging, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, "win32-longpath");
+        if (old && next && sqlite3_busy_timeout(old.get(), 100) == SQLITE_OK) {
+            if (auto* backup = sqlite3_backup_init(next.get(), "main", old.get(), "main")) {
+                const int status = sqlite3_backup_step(backup, -1);
+                const int finished = sqlite3_backup_finish(backup);
+                copied = status == SQLITE_DONE && finished == SQLITE_OK;
+            }
+        }
+        // Only the private staging database may have its journal mode changed.
+        if (copied) {
+            const auto statement = sqlite::Prepare(next, "PRAGMA journal_mode=DELETE");
+            if (!statement) copied = false;
+            else {
+                sqlite::Execution mode(statement);
+                copied = mode.Step() == SQLITE_ROW && mode.Text(0) == "delete";
             }
         }
     }
-    if(!copied||!MoveFileExW(WindowsPath(staging.wstring()).c_str(),WindowsPath(destination.wstring()).c_str(),
-                            MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(WindowsPath(staging.wstring()).c_str());
-        Warn("legacy catalog migration could not complete; original catalog retained");
-        return false;
+    if (copied && MoveFileExW(staging_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+    DeleteFileW(staging_path.c_str());
+    return false;
+}
+
+void ArchiveLegacyCatalog(const fs::path& source, const fs::path& destination) {
+    // Retain the default migration's archival behavior without splitting a
+    // journal family or renaming a database that another process has open.
+    for (const auto* suffix : {L"-journal", L"-wal", L"-shm"}) {
+        const auto attr = GetFileAttributesW(WindowsPath(source.native() + suffix).c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES || !win32::PathMissing(GetLastError())) return;
     }
-    // Do not split a journal/WAL family or rename a database another process has
-    // open. Failure to archive is safe: the completed new snapshot is authoritative.
-    bool sidecars=false;
-    for(const auto* suffix:{L"-journal",L"-wal",L"-shm"}) {
-        const auto attr=GetFileAttributesW(WindowsPath(source.wstring()+suffix).c_str());
-        if(attr!=INVALID_FILE_ATTRIBUTES||!win32::PathMissing(GetLastError()))sidecars=true;
+    win32::Handle exclusive{CreateFileW(WindowsPath(source.native()).c_str(), GENERIC_READ | DELETE, 0,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    if (exclusive.value != INVALID_HANDLE_VALUE)
+        RenameWithoutReplacing(exclusive.value, (destination.parent_path() / L"Legacy-marked.db").native());
+}
+
+const char* PrepareCatalog(const Settings& settings, const fs::path& root, const fs::path& destination,
+                           bool& create) {
+    using catalog_storage::FileState;
+    auto target = catalog_storage::Inspect(destination);
+    if (target == FileState::Present) return nullptr;
+    if (target == FileState::Unavailable) return "catalog destination is unavailable";
+    const auto sources = catalog_storage::FindSources(settings, root, destination);
+    // A competing initializer may have published while sources were inspected.
+    target = catalog_storage::Inspect(destination);
+    if (target == FileState::Present) return nullptr;
+    if (target == FileState::Unavailable) return "catalog destination is unavailable";
+    if (sources.ambiguous) return "multiple catalog migration sources found; select a source explicitly";
+    if (sources.unavailable) return "catalog migration source is unavailable";
+    if (!catalog_storage::MakeDirectory(destination.parent_path())) return "catalog directory is unavailable";
+    if (sources.first.empty()) {
+        create = true;
+        return nullptr;
     }
-    bool archived=false;
-    if(!sidecars) {
-        win32::Handle exclusive{CreateFileW(WindowsPath(source.wstring()).c_str(),GENERIC_READ|DELETE,0,
-                                           nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
-        if(exclusive.value!=INVALID_HANDLE_VALUE)
-            archived=RenameWithoutReplacing(exclusive.value,(destination.parent_path()/L"Legacy-marked.db").wstring());
+    if (CopyCatalog(sources.first, destination)) {
+        if (settings.floggfy_data_location == 0 && sources.first == root / L"Floggfy-marked.db")
+            ArchiveLegacyCatalog(sources.first, destination);
+        return nullptr;
     }
-    if(!archived)Warn("legacy catalog copied; original evidence retained because it could not be safely archived");
-    return true;
+    if (catalog_storage::Inspect(destination) == FileState::Present) return nullptr;
+    return "catalog migration could not complete; original catalog retained";
 }
 
 class Database {
     struct Queries {
         sqlite::Connection db;
-        sqlite::Statement select, upsert, erase;
+        sqlite::Statement select, upsert, erase, data_version, observed;
+        sqlite3_int64 version = 0;
 
         explicit Queries(sqlite::Connection connection)
             : db(std::move(connection)),
@@ -279,33 +323,78 @@ class Database {
         }
     };
     std::optional<Queries> queries_;
-public:
-    void Close() { queries_.reset(); }
+    bool reconnect_ = false;
 
-    bool Open(const fs::path& root) {
-        if (queries_) return true;
-        if (!IsPlainDirectory(WindowsPath(root.native()))) return false;
-        const auto path = MarkedCatalogPath(GetSettings().data_root,root.wstring());
-        if(path.empty())return false;
-        std::error_code directory_error;
-        fs::create_directories(path.parent_path(),directory_error);
-        if(directory_error||!MigrateLegacyCatalog(root,path))return false;
-        const auto db_attributes = GetFileAttributesW(WindowsPath(path.native()).c_str());
-        if (db_attributes != INVALID_FILE_ATTRIBUTES &&
-            (db_attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
-        const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX;
+    void CheckStatus(int status) {
+        if (!Watching()) return;
+        switch (status & 0xff) {
+            case SQLITE_IOERR:
+            case SQLITE_CANTOPEN:
+            case SQLITE_READONLY:
+            case SQLITE_PROTOCOL:
+                reconnect_ = true;
+                break;
+        }
+    }
+public:
+    void Close() { queries_.reset(); reconnect_ = false; }
+    bool Watching() const { return queries_ && queries_->data_version; }
+    bool NeedsReconnect() const { return reconnect_; }
+
+    const char* Open(const fs::path& root) {
+        if (queries_) return nullptr;
+        const auto settings = GetSettings();
+        if (!settings.root.empty() && LibraryIdentity(settings.root) != LibraryIdentity(root.native()))
+            return "save root changed before the catalog could open";
+        const auto path = CatalogDatabasePath(settings, root.native());
+        if (path.empty()) return "catalog path is invalid";
+        const bool custom = settings.floggfy_data_location != 0;
+        if (!custom && !IsPlainDirectoryPath(root.native())) return "save root is unavailable";
+        bool create = false;
+        if (const auto* error = PrepareCatalog(settings, root, path, create)) return error;
+        const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX | (create ? SQLITE_OPEN_CREATE : 0);
         auto db = sqlite::Open(path.u8string(), flags, "win32-longpath");
-        if (!db || sqlite3_busy_timeout(db.get(), 100) != SQLITE_OK) return false;
+        constexpr auto unavailable = "could not open the save root database";
+        if (!db || sqlite3_busy_timeout(db.get(), 100) != SQLITE_OK) return unavailable;
+        if (custom) {
+            const auto mode = catalog_storage::CheckJournalMode(db);
+            if (mode == catalog_storage::JournalMode::Unsupported)
+                return "configured catalog requires rollback journal mode; convert it offline";
+            if (mode != catalog_storage::JournalMode::Rollback) return unavailable;
+        }
         constexpr auto schema =
             "CREATE TABLE IF NOT EXISTS marked_files("
             "path TEXT PRIMARY KEY COLLATE NOCASE, uri TEXT NOT NULL, saved_utc TEXT NOT NULL,"
             "bytes INTEGER NOT NULL, write_time INTEGER NOT NULL);"
             "CREATE INDEX IF NOT EXISTS marked_files_uri_path ON marked_files(uri,path);";
-        if (sqlite3_exec(db.get(), schema, nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+        if (sqlite3_exec(db.get(), schema, nullptr, nullptr, nullptr) != SQLITE_OK) return unavailable;
         queries_.emplace(std::move(db));
-        if (queries_->select && queries_->upsert && queries_->erase) return true;
+        if (custom) {
+            queries_->data_version = sqlite::Prepare(queries_->db, "PRAGMA data_version");
+            queries_->observed = sqlite::Prepare(queries_->db,
+                "SELECT 1 FROM marked_files WHERE path=? AND uri=? AND saved_utc=? AND bytes=? AND write_time=?");
+            if (!Watching() || !queries_->observed || Poll() == Mutation::Failed) {
+                Close();
+                return unavailable;
+            }
+        }
+        if (queries_->select && queries_->upsert && queries_->erase) {
+            if (!catalog_storage::RememberSelection(settings, root, path))
+                Warn("could not record the active catalog location for future migration");
+            return nullptr;
+        }
         Close();
-        return false;
+        return unavailable;
+    }
+
+    Mutation Poll() {
+        sqlite::Execution row(queries_->data_version);
+        const auto status = row.Step();
+        if (status == SQLITE_BUSY || status == SQLITE_LOCKED) return Mutation::Unchanged;
+        if (status != SQLITE_ROW) return Mutation::Failed;
+        const auto version = row.Integer(0);
+        const auto previous = std::exchange(queries_->version, version);
+        return previous && previous != version ? Mutation::Changed : Mutation::Unchanged;
     }
 
     bool ReadPage(const std::vector<std::string>& uris, const std::string& after_uri,
@@ -323,7 +412,52 @@ public:
                               static_cast<std::uint64_t>(select.Integer(4))};
             rows.push_back({select.Text(0), select.Text(1), select.Text(2), stamp});
         }
+        CheckStatus(status);
         return status == SQLITE_DONE;
+    }
+
+    Mutation ApplyFileEvidence(CatalogPath& path, const fs::path& relative, FileStatus expected,
+                               const Stamp& stamp, const std::string& key,
+                               const Row* cached = nullptr, const Row* replacement = nullptr) {
+        const auto apply = [&] { return replacement ? Upsert(*replacement) : Erase(key); };
+        if (!Watching()) return apply();
+
+        // Serialize the final check with other catalog writers. Metadata reads
+        // run before this transaction, including when a full rebuild is active.
+        if (!Exec("BEGIN IMMEDIATE")) {
+            WarnFile("could not change file evidence", key);
+            return Mutation::Failed;
+        }
+        struct RollbackUnlessCommitted {
+            sqlite3* db;
+            bool committed = false;
+            ~RollbackUnlessCommitted() { if (!committed) sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr); }
+        } transaction{queries_->db.get()};
+        if (cached && !MatchesObservedRow(key, *cached)) return Mutation::Failed;
+        Stamp current;
+        if (path.Check(relative, &current) != expected ||
+            (expected == FileStatus::Available && !(current == stamp))) return Mutation::Failed;
+        const auto result = apply();
+        if (result == Mutation::Failed) return result;
+        transaction.committed = Exec("COMMIT");
+        if (transaction.committed) return result;
+        WarnFile("could not change file evidence", key);
+        return Mutation::Failed;
+    }
+private:
+    bool Exec(const char* sql) {
+        const auto status = sqlite3_exec(queries_->db.get(), sql, nullptr, nullptr, nullptr);
+        CheckStatus(status);
+        return status == SQLITE_OK;
+    }
+
+    bool MatchesObservedRow(const std::string& key, const Row& cached) {
+        sqlite::Execution observed(queries_->observed);
+        if (!observed.BindText(1, key) || !observed.BindText(2, cached.uri) || !observed.BindText(3, cached.date) ||
+            !observed.BindInteger(4, cached.stamp.bytes) || !observed.BindInteger(5, cached.stamp.written)) return false;
+        const auto status = observed.Step();
+        CheckStatus(status);
+        return status == SQLITE_ROW;
     }
 
     Mutation Upsert(const Row& row) {
@@ -345,11 +479,12 @@ public:
         }
         return Update(erase, path);
     }
-private:
     Mutation Update(sqlite::Execution& statement, const std::string& path) {
-        if (statement.Step() == SQLITE_DONE) {
+        const auto status = statement.Step();
+        if (status == SQLITE_DONE) {
             return sqlite3_changes(queries_->db.get()) != 0 ? Mutation::Changed : Mutation::Unchanged;
         }
+        CheckStatus(status);
         WarnFile("could not change file evidence", path);
         return Mutation::Failed;
     }
@@ -388,6 +523,7 @@ RefreshResult Refresh(Database& db, CatalogPath& path, const fs::path& relative,
         return {RefreshStatus::Complete,std::move(*cached)};
 
     auto key = cached ? std::move(cached->path) : relative.u8string();
+    const auto erase_evidence = [&] { return db.ApplyFileEvidence(path, relative, status, stamp, key, cached); };
     const auto record_change = [&](Mutation result, bool removed) {
         Changed(epoch, result);
         if (stats) {
@@ -400,7 +536,7 @@ RefreshResult Refresh(Database& db, CatalogPath& path, const fs::path& relative,
     // Prune when a path is observed missing or excluded. Access failures retain its evidence.
     if (status == FileStatus::Missing) {
         if (!Current(epoch, scan)) return {RefreshStatus::Cancelled,{}};
-        return {record_change(db.Erase(key),true),{}};
+        return {record_change(erase_evidence(),true),{}};
     }
     if (status == FileStatus::Unavailable && stats) {
         ++stats->errors;
@@ -419,7 +555,9 @@ RefreshResult Refresh(Database& db, CatalogPath& path, const fs::path& relative,
             return {RefreshStatus::Retry,{}};
         }
         WarnFile("invalid recording metadata", key, error);
-        return {record_change(db.Erase(key),true),{},MarkedReadStatus::Invalid};
+        const auto erased = erase_evidence();
+        const auto read = db.Watching() && erased == Mutation::Failed ? MarkedReadStatus::Unavailable : MarkedReadStatus::Invalid;
+        return {record_change(erased,true),{},read};
     };
     auto read_status = ReadMarkedRecordingStatus(path.Native(), record, error);
     if (read_status == MarkedReadStatus::Invalid) return discard_invalid();
@@ -460,10 +598,10 @@ RefreshResult Refresh(Database& db, CatalogPath& path, const fs::path& relative,
     }
     if (!record.complete || !record.owned || !ValidSpotifyTrackUri(record.uri) ||
         !ValidMarkedDate(record.saved_utc)) {
-        return {record_change(db.Erase(key),true),{},read_status};
+        return {record_change(erase_evidence(),true),{},read_status};
     }
     Row row{std::move(key), std::move(record.uri), std::move(record.saved_utc), stamp};
-    const auto refreshed=record_change(db.Upsert(row),false);
+    const auto refreshed=record_change(db.ApplyFileEvidence(path, relative, status, stamp, row.path, cached, &row),false);
     return {refreshed,std::move(row),read_status};
 }
 
@@ -564,6 +702,11 @@ void AnswerQuery(Database& db, bool available, CatalogPath& path, const Query& q
         for (auto& cached : rows) {
             if (!QueryCurrent(epoch, query.sequence)) return;
             auto refreshed = Refresh(db, path, fs::u8path(cached.path), epoch, 0, &cached);
+            if (db.Watching() && refreshed.status == RefreshStatus::Retry) {
+                ReleaseFailedQuery(epoch, query.sequence);
+                Warn("could not read saved dates; query can be retried");
+                return;
+            }
             auto& row=refreshed.row;
             if (!row) continue;
             const auto slot = static_cast<std::size_t>(
@@ -624,7 +767,9 @@ DWORD WINAPI Run(void*) {
     CatalogPath path;
     Database db;
     Scan scan;
-    bool open_warning = false, initialize_pending = false;
+    std::string_view open_warning;
+    bool initialize_pending = false, invalidate_after_reopen = false;
+    ULONGLONG next_poll = 0;
     for (;;) {
         std::shared_ptr<const Query> query;
         PendingFile file;std::wstring next_root;
@@ -636,8 +781,13 @@ DWORD WINAPI Run(void*) {
                     (!state.files.empty()&&state.files.front().retry_at<=GetTickCount64()) ||
                     state.rebuilding || scan.sequence != 0;
             };
-            if (initialize_pending||!state.files.empty()) state.wake.wait_for(lock, std::chrono::seconds(1), work_ready);
-            else state.wake.wait(lock, work_ready);
+            if (initialize_pending || !state.files.empty() || next_poll) {
+                const auto now = GetTickCount64();
+                auto delay = next_poll > now ? next_poll - now : 0;
+                if (initialize_pending || !state.files.empty())
+                    delay = next_poll ? std::min<ULONGLONG>(delay, 1000) : 1000;
+                state.wake.wait_for(lock, std::chrono::milliseconds(delay), work_ready);
+            } else state.wake.wait(lock, work_ready);
             if (state.stopped) return 0;
             next_epoch = state.epoch;
             if (next_epoch != epoch) next_root = state.root;
@@ -659,15 +809,43 @@ DWORD WINAPI Run(void*) {
                 auto normalized = Normalize(next_root);
                 path.Reset(normalized.native());
                 root = std::move(normalized);
-                open_warning = false;
+                open_warning = {};
                 initialize_pending = !root.empty();
+                invalidate_after_reopen = false;
+                next_poll = 0;
             }
             if (scan.sequence != next_scan) scan.Reset(next_scan);
-            if (root.empty() || (!initialize_pending && !query && file.path.empty() && !next_scan) || !Current(epoch)) continue;
-            const bool available = db.Open(root);
+            const bool poll_due = next_poll && GetTickCount64() >= next_poll;
+            if (root.empty() || !Current(epoch) ||
+                (!initialize_pending && !poll_due && !query && file.path.empty() && !next_scan)) continue;
+            const auto* open_error = db.Open(root);
+            if (open_error && open_warning != open_error) Warn(open_error);
+            open_warning = open_error ? open_error : "";
+            bool available = !open_error;
+            const auto invalidate = [&] {
+                if (Current(epoch)) {
+                    Changed(epoch, Mutation::Changed);
+                    InvalidatePlaylistDetails();
+                }
+            };
+            if (available && db.Watching()) {
+                if (poll_due) {
+                    const auto change = db.Poll();
+                    if (change == Mutation::Changed) invalidate();
+                    if (change == Mutation::Failed) {
+                        db.Close();
+                        next_poll = 0;
+                        available = false;
+                        invalidate_after_reopen = true;
+                    }
+                }
+                if (available && (!next_poll || poll_due)) next_poll = GetTickCount64() + kDataPollMs;
+                if (available && invalidate_after_reopen) {
+                    invalidate_after_reopen = false;
+                    invalidate();
+                }
+            }
             initialize_pending = !available;
-            if (!available && !open_warning) Warn("could not open the save root database");
-            open_warning = !available;
             if (query) {
                 AnswerQuery(db, available, path, *query, epoch);
             } else if (!file.path.empty()) {
@@ -697,10 +875,11 @@ DWORD WINAPI Run(void*) {
                                 Stamp after;
                                 if(CanRefresh(&permit)&&path.Check(relative,&after)==FileStatus::Available&&
                                    playlist_stamp==after) {
-                                    const auto removed=db.Erase(relative.u8string());
+                                    const auto removed=db.ApplyFileEvidence(path, relative, FileStatus::Available,
+                                                                            after, relative.u8string());
                                     Changed(epoch,removed);
                                     file.index_pending=removed==Mutation::Failed;
-                                    file.playlist_pending=false;
+                                    if(!db.Watching()||removed!=Mutation::Failed)file.playlist_pending=false;
                                 }
                             }
                         }
@@ -718,15 +897,6 @@ DWORD WINAPI Run(void*) {
                         InvalidatePlaylistDetails();
                     }
                 }
-                if((file.index_pending||file.playlist_pending)&&CanRefresh(&permit)) {
-                    if(!file.warned)Warn(file.playlist_pending ? "saved playlist update deferred; will retry" :
-                                                               "saved date index update deferred; will retry");
-                    file.warned=true;file.retry_at=GetTickCount64()+1000;
-                    std::lock_guard<std::mutex> lock(state.mutex);
-                    if(state.epoch==epoch&&std::none_of(state.files.begin(),state.files.end(),[&](const auto& pending){
-                        return pending.path==file.path;
-                    }))state.files.push_back(std::move(file));
-                }
             } else if (next_scan && (!available || !scan.Step(db, path, epoch))) {
                 if (!available) ++scan.stats.errors;
                 FinishScan(epoch, next_scan, scan.stats);
@@ -738,6 +908,20 @@ DWORD WINAPI Run(void*) {
                 ++scan.stats.errors;
                 FinishScan(epoch, next_scan, scan.stats);
             }
+        }
+        if (db.NeedsReconnect()) {
+            db.Close();
+            next_poll = 0;
+            initialize_pending = true;
+            invalidate_after_reopen = true;
+        }
+        if (!file.path.empty() && (file.index_pending || file.playlist_pending) && Current(epoch)) {
+            if (!file.warned) Warn(file.playlist_pending ? "saved playlist update deferred; will retry" :
+                                                         "saved date index update deferred; will retry");
+            file.warned = true;
+            file.retry_at = GetTickCount64() + 1000;
+            std::lock_guard<std::mutex> lock(state.mutex);
+            if (state.epoch == epoch) QueueFile(state.files, std::move(file), QueueSource::Retry);
         }
     }
 }
@@ -774,25 +958,13 @@ void QueueMarkedFile(const std::wstring& root, const std::wstring& path,const Ca
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         if (state.stopped || (!state.enabled&&!saved_track) || state.root != root || !Start(state)) return;
-        const auto existing=std::find_if(state.files.begin(),state.files.end(),[&](const auto& pending){return pending.path==path;});
-        if(existing!=state.files.end()) {
-            existing->index_pending=true;
-            if(saved_track) {
-                existing->saved_track=*saved_track;
-                existing->playlist_pending=ValidSpotifyMediaUri(saved_track->spotify_uri);
-            }
-            existing->retry_at=0;
-            state.wake.notify_one();
-            return;
+        PendingFile file;
+        file.path = path;
+        if (saved_track) {
+            file.saved_track = *saved_track;
+            file.playlist_pending = ValidSpotifyMediaUri(saved_track->spotify_uri);
         }
-        if (state.files.size() < kFileQueueLimit) {
-            PendingFile file;
-            file.path=path;
-            if(saved_track) {
-                file.saved_track=*saved_track;
-                file.playlist_pending=ValidSpotifyMediaUri(saved_track->spotify_uri);
-            }
-            state.files.push_back(std::move(file));
+        if (QueueFile(state.files, std::move(file), QueueSource::NewEvent)) {
             state.wake.notify_one();
             return;
         }

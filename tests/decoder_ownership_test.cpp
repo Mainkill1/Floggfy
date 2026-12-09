@@ -593,33 +593,39 @@ void TestExactCompletedSourceDoesNotRequireDecodedOutput() {
            "completion proof must not revive lost ownership evidence");
 }
 
-void TestExactCompleteFlacCanReplaceCleanRestartChain() {
+void TestExactCompleteCanReplaceCleanRestartChain(DecoderCodec codec) {
     DecoderOwnershipTracker tracker;tracker.Reset(1);
-    auto capture=tracker.BeginCapture(DecoderCodec::Flac,0x1000,0,1.0,1,10);
+    const auto first=tracker.BeginCapture(codec,0x1000,0,1.0,1,10);
+    auto capture=first;
     tracker.ObserveDecoded(Activity(0x1000,1.1,1.2,1,11));
     assert(tracker.BindCaptureExact(capture,"same","spotify:track:one",4,1.3));
     const auto playback=tracker.Binding(capture).playback_token;
     for(unsigned restart=0;restart<9;++restart) {
         tracker.AbortCapture(capture,CaptureAbortReason::Reinitialized);
         const double now=2.0+restart;
-        capture=tracker.BeginCapture(DecoderCodec::Flac,0x1000,0,now,1,20+restart*10);
+        capture=tracker.BeginCapture(codec,0x1000,0,now,1,20+restart*10);
         tracker.ObserveDecoded(Activity(0x1000,now+.1,now+.2,1,21+restart*10));
         assert(!tracker.BindCaptureExact(capture,"same","spotify:track:one",4,now+.3));
     }
     tracker.CompleteCapture(capture,11.0,120);
     const char* rejection=nullptr;
-    assert(!tracker.BindCaptureExact(capture,"same","spotify:track:one",4,11.1,false,&rejection));
+    const auto rewind=codec==DecoderCodec::Mp3?first:0;
+    assert(!tracker.BindCaptureExact(capture,"same","spotify:track:one",4,11.1,false,&rejection,rewind));
     assert(rejection&&std::string(rejection)=="restart-source-not-complete");
     assert(!tracker.BindCapture(capture,"same","spotify:track:one",4,11.1));
-    assert(tracker.BindCaptureExact(capture,"same","spotify:track:one",4,11.1,true));
+    if(rewind) {
+        assert(!tracker.BindCaptureExact(capture,"same","spotify:track:one",4,11.1,true));
+        assert(!tracker.BindCaptureExact(capture,"different","spotify:track:one",4,11.1,true,nullptr,rewind));
+    }
+    assert(tracker.BindCaptureExact(capture,"same","spotify:track:one",4,11.1,true,nullptr,rewind));
     assert(State(tracker,capture,OwnershipState::Bound).playback_token==playback);
 }
 
-void TestExactRestartTransferRejectsUnsafePredecessors() {
+void TestExactRestartTransferRejectsUnsafePredecessors(DecoderCodec codec) {
     // Active, completed, wrong owner, lost evidence, conflict, and non-restart aborts.
     for(unsigned scenario=0;scenario<15;++scenario) {
         DecoderOwnershipTracker tracker;tracker.Reset(1);
-        const auto first=tracker.BeginCapture(DecoderCodec::Flac,0x1000,0,1.0,1,10);
+        const auto first=tracker.BeginCapture(codec,0x1000,0,1.0,1,10);
         tracker.ObserveDecoded(Activity(0x1000,1.1,1.2,1,11));
         assert(tracker.BindCaptureExact(first,"same","spotify:track:one",4,1.3));
         if(scenario==1)tracker.CompleteCapture(first,1.5,15);
@@ -634,22 +640,25 @@ void TestExactRestartTransferRejectsUnsafePredecessors() {
             CaptureAbortReason::Reinitialized);
         if(scenario==3)tracker.ObservationLost(ObservationLoss::DecodedQueue,1.6);
         if(scenario==7) {
-            const auto middle=tracker.BeginCapture(DecoderCodec::Flac,0x1000,0,1.7,1,17);
+            const auto middle=tracker.BeginCapture(codec,0x1000,0,1.7,1,17);
             tracker.AbortCapture(middle,CaptureAbortReason::QueueLoss);
         }
-        if(scenario==13)tracker.BeginCapture(DecoderCodec::Flac,0x1000,0,1.7,1,17);
+        if(scenario==13)tracker.BeginCapture(codec,0x1000,0,1.7,1,17);
         if(scenario==14) {
             for(unsigned index=0;index<33;++index)
-                tracker.BeginCapture(DecoderCodec::Flac,0x2000,0,1.7,1,17);
+                tracker.BeginCapture(codec,0x2000,0,1.7,1,17);
         }
-        const auto next=tracker.BeginCapture(scenario==10?DecoderCodec::Ogg:DecoderCodec::Flac,
-            scenario==2?0x2000:0x1000,0,2.0,scenario==11?2:1,20);
+        const auto owner=scenario==2?0x2000:0x1000;
+        const auto epoch=scenario==11?2:1;
+        const auto next=tracker.BeginCapture(scenario==10?DecoderCodec::Ogg:codec,owner,0,2.0,epoch,20);
+        const auto rewind=codec==DecoderCodec::Mp3?first:0;
+        if(rewind)tracker.ObserveDecoded(Activity(owner,2.1,2.2,epoch,21));
         tracker.CompleteCapture(next,3.0,30);
         assert(!tracker.BindCaptureExact(next,"same",scenario==8?"spotify:track:other":"spotify:track:one",
-            scenario==9?5:4,3.1,true));
+            scenario==9?5:4,3.1,true,nullptr,rewind));
         if(scenario==1) {
             const char* rejection=nullptr;
-            assert(!tracker.BindCaptureExact(next,"same","spotify:track:one",4,3.1,true,&rejection));
+            assert(!tracker.BindCaptureExact(next,"same","spotify:track:one",4,3.1,true,&rejection,rewind));
             assert(rejection&&std::string(rejection)=="restart-predecessor-not-eligible");
         }
     }
@@ -711,8 +720,10 @@ int main() {
     TestCurrentItemChangeReconsidersOnlyUniqueAmbiguousSuccessor();
     TestExactDecoderIdentityResolvesSameCodecConflict();
     TestExactCompletedSourceDoesNotRequireDecodedOutput();
-    TestExactCompleteFlacCanReplaceCleanRestartChain();
-    TestExactRestartTransferRejectsUnsafePredecessors();
+    for(const auto codec:{DecoderCodec::Flac,DecoderCodec::Mp3}) {
+        TestExactCompleteCanReplaceCleanRestartChain(codec);
+        TestExactRestartTransferRejectsUnsafePredecessors(codec);
+    }
     TestBoundedCaptureAndOwnerStorage();
     TestBoundedPlaybackStorage();
 }

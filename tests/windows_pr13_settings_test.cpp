@@ -105,7 +105,7 @@ static void MatcherOptions() {
     assert(ReadMatcherOptionsText(parsed,L"[To Disk]\nTimeOffsetToleranceMs=5\nMaxMatchQueue=9\nDurationToleranceMs=50\n"));
     for(const auto& option:matcher_options)assert(parsed.*(option.member)==defaults.*(option.member));
     struct Values {unsigned queue,offset,duration;};
-    for(const auto& values:std::array<Values,4>{{{1,0,0},{9,7000,125},{100,120000,2000},{5,10000,250}}}) {
+    for(const auto& values:std::array<Values,5>{{{1,0,0},{9,7000,125},{100,120000,2000},{5,10000,250},{5,10000,25}}}) {
         const auto text=L"[mAtChEr]\n MaxMatchQueue = "+std::to_wstring(values.queue)+L"\n timeoffsettolerancems = \t"+std::to_wstring(values.offset)+
             L" \nDurationToleranceMs="+std::to_wstring(values.duration)+L"\n[Other]\nTimeOffsetToleranceMs=99\nDurationToleranceMs=999\n";
         assert(!ReadMatcherOptionsText(parsed,text));
@@ -147,7 +147,7 @@ static void MatcherOptions() {
     assert(!settings_file::Find(migrated,L"TimingToleranceSeconds",L"[Matcher]").present);
     assert(settings_file::Find(migrated,L"TimeOffsetToleranceMs",L"[Matcher]").value==L"7000");
     assert(settings_file::Find(migrated,L"TimingToleranceSeconds",L"[Unknown]").value==L"88");
-    assert(settings_file::Find(migrated,L"DurationToleranceMs",L"[Matcher]").value==L"25");
+    assert(settings_file::Find(migrated,L"DurationToleranceMs",L"[Matcher]").value==L"5");
     assert(settings_file::Find(migrated,L"DurationToleranceMs",L"[Unknown]").value==L"88");
     const auto once=migrated;InsertMissingRestartDefaults(migrated);assert(migrated==once);
     settings_file::Set(migrated,L"TimeOffsetToleranceMs",L"0",L"[Matcher]");
@@ -161,7 +161,7 @@ static void MatcherOptions() {
     InsertMissingRestartDefaults(invalid);
     assert(settings_file::Find(invalid,L"TimeOffsetToleranceMs",L"[Matcher]").value==L"invalid");
     assert(settings_file::Find(invalid,L"DurationToleranceMs",L"[Matcher]").duplicate);
-    assert(ReadMatcherOptionsText(parsed,invalid)&&parsed.matcher_time_offset_ms==10000&&parsed.matcher_duration_ms==25);
+    assert(ReadMatcherOptionsText(parsed,invalid)&&parsed.matcher_time_offset_ms==10000&&parsed.matcher_duration_ms==5);
     std::wstring embedded;for(const char byte:std::string(default_ini))embedded+=wchar_t(static_cast<unsigned char>(byte));
     assert(!ReadMatcherOptionsText(parsed,embedded));
     for(const auto& option:matcher_options)assert(parsed.*(option.member)==defaults.*(option.member));
@@ -225,10 +225,10 @@ static void PreserveExternalEdits() {
     assert(WritePrivateProfileStringW(L"Matcher",L"DurationToleranceMs",nullptr,path.c_str()));
     assert(WritePrivateProfileStringW(L"Unknown",L"Keep",L"\u97f3\u697d",path.c_str()));
     InitSettings(nullptr);assert(FlushSettings(5000));
-    assert(GetSettings().matcher_max_queue==5&&GetSettings().matcher_time_offset_ms==0&&GetSettings().matcher_duration_ms==25&&GetSettings().save_unmatched);
+    assert(GetSettings().matcher_max_queue==5&&GetSettings().matcher_time_offset_ms==0&&GetSettings().matcher_duration_ms==5&&GetSettings().save_unmatched);
     assert(GetPrivateProfileIntW(L"Matcher",L"TimeOffsetToleranceMs",999,path.c_str())==0);
     assert(GetPrivateProfileIntW(L"Matcher",L"TimingToleranceSeconds",999,path.c_str())==999);
-    assert(GetPrivateProfileIntW(L"Matcher",L"DurationToleranceMs",999,path.c_str())==25);
+    assert(GetPrivateProfileIntW(L"Matcher",L"DurationToleranceMs",999,path.c_str())==5);
     assert(!GetSettings().network_patch&&!GetSettings().debug_connect&&!DebugLoggingEnabled()&&LogLevel()==1);
     for(const auto& flag:restart_flags)
         assert(GetPrivateProfileIntW(ProfileSection(flag.key).c_str(),flag.key,9,path.c_str())==unsigned(flag.default_value));
@@ -253,7 +253,7 @@ static void PreserveExternalEdits() {
     assert(GetPrivateProfileIntW(L"Matcher",L"MaxMatchQueue",999,path.c_str())==9);
     assert(GetPrivateProfileIntW(L"Matcher",L"TimeOffsetToleranceMs",999,path.c_str())==7000);
     assert(GetPrivateProfileIntW(L"Matcher",L"DurationToleranceMs",999,path.c_str())==125);
-    assert(GetSettings().matcher_max_queue==5&&GetSettings().matcher_time_offset_ms==0&&GetSettings().matcher_duration_ms==25&&GetSettings().save_unmatched);
+    assert(GetSettings().matcher_max_queue==5&&GetSettings().matcher_time_offset_ms==0&&GetSettings().matcher_duration_ms==5&&GetSettings().save_unmatched);
     Settings matcher_reloaded;assert(!ReadMatcherOptions(matcher_reloaded,path));
     assert(matcher_reloaded.matcher_max_queue==9&&matcher_reloaded.matcher_time_offset_ms==7000&&matcher_reloaded.matcher_duration_ms==125);
     assert(!GetSettings().network_patch&&!GetSettings().debug_networking); // Remains restart-only.

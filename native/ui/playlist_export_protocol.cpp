@@ -60,10 +60,11 @@ PlaylistMessage PlaylistExportAssembly::Accept(std::wstring_view message,std::ws
             if(!Decode(fields[2],error))return PlaylistMessage::Rejected;
             ended_=true;return PlaylistMessage::Error;
         }
-        if(fields[1]==L"begin"&&fields.size()==5&&!begun_) {
+        if(fields[1]==L"begin"&&(fields.size()==5||fields.size()==6)&&!begun_) {
             snapshot.uri=Ascii(fields[2]);
             if(!ValidSpotifyUri(snapshot.uri,"spotify:playlist:")||!Decode(fields[3],snapshot.name)||
-               snapshot.name.empty()||!Number(fields[4],number,10000))return PlaylistMessage::Rejected;
+               snapshot.name.empty()||!Number(fields[4],number,10000)||
+               (fields.size()==6&&!Decode(fields[5],snapshot.revision)))return PlaylistMessage::Rejected;
             expected_=size_t(number);snapshot.tracks.reserve(expected_);begun_=true;
         } else if(fields[1]==L"item"&&(fields.size()>=11&&fields.size()<=13)&&begun_&&snapshot.tracks.size()<expected_) {
             Catalog item;

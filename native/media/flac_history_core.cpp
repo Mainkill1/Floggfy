@@ -19,11 +19,13 @@ FlacParse ParseFlacStreamInfo(const uint8_t* source,size_t length,FlacInfo& info
     if(length<42)return FlacParse::NeedMore;
     return StreamInfo(source+8,info)?FlacParse::Valid:FlacParse::Invalid;
 }
-template<class Source> static FlacParse Metadata(const Source& source,FlacInfo& info,size_t& audio) {
+template<class Source> static FlacParse Metadata(const Source& source,FlacInfo& info,size_t& audio,
+                                                 size_t* nonpadding_metadata=nullptr) {
     audio=0;
+    if(nonpadding_metadata)*nonpadding_metadata=0;
     if(source.size()<4) return FlacParse::NeedMore;
     for(unsigned i=0;i<4;i++) if(source[i]!=uint8_t("fLaC"[i])) return FlacParse::Invalid;
-    size_t p=4; bool first=true;
+    size_t p=4,padding=0; bool first=true;
     for(;;) {
         if(p>16*1024*1024) return FlacParse::Invalid;
         if(source.size()-p<4) return FlacParse::NeedMore;
@@ -37,11 +39,18 @@ template<class Source> static FlacParse Metadata(const Source& source,FlacInfo& 
             if(!StreamInfo(b,info)) return FlacParse::Invalid;
             first=false;
         }
+        if(kind==1)padding+=4+n;
         p+=n;
-        if(last) { audio=p; return FlacParse::Valid; }
+        if(last) {
+            audio=p;
+            if(nonpadding_metadata)*nonpadding_metadata=audio-padding;
+            return FlacParse::Valid;
+        }
     }
 }
-FlacParse ParseFlacMetadata(const std::vector<uint8_t>& source,FlacInfo& info,size_t& audio) { return Metadata(source,info,audio); }
+FlacParse ParseFlacMetadata(const std::vector<uint8_t>& source,FlacInfo& info,size_t& audio,size_t* nonpadding_metadata) {
+    return Metadata(source,info,audio,nonpadding_metadata);
+}
 FlacParse ParseFlacMetadata(const CompressedBuffer& source,FlacInfo& info,size_t& audio) { return Metadata(source,info,audio); }
 bool FlacCoverage::Frame(const FlacInfo& info,unsigned block,unsigned rate,unsigned channels,unsigned bits,unsigned number_type,uint64_t number,const char** reason) {
     if(reason) *reason=nullptr;
@@ -92,10 +101,11 @@ bool TagFlacWithPictures(const std::vector<uint8_t>& source,const Tags& tags,std
                          std::string& error,const std::vector<std::vector<uint8_t>>* approved_pictures) {
     output.clear();error.clear();
     auto fail=[&](const char* why){error=why;output.clear();return false;};
-    FlacInfo info;size_t audio;
-    if(ParseFlacMetadata(source,info,audio)!=FlacParse::Valid || source.size()-audio<2)return fail("invalid or incomplete FLAC metadata/audio");
+    FlacInfo info;size_t audio,metadata_bytes;
+    if(ParseFlacMetadata(source,info,audio,&metadata_bytes)!=FlacParse::Valid || source.size()-audio<2)
+        return fail("invalid or incomplete FLAC metadata/audio");
     TagMemoryPlan plan;
-    if(!PlanTagConstructionMemory(Codec::Flac,source.size(),audio,0,tags,plan))return fail("FLAC tag allocation overflow");
+    if(!PlanTagConstructionMemory(Codec::Flac,source.size(),metadata_bytes,0,tags,plan))return fail("FLAC tag allocation overflow");
     output.reserve(plan.output_capacity);output={'f','L','a','C'};
     std::vector<uint8_t> picture;
     const bool has_picture=!approved_pictures && BuildPicture(tags,picture);

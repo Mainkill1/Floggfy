@@ -10,6 +10,21 @@ static bool Permit(void* context,size_t peak) {
 }
 int main() {
     size_t peak=0;const auto maximum=std::numeric_limits<size_t>::max();
+    constexpr size_t MiB=1024*1024;
+    const auto oversized=CheckConstructionMemory(300*MiB,300*MiB,0,0,512*MiB);
+    assert(oversized&&oversized->intrinsic_oversize&&oversized->intrinsic_peak==600*MiB&&
+        oversized->global_peak==600*MiB&&oversized->limit==512*MiB);
+    assert(!CheckConstructionMemory(300*MiB,300*MiB,0,0,1024*MiB));
+    const auto competing=CheckConstructionMemory(300*MiB,300*MiB,300*MiB,125*MiB,1024*MiB);
+    assert(competing&&!competing->intrinsic_oversize&&competing->intrinsic_peak==600*MiB&&
+        competing->global_peak==1025*MiB&&competing->limit==1024*MiB);
+    assert(!CheckConstructionMemory(300*MiB,300*MiB,300*MiB,124*MiB,1024*MiB));
+    const auto intrinsic_overflow=CheckConstructionMemory(maximum,1,0,0,maximum);
+    assert(intrinsic_overflow&&intrinsic_overflow->intrinsic_oversize&&
+        intrinsic_overflow->intrinsic_peak==maximum&&intrinsic_overflow->global_peak==maximum);
+    const auto global_overflow=CheckConstructionMemory(1,0,maximum,1,maximum);
+    assert(global_overflow&&!global_overflow->intrinsic_oversize&&global_overflow->intrinsic_peak==1&&
+        global_overflow->global_peak==maximum);
     assert(EstimateRecordingReadMemory(100,10,peak)&&peak==8*1024*1024+420);
     assert(!EstimateRecordingReadMemory(maximum,1,peak)&&peak==0);
     assert(!EstimateRecordingReadMemory(10,11,peak));

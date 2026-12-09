@@ -1,9 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include "../native/ui/playlist_export_protocol.h"
-#include "../native/tooling/windows_path.h"
-#include "../native/tooling/history_settings.h"
 #include "../native/tooling/async_log.h"
-#include "../native/tooling/runtime_paths.h"
+#include "../native/vendor/sqlite/sqlite3.h"
 #include "../native/media/metadata_update_windows.h"
 #include "recording_fixture.h"
 #include <windows.h>
@@ -24,6 +22,33 @@ void operator delete(void* memory,std::size_t) noexcept {::operator delete(memor
 
 namespace fs=std::filesystem;
 static fs::path racing_path;
+static std::wstring root_without_attributes;
+static bool fail_details_read=false;
+static bool fail_count_read=false;
+static bool observed_playlist_index_row=false;
+extern "C" int __real_sqlite3_step(sqlite3_stmt*);
+extern "C" int __wrap_sqlite3_step(sqlite3_stmt* statement) {
+    const std::string_view sql=sqlite3_sql(statement);
+    if(fail_details_read&&sql.rfind("SELECT name,path,saved_utc,total,local,",0)==0) {
+        fail_details_read=false;
+        return SQLITE_IOERR;
+    }
+    if(fail_count_read&&sql.rfind("SELECT position,media_uri,local_path FROM playlist_entries",0)==0) {
+        fail_count_read=false;
+        return SQLITE_IOERR;
+    }
+    const auto result=__real_sqlite3_step(statement);
+    if(result==SQLITE_ROW&&sql.rfind("SELECT path FROM marked_files WHERE uri=?",0)==0)
+        observed_playlist_index_row=true;
+    return result;
+}
+static DWORD WINAPI InterceptAttributes(LPCWSTR path) {
+    if(!root_without_attributes.empty()&&path==root_without_attributes) {
+        SetLastError(ERROR_BAD_NETPATH);
+        return INVALID_FILE_ATTRIBUTES;
+    }
+    return GetFileAttributesW(path);
+}
 static const std::string racing_text="#EXTM3U\r\n#USER-EDIT:after validation\r\n";
 static bool racing_write=false;
 static unsigned playlist_publications=0;
@@ -58,7 +83,10 @@ static void WINAPI FixedPlaylistTime(LPSYSTEMTIME now) {
 #define GetSystemTime FixedPlaylistTime
 #define SetFileInformationByHandle InterceptFileInfo
 #define CreateFileW InterceptCreate
+#define GetFileAttributesW InterceptAttributes
 #include "../native/ui/playlist_export.cpp"
+#undef GetFileAttributesW
+#include "../native/tooling/runtime_paths.h"
 #undef GetSystemTime
 #undef SetFileInformationByHandle
 #undef CreateFileW
@@ -100,7 +128,7 @@ static std::string Read(const fs::path& path) {
 // Fixtures enter the same relative-path index used by the Saved worker.
 static fs::path indexed_root;
 static void IndexRecording(const fs::path& path,const std::string& uri) {
-    const auto db_path=MarkedCatalogPath(current_settings.data_root,indexed_root.native());
+    const auto db_path=CatalogDatabasePath(current_settings,indexed_root.native());
     fs::create_directories(db_path.parent_path());
     auto db=sqlite::Open(db_path.u8string(),SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE,"win32-longpath");assert(db);
     assert(sqlite3_exec(db.get(),"CREATE TABLE IF NOT EXISTS marked_files(path TEXT PRIMARY KEY COLLATE NOCASE,uri TEXT NOT NULL,saved_utc TEXT NOT NULL,bytes INTEGER NOT NULL,write_time INTEGER NOT NULL)",nullptr,nullptr,nullptr)==SQLITE_OK);
@@ -181,6 +209,9 @@ static void RunTargetedPlaylistTrackTests(const fs::path& parent) {
         assert(status==SQLITE_DONE);return values;
     };
     const auto index_before=scan_index();
+    fail_details_read=true;
+    assert(!UpdateSavedPlaylistTrack(options.root,snapshot.uri,arriving_path.native(),arriving,details,error));
+    assert(!fail_details_read&&Read(path)==original&&scan_index()==index_before);
     assert(UpdateSavedPlaylistTrack(options.root,snapshot.uri,arriving_path.native(),arriving,details,error));
     auto updated=Read(path);assert(Occurrences(updated,"#FLOGGFY-URI:"+b)==2&&scan_index()==index_before);
     assert(updated.find("\r")==std::string::npos&&updated.find("#USER:keep this comment\n")!=std::string::npos);
@@ -294,9 +325,39 @@ static void RunTargetedPlaylistTrackTests(const fs::path& parent) {
     assert(!ReadPlaylistDetails(options.root,unexported.uri,details,error)||!details.saved);
     indexed_root=previous_root;
 }
+static void RunBareSharePlaylistTests(const fs::path& parent) {
+    const auto root=parent/L"Bare share root";
+    fs::create_directories(root);
+    const auto previous_settings=current_settings;
+    const auto previous_root=indexed_root;
+    indexed_root=root;
+    current_settings.root=root.native();
+    current_settings.floggfy_data_location=1;
+    root_without_attributes=WindowsPath(root.native());
+    PlaylistExportOptions options;options.root=root.native();options.missing_tracks=PlaylistMissingTracks::SpotifyUris;
+    PlaylistSnapshot playlist;playlist.uri="spotify:playlist:"+std::string(22,'B');playlist.name=L"Bare share playlist";
+    Catalog track;track.spotify_uri="spotify:track:"+std::string(22,'B');track.title=L"Arriving";
+    playlist.tracks={track};
+    PlaylistExportResult result;std::wstring error;
+    assert(WritePlaylistExport(playlist,options,result,error));
+    const auto audio=root/L"Arriving.flac";
+    Flac(audio,track.spotify_uri);
+    const auto original=Read(result.path);
+    fail_details_read=true;
+    assert(!RefreshSavedPlaylistsForTrack(root.native(),audio.native(),track,error));
+    assert(!fail_details_read&&Read(result.path)==original);
+    assert(RefreshSavedPlaylistsForTrack(root.native(),audio.native(),track,error));
+    assert(Read(result.path).find("..\\Arriving.flac")!=std::string::npos);
+    PlaylistRefreshResult refreshed;
+    assert(RefreshPlaylistExports(root.native(),refreshed,error)&&refreshed.inspected==1);
+    root_without_attributes.clear();
+    current_settings=previous_settings;
+    indexed_root=previous_root;
+}
 #include "playlist_details_controller_fixture.h"
 int wmain(int argc,wchar_t** argv) {
     _set_error_mode(_OUT_TO_STDERR);
+    if(argc==4&&std::wstring_view(argv[1])==L"--observe-client")return RunOtherPlaylistObserver(argv[2],std::stoi(argv[3]));
     assert(argc==2);const fs::path root=argv[1];fs::create_directories(root);
     indexed_root=root;current_settings.data_root=(root.parent_path()/L"Floggfy").native();
     std::wstring error;
@@ -305,6 +366,40 @@ int wmain(int argc,wchar_t** argv) {
     PlaylistDetails legacy_detail;
     assert(!ReadPlaylistDetails(legacy_root.native(),"spotify:playlist:"+std::string(22,'P'),legacy_detail,error));
     assert(!fs::exists(MarkedCatalogPath(current_settings.data_root,legacy_root.native()))&&Read(legacy_path)=="legacy evidence");
+    // Only the Saved worker may publish a destination if a current hashed or
+    // a legacy database is available to migrate.
+    const auto current_path=MarkedCatalogPath(current_settings.data_root,legacy_root.native());
+    fs::create_directories(current_path.parent_path());
+    Write(current_path,"current evidence");
+    const auto storage=root.parent_path()/L"Shared storage";
+    const auto custom_path=MarkedCatalogPath(storage.native(),legacy_root.native());
+    current_settings.floggfy_data_location=2;current_settings.floggfy_log_dir=storage.native();
+    assert(!ReadPlaylistDetails(legacy_root.native(),"spotify:playlist:"+std::string(22,'P'),legacy_detail,error));
+    assert(!fs::exists(custom_path)&&Read(current_path)=="current evidence"&&Read(legacy_path)=="legacy evidence");
+    fs::remove(legacy_path);
+    assert(!ReadPlaylistDetails(legacy_root.native(),"spotify:playlist:"+std::string(22,'P'),legacy_detail,error));
+    assert(!fs::exists(custom_path)&&Read(current_path)=="current evidence");
+    fs::remove(current_path);
+    PlaylistSnapshot stored;stored.uri="spotify:playlist:"+std::string(22,'P');stored.name=L"Shared playlist";
+    PlaylistExportOptions shared_options;shared_options.root=legacy_root.native();
+    assert(UpdatePlaylistDetails(stored,shared_options,legacy_detail,error));
+    assert(fs::is_regular_file(custom_path)&&!fs::exists(current_path));
+    {
+        auto db=sqlite::Open(custom_path.u8string(),SQLITE_OPEN_READWRITE,"win32-longpath");assert(db);
+        auto version=sqlite::Prepare(db,"PRAGMA data_version");assert(version);
+        const auto read_version=[&] {
+            sqlite::Execution row(version);assert(row.Step()==SQLITE_ROW);return row.Integer(0);
+        };
+        const auto before=read_version();
+        for(int i=0;i<3;++i)
+            assert(ReadPlaylistDetails(legacy_root.native(),stored.uri,legacy_detail,error)&&legacy_detail.name==stored.name);
+        assert(read_version()==before);
+        assert(sqlite3_exec(db.get(),"PRAGMA journal_mode=WAL",nullptr,nullptr,nullptr)==SQLITE_OK);
+        assert(!ReadPlaylistDetails(legacy_root.native(),"spotify:playlist:"+std::string(22,'P'),legacy_detail,error));
+        auto statement=sqlite::Prepare(db,"PRAGMA journal_mode");assert(statement);
+        sqlite::Execution mode(statement);assert(mode.Step()==SQLITE_ROW&&mode.Text(0)=="wal");
+    }
+    current_settings.floggfy_data_location=0;current_settings.floggfy_log_dir.clear();
     fs::remove_all(legacy_root);
     PlaylistExportAssembly assembly(7);
     const auto a=std::string("spotify:track:")+std::string(22,'A');
@@ -314,14 +409,14 @@ int wmain(int argc,wchar_t** argv) {
     assert(assembly.Accept(row,error)==PlaylistMessage::Accepted);
     assert(assembly.Accept(L"7|end",error)==PlaylistMessage::Rejected);
     PlaylistExportAssembly good(8);
-    assert(good.Accept(L"8"+prefix.substr(1),error)==PlaylistMessage::Accepted);
+    assert(good.Accept(L"8"+prefix.substr(1)+L"|opaque%7C1",error)==PlaylistMessage::Accepted);
     for(unsigned i=0;i<3;++i) {
         auto next=L"8|item|"+std::to_wstring(i)+row.substr(row.find(L"|spotify:"));
         if(i==1)next.replace(next.find(std::wstring(22,L'A')),22,std::wstring(22,L'B'));
         assert(good.Accept(next,error)==PlaylistMessage::Accepted);
     }
     assert(good.Accept(L"8|end",error)==PlaylistMessage::Complete);
-    assert(good.snapshot.name==L"Night / caf\u00e9");
+    assert(good.snapshot.name==L"Night / caf\u00e9"&&good.snapshot.revision==L"opaque|1");
     PlaylistExportAssembly availability(13);
     assert(availability.Accept(L"13"+prefix.substr(1),error)==PlaylistMessage::Accepted);
     for(unsigned i=0;i<3;++i) {
@@ -372,13 +467,14 @@ int wmain(int argc,wchar_t** argv) {
     }
     assert(!fs::exists(root/L"PlayLists"/L"Playing only.m3u8"));
     assert(ReadPlaylistDetails(options.root,playing.uri,persisted,error)&&persisted.name==L"Playing only"&&persisted.unavailable==1);
-    // Cancel after SQLite writes its transaction journal: neither the name nor
-    // counts may leak into the reopened database.
-    playing.name=L"Cancelled snapshot";playing.tracks.clear();
+    // Cancel a matching snapshot's path refresh after its SQLite journal is written.
+    const auto cancellation_audio=root/L"Cancellation only.flac";
+    Flac(cancellation_audio,playing.tracks[1].spotify_uri);
     auto journal=fs::path(db_path.native()+L"-journal");
     assert(!UpdatePlaylistDetails(playing,options,persisted,error,[](void* value){
         return !fs::exists(*static_cast<fs::path*>(value));
     },&journal));
+    fs::remove(cancellation_audio);
     assert(ReadPlaylistDetails(options.root,playing.uri,persisted,error));
     assert(persisted.name==L"Playing only"&&persisted.total==3&&persisted.local==2);
     assert(ReadPlaylistDetails(options.root,good.snapshot.uri,persisted,error)&&persisted.saved_utc==initial_date);
@@ -674,9 +770,11 @@ int wmain(int argc,wchar_t** argv) {
     assert(ReadPlaylistDetails(options.root,legacy_uri,persisted,error)&&!persisted.saved);
     Write(legacy_export,legacy_bytes);fs::remove(legacy_export);
     RunTargetedPlaylistTrackTests(root);
+    RunBareSharePlaylistTests(root);
     RunPlaylistExportReviewTests(root);
     RunPlaylistStoreReviewTests(root);
     RunPlaylistDetailsControllerTests();
+    RunSharedPlaylistControllerSyncTest(root);
     std::puts("PASS: complete playlist assembly, first-run export, Soggfy lookup, and concurrent rebuild protection");
     return 0;
 }
