@@ -38,6 +38,7 @@ std::vector<std::pair<unsigned,std::vector<uint8_t>>> FlacBlocks(const std::vect
     for(size_t p=4;p<audio;) {
         const size_t size=(size_t(source[p+1])<<16)|(size_t(source[p+2])<<8)|source[p+3];
         blocks.push_back({source[p]&127,std::vector<uint8_t>(source.begin()+p,source.begin()+p+4+size)});p+=4+size;
+        blocks.back().second.front()&=127; // Appending metadata moves the final-block flag.
     }
     return blocks;
 }
@@ -234,6 +235,48 @@ void PreserveFlacPictureBlocks() {
     assert((pictures==std::vector<std::vector<uint8_t>>{{0,0,0,4,1},{0,0,0,5,2}}));
     Preserved(incoming,output,true,true);
 }
+void MergeRecordingArtwork() {
+    Catalog catalog;catalog.spotify_uri="spotify:track:metadata";
+    auto kept=Existing(true);Set(kept,"SPOTIFY_URI",catalog.spotify_uri);Set(kept,"YEAR","2021");
+    kept.cover=artwork_fixture::png();kept.mime="image/png";
+    kept.fields.emplace_back("METADATA_BLOCK_PICTURE","kept opaque comment");
+    const auto winner=Source(kept,true);
+
+    auto lost=Existing(true);Set(lost,"SPOTIFY_URI",catalog.spotify_uri);Set(lost,"TITLE","different title");
+    Set(lost,"GENRE","Rock");
+    lost.fields.emplace_back("METADATA_BLOCK_PICTURE","kept opaque comment");
+    lost.fields.emplace_back("METADATA_BLOCK_PICTURE","candidate opaque comment");
+    auto back=PicturePayload("image/png",artwork_fixture::png(true));back[3]=4;
+    const std::vector<uint8_t> opaque{1,2,3};
+    lost.cover=kept.cover;lost.mime=kept.mime;
+    const auto candidate=AddBlock(AddBlock(Source(lost,true),6,back),6,opaque);
+    const auto back_only=AddBlock(Source(Existing(true),true),6,back);
+    assert(Inspect(back_only).tags.cover.empty());
+
+    std::vector<uint8_t> output,second;std::string error;
+    assert(FillRecordingMetadata(winner,candidate,catalog,output,error)==MetadataUpdate::Updated);
+    Preserved(winner,output,true);
+    std::vector<std::vector<uint8_t>> pictures;
+    for(const auto& block:FlacBlocks(output))if(block.first==6)
+        pictures.emplace_back(block.second.begin()+4,block.second.end());
+    assert(pictures.size()==3 && pictures[1]==back && pictures[2]==opaque);
+    const auto merged=Inspect(output);
+    assert((merged.picture_comments==std::vector<std::string>{"kept opaque comment","candidate opaque comment"}));
+    assert(Value(merged.tags,"TITLE")=="Track" && Value(merged.tags,"GENRE")=="Rock");
+    assert(FillRecordingMetadata(output,candidate,catalog,second,error)==MetadataUpdate::Unchanged && second.empty());
+
+    auto ogg=Existing(false);Set(ogg,"SPOTIFY_URI",catalog.spotify_uri);Set(ogg,"YEAR","2021");
+    ogg.fields.emplace_back("METADATA_BLOCK_PICTURE","kept opaque comment");
+    const auto ogg_winner=Source(ogg,false);
+    assert(FillRecordingMetadata(ogg_winner,ogg_winner,catalog,second,error)==MetadataUpdate::Unchanged);
+    assert(FillRecordingMetadata(ogg_winner,candidate,catalog,second,error)==MetadataUpdate::Invalid && second.empty());
+    ogg.fields.emplace_back("METADATA_BLOCK_PICTURE","candidate opaque comment");
+    const auto ogg_candidate=Source(ogg,false);
+    assert(FillRecordingMetadata(ogg_winner,ogg_candidate,catalog,second,error)==MetadataUpdate::Updated);
+    Preserved(ogg_winner,second,false);
+    assert(Inspect(second).picture_comments==merged.picture_comments);
+    assert(FillRecordingMetadata(output,ogg_candidate,catalog,second,error)==MetadataUpdate::Unchanged && second.empty());
+}
 void CodecCases(bool flac) {
     Catalog catalog;catalog.title=L"Track";catalog.artist=L"Artist";catalog.album=L"Album";catalog.track=1;catalog.duration=1;catalog.spotify_uri="spotify:track:metadata";
     auto existing=Existing(flac);const auto source=Source(existing,flac);assert(!Inspect(source).has_artwork);
@@ -310,6 +353,7 @@ void CodecCases(bool flac) {
 }
 int main() {
     PreserveFlacPictureBlocks();
+    MergeRecordingArtwork();
     CodecCases(true);CodecCases(false);ArtworkUpgradeCase(true);ArtworkUpgradeCase(false);
     std::puts("PASS: owned complete FLAC/Ogg metadata fills preserve populated/custom/technical fields and all compressed audio; missing dates, genres, URI, lyrics and artwork fill safely");
     std::puts("PASS: shared Needs planner avoids marker-only/identical/repeated writes; validated front-cover resolution and trusted provenance upgrades never downgrade or remove booklets");

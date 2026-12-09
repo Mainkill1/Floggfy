@@ -11,6 +11,9 @@
 #include <stdexcept>
 
 namespace reorganizer {
+#ifdef FLOGGFY_REORGANIZER_TEST
+void TestPhase(const wchar_t* phase,const std::filesystem::path& path);
+#endif
 namespace {
 namespace fs=std::filesystem;
 using history::WindowsPath;
@@ -74,12 +77,16 @@ fs::path CatalogPath(const fs::path& root) {
 }
 class PlaylistWrite {
     fs::path path_,temporary_,previous_;
+    std::string journal_id_;
     win32::Handle old_;
     history::StagingFile staged_;
     bool displaced_=false,published_=false,accepted_=false;
 public:
-    explicit PlaylistWrite(const fs::path& path):path_(path),
-        temporary_(history::UniqueSibling(path.native(),L".reorganizer-")),previous_(temporary_.native()+L".previous"),
+    explicit PlaylistWrite(const fs::path& path,const std::string& journal_id):path_(path),
+        temporary_(journal_id.empty()?fs::path(history::UniqueSibling(path.native(),L".reorganizer-")):
+            fs::path(path.native()+L".reorganizer-"+fs::u8path(journal_id).native()+L".pending")),
+        previous_(journal_id.empty()?fs::path(temporary_.native()+L".previous"):
+            fs::path(path.native()+L".reorganizer-"+fs::u8path(journal_id).native()+L".previous")),journal_id_(journal_id),
         old_(CreateFileW(WindowsPath(path.native()).c_str(),GENERIC_READ|DELETE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr)) {}
     ~PlaylistWrite() {
         if(accepted_)return;
@@ -96,28 +103,43 @@ public:
         std::vector<uint8_t> bytes;Require(win32::ReadFileBytes(old_.value,size_t(size.QuadPart),bytes));
         const std::string input(bytes.begin(),bytes.end());
         Require(text_encoding::ValidUtf8(input,text_encoding::Ascii::NoNull));
-        std::string output;size_t offset=0;
+        std::string output;size_t offset=0;bool changed=false;
+        const std::string marker="#FLOGGFY-REORGANIZER:";
         while(offset<input.size()) {
             const auto newline=input.find('\n',offset);
             const auto end=newline==input.npos?input.size():newline;
             const auto value_end=end>offset&&input[end-1]=='\r'?end-1:end;
             const auto value=input.substr(offset,value_end-offset);
+            if(!journal_id_.empty()&&value==marker+journal_id_)return false;
+            if(!journal_id_.empty()&&value.rfind(marker,0)==0){offset=newline==input.npos?input.size():newline+1;continue;}
             auto replacement=value;
             if(!value.empty()&&value.front()!='#') {
                 const auto old=Normal(path_.parent_path()/fs::u8path(value));
                 const auto found=changes.find(old);
                 if(found!=changes.end())replacement=found->second.lexically_relative(path_.parent_path()).u8string();
+                changed|=replacement!=value;
             }
             output+=replacement;output.append(input,value_end,end-value_end);
             if(newline!=input.npos)output+='\n';
             offset=newline==input.npos?input.size():newline+1;
         }
-        if(input==output)return false;
+        if(!changed)return false;
+        if(!journal_id_.empty()) {
+            const auto first_line=output.find('\n');
+            const auto at=output.rfind("#EXTM3U",0)==0&&first_line!=output.npos?first_line+1:0;
+            output.insert(at,marker+journal_id_+(input.find("\r\n")!=input.npos?"\r\n":"\n"));
+        }
         Require(staged_.WriteNew(temporary_.native(),output.data(),output.size(),FILE_ATTRIBUTE_TEMPORARY));return true;
     }
     void Publish() {
         Require(history::RenameWithoutReplacing(old_.value,previous_.native()));displaced_=true;
+#ifdef FLOGGFY_REORGANIZER_TEST
+        TestPhase(L"playlist displaced",path_);
+#endif
         Require(staged_.Publish(path_.native()));published_=true;
+#ifdef FLOGGFY_REORGANIZER_TEST
+        TestPhase(L"playlist published",path_);
+#endif
     }
     void Accept() {accepted_=true;win32::DeleteOnClose(old_.value);}
 };
@@ -150,31 +172,63 @@ void UpdateCatalog(const sqlite::Connection& db,const fs::path& root,const Paths
     }
     for(const char* table:{"playlist_entries","playlist_export_entries"}) {
         if(!HasTable(db,table))continue;
-        const auto sql=std::string("UPDATE ")+table+" SET local_path=? WHERE local_path=? COLLATE NOCASE";
-        auto update=sqlite::Prepare(db,sql.c_str());Require(bool(update));
-        for(const auto& change:changes){sqlite::Execution row(update);Require(row.BindText(1,change.second.u8string())&&
-            row.BindText(2,change.first.u8string())&&row.Step()==SQLITE_DONE);}
+        std::vector<std::pair<int64_t,std::string>> rows;
+        auto select=sqlite::Prepare(db,(std::string("SELECT rowid,local_path FROM ")+table).c_str());Require(bool(select));
+        {sqlite::Execution row(select);int status;
+            while((status=row.Step())==SQLITE_ROW) {
+                const auto change=changes.find(Normal(fs::u8path(row.Text(1))));
+                if(change!=changes.end())rows.emplace_back(row.Integer(0),change->second.u8string());
+            }
+            Require(status==SQLITE_DONE);
+        }
+        auto update=sqlite::Prepare(db,(std::string("UPDATE ")+table+" SET local_path=? WHERE rowid=?").c_str());Require(bool(update));
+        for(const auto& value:rows){sqlite::Execution row(update);Require(row.BindText(1,value.second)&&
+            row.BindInteger(2,value.first)&&row.Step()==SQLITE_DONE);}
     }
     if(HasTable(db,"playlist_details")&&HasTable(db,"playlist_entries"))
         Require(sqlite3_exec(db.get(),"UPDATE playlist_details SET local=(SELECT count(*) FROM playlist_entries WHERE playlist_uri=playlist_details.uri AND local_path<>'')",nullptr,nullptr,nullptr)==SQLITE_OK);
 }
 }
-bool RepairLinks(const fs::path& library,const std::vector<PathChange>& moved,std::wstring& error) {
+bool RepairLinks(const fs::path& library,const std::vector<PathChange>& moved,std::wstring& error,const std::string& journal_id) {
     error.clear();sqlite::Connection db;bool transaction=false;
     std::vector<std::unique_ptr<PlaylistWrite>> playlists;
     try {
         const auto root=Normal(library);Paths changes;
-        for(const auto& change:moved) {
-            const auto from=Normal(change.from),to=Normal(change.to);
+        for(auto it=moved.rbegin();it!=moved.rend();++it) {
+            const auto from=Normal(it->from),to=Normal(it->to);
             Require(from.is_absolute()&&to.is_absolute()&&Within(root,from)&&Within(root,to));
-            if(!Equal(from,to))changes[from]=to;
+            if(Equal(from,to))continue;
+            // Reverse order resolves only later operations, preserving filename reuse.
+            const auto later=changes.find(to);
+            changes[from]=later==changes.end()?to:later->second;
         }
-        for(auto& change:changes) {
-            for(size_t count=0;;++count) {
-                Require(count<=changes.size());const auto next=changes.find(change.second);
-                if(next==changes.end())break;
-                change.second=next->second;
+        for(auto it=changes.begin();it!=changes.end();)if(Equal(it->first,it->second))it=changes.erase(it);else ++it;
+        const auto directory=root/L"PlayLists";
+        const auto attributes=win32::DirectoryAttributes(WindowsPath(directory.native()));
+        const auto suffix=L".reorganizer-"+fs::u8path(journal_id).native()+L".previous";
+        std::vector<fs::path> backups,pending;
+        if(attributes!=INVALID_FILE_ATTRIBUTES) {
+            Require(win32::IsPlainDirectory(attributes));
+            if(!journal_id.empty())for(const auto& entry:fs::directory_iterator(directory)) {
+                const auto name=entry.path().native();
+                const auto staging_suffix=L".reorganizer-"+fs::u8path(journal_id).native()+L".pending";
+                if(name.size()>staging_suffix.size()&&name.compare(name.size()-staging_suffix.size(),staging_suffix.size(),staging_suffix)==0) {
+                    pending.push_back(entry.path());continue;
+                }
+                if(name.size()<=suffix.size()||name.compare(name.size()-suffix.size(),suffix.size(),suffix))continue;
+                const fs::path original=name.substr(0,name.size()-suffix.size());
+                Require(_wcsicmp(original.extension().c_str(),L".m3u8")==0);
+                backups.push_back(entry.path());
+                if(!FileExists(original)) {
+                    win32::Handle backup{CreateFileW(WindowsPath(name).c_str(),GENERIC_READ|DELETE,FILE_SHARE_READ,
+                        nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+                    Require(backup.value!=INVALID_HANDLE_VALUE&&history::RenameWithoutReplacing(backup.value,original.native()));
+                }
             }
+        }else Require(win32::PathMissing(GetLastError()));
+        for(const auto& path:pending) {
+            const auto name=path.native();const auto end=name.rfind(L".reorganizer-");
+            Require(FileExists(fs::path(name.substr(0,end)))&&FileExists(path)&&DeleteFileW(WindowsPath(name).c_str()));
         }
         if(changes.empty())return true;
         Stamps stamps;
@@ -185,24 +239,39 @@ bool RepairLinks(const fs::path& library,const std::vector<PathChange>& moved,st
             stamps.emplace(change.second,Stamp{(uint64_t(info.nFileSizeHigh)<<32)|info.nFileSizeLow,
                 (uint64_t(info.ftLastWriteTime.dwHighDateTime)<<32)|info.ftLastWriteTime.dwLowDateTime});
         }
-        const auto directory=root/L"PlayLists";
-        const auto attributes=win32::DirectoryAttributes(WindowsPath(directory.native()));
         if(attributes!=INVALID_FILE_ATTRIBUTES) {
-            Require(win32::IsPlainDirectory(attributes));
             for(const auto& entry:fs::directory_iterator(directory))if(_wcsicmp(entry.path().extension().c_str(),L".m3u8")==0) {
-                auto write=std::make_unique<PlaylistWrite>(entry.path());
+                auto write=std::make_unique<PlaylistWrite>(entry.path(),journal_id);
                 if(write->Prepare(changes))playlists.push_back(std::move(write));
             }
-        }else Require(win32::PathMissing(GetLastError()));
+        }
         const auto catalog=CatalogPath(root);
         if(!catalog.empty()) {
             db=sqlite::Open(catalog.u8string(),SQLITE_OPEN_READWRITE,"win32-longpath");Require(bool(db));
             Require(sqlite3_busy_timeout(db.get(),2000)==SQLITE_OK&&sqlite3_exec(db.get(),"BEGIN IMMEDIATE",nullptr,nullptr,nullptr)==SQLITE_OK);
-            transaction=true;UpdateCatalog(db,root,changes,stamps);
+            transaction=true;bool applied=false;
+            if(!journal_id.empty()) {
+                Require(sqlite3_exec(db.get(),"CREATE TABLE IF NOT EXISTS reorganizer_repair(singleton INTEGER PRIMARY KEY CHECK(singleton=1),job TEXT NOT NULL)",nullptr,nullptr,nullptr)==SQLITE_OK);
+                auto select=sqlite::Prepare(db,"SELECT job FROM reorganizer_repair WHERE singleton=1");Require(bool(select));
+                sqlite::Execution row(select);const auto status=row.Step();Require(status==SQLITE_ROW||status==SQLITE_DONE);
+                applied=status==SQLITE_ROW&&row.Text(0)==journal_id;
+            }
+            if(!applied)UpdateCatalog(db,root,changes,stamps);
+            if(!journal_id.empty()) {
+                auto update=sqlite::Prepare(db,"INSERT OR REPLACE INTO reorganizer_repair VALUES(1,?)");Require(bool(update));
+                sqlite::Execution row(update);Require(row.BindText(1,journal_id)&&row.Step()==SQLITE_DONE);
+            }
         }
         for(auto& write:playlists)write->Publish();
         if(transaction){Require(sqlite3_exec(db.get(),"COMMIT",nullptr,nullptr,nullptr)==SQLITE_OK);transaction=false;}
+#ifdef FLOGGFY_REORGANIZER_TEST
+        TestPhase(L"catalog committed",root);
+#endif
         for(auto& write:playlists)write->Accept();
+        playlists.clear();
+        // Already-published files were skipped by their job comment; retire their
+        // old backups only after this attempt's database transaction commits.
+        for(const auto& backup:backups)if(FileExists(backup))Require(DeleteFileW(WindowsPath(backup.native()).c_str())!=0);
         return true;
     }catch(...) {
         if(transaction)sqlite3_exec(db.get(),"ROLLBACK",nullptr,nullptr,nullptr);

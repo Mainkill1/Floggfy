@@ -111,15 +111,18 @@ WindowsPlaybackFallback=0
 
 [Debug]
 ; Logging: 0=off, 1=finished/warnings/failures, 2=activity, 4=diagnostics.
-; Logs use Floggfy beside Spotify.exe and are capped at 5 MiB each.
+; Logs use the selected Floggfy data folder; LogMaxMiB sets the per-file cap.
 LogLevel=1
+; Maximum MiB per text log (1-1024). Standard logs trim old lines; telemetry stops when full.
+; Raw stream dumps are separate. Invalid values use 5.
+LogMaxMiB=5
 ; These diagnostic switches require LogLevel=4.
 DebugConnect=0
 ; Extra network observations; adds an optional hook.
 DebugNetworking=0
 ; Callback and worker timing; adds diagnostic overhead.
 DebugHookDiagnostics=0
-; Saves raw streams and matching metadata to Floggfy\DumpStreams beside Spotify.exe; restart required.
+; Saves raw streams and matching metadata to DumpStreams in the selected data folder; restart required.
 DumpStreams=0
 ; With Downloads on, Floggfy stops Spotify's Crashpad helper before it can write dumps.
 ; Set to 0 to allow Crashpad dumps. Restart Spotify to apply.
@@ -136,13 +139,20 @@ DurationToleranceMs=5
 SaveUnmatched=1
 
 [History]
-; RAM limit in MiB (8-1024).
-MaxBufferedMiB=512
+; Capture/publication RAM limit in MiB (8-1024). Long recordings may need 1024.
+MaxBufferedMiB=1024
 ; Max MiB scanned per song looking for missing metadata
 MetadataCacheReadMiB=256
 
+[Storage]
+; 0 = Floggfy beside Spotify (default), 1 = Floggfy in Save Location, 2 = custom below.
+FloggfyDataLocation=0
+; Used only with 2. Keep quotes. {SpotDir} = Spotify directory; {SaveDir} = music Save Location.
+; Both / and \ work. This example is equivalent to 0; "{SaveDir}/Floggfy" is equivalent to 1.
+FloggfyLogDir="{SpotDir}/Floggfy"
+
 [Telemetry]
-; Logs blocked request details and payloads to Save Location\Floggfy-telemetry.log
+; Logs blocked request details and payloads to Floggfy-telemetry.log in the selected data folder.
 BlockTelemetry=0
 BlockEventReports=1
 BlockPlaybackReports=1
@@ -291,10 +301,15 @@ ConvertNumberedFilenames=0
   and metadata pushes, pops and pending counts, plus matched, saved, skipped and
   unmatched outcomes, at most once per second. These counters observe retained
   records and publication; they never authorize a match or save.
+- **FloggfyDataLocation:** `[Storage]` selects the folder for logs, dumps and
+  per-library Saved databases. Mode `0` uses the `Floggfy` folder beside
+  `Spotify.exe` and mode `1` uses `Save Location\Floggfy`. Mode `2` uses
+  the quoted `FloggfyLogDir` path or template. Use `{SpotDir}` for the Spotify
+  folder and `{SaveDir}` for Save Location. Restart Spotify after editing.
 - **DumpStreams:** `[Debug]`, default `0`; set `1` and restart for forensic capture,
   independently of LogLevel, download switches and format filters. It writes
-  continuous consumed decoder input to `Floggfy\DumpStreams\<UTC start
-  timestamp>\` beside Spotify, with timestamped `.bin` files and matching `.jsonl` metadata
+  continuous consumed decoder input to `DumpStreams\<UTC start timestamp>\`
+  in the selected data folder, with timestamped `.bin` files and matching `.jsonl` metadata
   logs. Decoder reuse and media changes keep appending to the same decoder/epoch
   file. `session.jsonl` links input groups, byte offsets, callback start/end times,
   native playback IDs and app metadata/state observations. Metadata without a
@@ -347,13 +362,16 @@ INI edits. `NetworkPatch` remains a separate `[Misc]` startup option.
 `DebugConnect=0` always disables its cached Connect/action observations;
 `DebugHookDiagnostics=0` always disables callback profiling. An unavailable save
 root is an operational failure, but cannot guarantee disk delivery into that same
-unavailable destination. Each current output has a 5 MiB cap. Normal and optional
-records use separate bounded 128-entry queues, so diagnostic saturation cannot use
+unavailable destination. `[Debug] LogMaxMiB` accepts 1–1024 MiB per text log.
+Missing or invalid values use 5 MiB. Standard logs trim old lines at the cap.
+The optional telemetry log stops when full. Normal and optional records use
+separate bounded 128-entry queues, so diagnostic saturation cannot use
 normal queue slots. One worker drains bounded batches fairly. Records retain their
 enqueue-time timestamps; per-queue omission summaries report contention/overflow
 without globally deduplicating real events.
 
-- **MaxBufferedMiB:** `[History]`, 8–1024 MiB, default 512, limits compressed capture allocations.
+- **MaxBufferedMiB:** `[History]`, 8–1024 MiB, default `1024`, limits capture
+  and publication allocations. Existing explicit values stay in effect.
   There is also an approximately 16 MiB event queue sized for bounded 10x
   transition bursts, artwork, and a temporary
   completed-file buffer during native tagging. Oversized tracks are discarded.
@@ -589,8 +607,8 @@ locations across folders and formats and reports the number of updated files.
 
 The playing playlist appears in **To Disk → Playlist Extractor**, with track
 and local-file counts. Open the playlist name submenu for **On Disk Playlist** or **Copy Playlist URL**. The last details row shows the unavailable-track count.
-Playlist records share the per-library Saved database under `Floggfy` beside
-Spotify. Background workers refresh the menu details from that database.
+Playlist records share the per-library Saved database in the selected data
+folder. Background workers refresh the menu details from that database.
 Export checks indexed paths and selected-layout filename aliases without
 changing audio or tags. Fetching the full playlist can require a network connection.
 An unavailable playlist service, unsupported item, incomplete reply or changed
@@ -703,9 +721,9 @@ installed. It does not perform another network request or establish that Spotify
 is reachable. A pause observation does not identify its initiator; neither a
 coverage rejection nor a client flag proves corrupted audio, a remote command,
 a service outage or a process crash. These read-only diagnostics add no playback controls or exception handlers.
-At 5 MiB, compaction retains approximately 4 MiB of newest complete lines before
-adding the bounded incoming batch. This reclaims headroom rather than rewriting
-nearly 5 MiB for each line. Whole-line boundaries preserve UTF-8, and slow or
+When a batch would exceed `LogMaxMiB`, standard log compaction keeps the newest
+complete lines, using up to 80% of the cap and never more than 8 MiB before
+appending the batch. Whole-line boundaries preserve UTF-8, and slow or
 unwritable destinations affect only the existing log worker. Logging and INI
 persistence use separate workers.
 Completed saves log the captured audio format/quality and final tagged file size
@@ -836,7 +854,7 @@ matching recording, rather than scanning directories or maintaining another cach
    disappears, set **Menu=0** and restart. Configure Downloads, FLAC, Ogg and
    `CaptureSpeed` directly in the INI.
 3. Set **LogLevel=4** under `[Debug]` temporarily. Inspect `Floggfy.log` and
-   `Floggfy-diagnostics.log` in the configured save root. Check `media-session`
+   `Floggfy-diagnostics.log` in the selected data folder. Check `media-session`
    lines for the selected source,
    failure stage, reason and HRESULT. `source=spotify` works independently of
    Windows media controls. For `source=windows` with `no-spotify-session`, enable
@@ -848,8 +866,8 @@ matching recording, rather than scanning directories or maintaining another cach
    lossy Spotify stream into lossless audio.
 5. Start a fresh track at position zero and let it finish. Seeking, skipping,
    truncated input, decoder errors and ambiguous association prevent saving.
-6. For unusually large lossless tracks, increase MaxBufferedMiB within the
-   1024 MiB limit.
+6. For unusually large lossless tracks, check whether `MaxBufferedMiB` is set
+   below its 1024 MiB default.
    Check the destination is writable and has space; try a local drive.
 7. After a Spotify update, check the log for missing or ambiguous audio targets.
    The dynamic resolver supports shifted functions but safely rejects rewritten

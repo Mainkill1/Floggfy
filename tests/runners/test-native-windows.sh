@@ -7,6 +7,7 @@ bash tests/runners/test-hook-alert.sh
 bash tests/runners/test-runtime-paths.sh
 bash tests/runners/test-storage.sh
 bash tests/runners/test-marked-catalog.sh
+bash tests/runners/test-reorganizer.sh
 bash tests/runners/test-update-folder-acl.sh
 bash build-artwork-codecs.sh x86_64-w64-mingw32-gcc ar build/artwork-codecs-windows
 # Run from WSL. Use Windows TEMP unless a destination is explicitly supplied.
@@ -14,7 +15,7 @@ if [[ $# -gt 0 ]]; then
     floggfy_test_root="$1"
     mkdir -p "$floggfy_test_root"
 else
-    floggfy_test_root=$(windows_test_dir Floggfy-tests)
+    floggfy_test_root=$(windows_test_dir "Floggfy-tests-$(date +%s)-$$")
 fi
 python3 tests/create_quality_fixtures.py "$floggfy_test_root"
 python3 tests/create_cache_fixtures.py "$floggfy_test_root/cache-fixtures"

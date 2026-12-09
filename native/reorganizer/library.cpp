@@ -7,15 +7,20 @@
 #include "../media/metadata_update_core.h"
 #include "../media/soggfy_lookup.h"
 #include "../media/recording_formats.h"
+#include <objbase.h>
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 
 namespace reorganizer {
+#ifdef FLOGGFY_REORGANIZER_TEST
+void TestPhase(const wchar_t* phase,const std::filesystem::path& path);
+#endif
 namespace {
 namespace fs=std::filesystem;
 using namespace history;
@@ -125,55 +130,107 @@ bool InspectForLayout(const fs::path& path,RecordingFile& file) {
     }
 }
 
-// The file lock also prevents two reorganizers from modifying one library.
-// A recorded intent is applied to links only once its source has disappeared.
+// Durable ordered receipts distinguish completed moves from later filename reuse.
+// Only the final unacknowledged operation needs filesystem recovery.
+using FileId=std::pair<DWORD,uint64_t>;
+FileId Identity(HANDLE file) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if(!GetFileInformationByHandle(file,&info))throw std::runtime_error("cannot identify journal recording");
+    return {info.dwVolumeSerialNumber,(uint64_t(info.nFileIndexHigh)<<32)|info.nFileIndexLow};
+}
+std::optional<FileId> Identity(const fs::path& path) {
+    Handle file{CreateFileW(WindowsPath(path.native()).c_str(),0,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+    if(file.value!=INVALID_HANDLE_VALUE)return Identity(file.value);
+    if(win32::PathMissing(GetLastError()))return {};
+    throw std::runtime_error("cannot inspect pending recording move");
+}
 class Journal {
+    struct Intent {PathChange path;FileId source{},target{};bool done=false,legacy=false;};
     Handle file_;
+    std::vector<Intent> entries_;
+    std::string id_;
+    void Append(const std::string& text) {
+        if(!WriteAllBytes(file_.value,text.data(),text.size())||!FlushFileBuffers(file_.value))
+            throw std::runtime_error("cannot persist repair journal");
+    }
 public:
-    std::vector<PathChange> changes;
     explicit Journal(const fs::path& root):file_(CreateFileW(WindowsPath((root/L"Floggfy-reorganizer.pending").native()).c_str(),
         GENERIC_READ|GENERIC_WRITE|DELETE,FILE_SHARE_READ,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr)) {
         LARGE_INTEGER size{};
         if(file_.value==INVALID_HANDLE_VALUE||!GetFileSizeEx(file_.value,&size)||size.QuadPart>16*1024*1024)
             throw std::runtime_error("library repair journal is unavailable or another reorganizer is running");
         std::vector<uint8_t> bytes;
-        if(!win32::ReadFileBytes(file_.value,size_t(size.QuadPart),bytes))throw std::runtime_error("cannot read repair journal");
-        std::istringstream rows(std::string(bytes.begin(),bytes.end()));std::string from,to;
-        while(rows>>std::quoted(from)>>std::quoted(to)) {
-            const fs::path source=Wide(from),target=Wide(to);
-            const auto valid=[&](const fs::path& path){const auto relative=path.lexically_relative(root);
-                return !relative.empty()&&!relative.has_root_path()&&*relative.begin()!=L"..";};
-            if(!valid(source)||!valid(target))throw std::runtime_error("repair journal contains a path outside the library");
-            changes.push_back({source,target});
+        if(!win32::ReadFileBytes(file_.value,size_t(size.QuadPart),bytes)||(!bytes.empty()&&bytes.back()!='\n'))
+            throw std::runtime_error("incomplete repair journal");
+        std::istringstream rows(std::string(bytes.begin(),bytes.end()));std::string line;
+        while(std::getline(rows,line)) {
+            std::istringstream row(line);std::string token,from,to;row>>std::quoted(token);
+            if(token=="job") {
+                std::string id;GUID guid{};
+                if(!id_.empty()||!(row>>std::quoted(id))||FAILED(CLSIDFromString(Wide(id).c_str(),&guid)))
+                    throw std::runtime_error("invalid repair journal ID");
+                id_=id;
+            } else if(token=="done"||token=="cancel") {
+                if(entries_.empty()||entries_.back().done||entries_.back().legacy)throw std::runtime_error("invalid repair receipt");
+                if(token=="done")entries_.back().done=true;else entries_.pop_back();
+            } else {
+                Intent entry;
+                if(token=="intent")row>>std::quoted(from)>>std::quoted(to)>>entry.source.first>>entry.source.second>>entry.target.first>>entry.target.second;
+                else {from=token;row>>std::quoted(to);entry.legacy=true;}
+                if(!row)throw std::runtime_error("incomplete repair journal");
+                entry.path={Wide(from),Wide(to)};
+                for(const auto& path:{entry.path.from,entry.path.to}) {
+                    const auto relative=path.lexically_relative(root);
+                    if(relative.empty()||relative.has_root_path()||*relative.begin()==L"..")
+                        throw std::runtime_error("repair journal contains a path outside the library");
+                }
+                if(!entries_.empty()&&!entries_.back().done&&!entries_.back().legacy)throw std::runtime_error("unfinished repair intent");
+                entries_.push_back(std::move(entry));
+            }
+            row>>std::ws;if(!row.eof())throw std::runtime_error("invalid repair journal row");
         }
-        if(!rows.eof())throw std::runtime_error("incomplete repair journal");
+        if(id_.empty()) {
+            GUID guid{};wchar_t id[40]{};
+            if(FAILED(CoCreateGuid(&guid))||!StringFromGUID2(guid,id,40))throw std::runtime_error("cannot create repair journal ID");
+            id_=Utf8(id);Append("job \""+id_+"\"\n");
+        }
     }
-    void Record(const fs::path& from,const fs::path& to) {
-        std::ostringstream row;row<<std::quoted(Utf8(from.native()))<<' '<<std::quoted(Utf8(to.native()))<<'\n';
-        const auto text=row.str();
-        if(!WriteAllBytes(file_.value,text.data(),text.size())||!FlushFileBuffers(file_.value))
-            throw std::runtime_error("cannot persist repair intent");
-        changes.push_back({from,to});
+    bool Empty() const {return entries_.empty();}
+    void Record(const fs::path& from,const fs::path& to,HANDLE source,HANDLE target) {
+        Intent entry{{from,to},Identity(source),Identity(target)};
+        std::ostringstream row;row<<"intent "<<std::quoted(Utf8(from.native()))<<' '<<std::quoted(Utf8(to.native()))<<' '
+            <<entry.source.first<<' '<<entry.source.second<<' '<<entry.target.first<<' '<<entry.target.second<<'\n';
+        Append(row.str());entries_.push_back(entry);
+    }
+    void Finish(bool changed) {
+        Append(changed?"done\n":"cancel\n");
+        if(changed)entries_.back().done=true;else entries_.pop_back();
     }
     bool Complete(const fs::path& root,std::wstring& error) {
-        std::vector<PathChange> completed;
-        std::map<std::wstring,fs::path> destinations;
-        for(const auto& change:changes)destinations[Key(change.from)]=change.to;
-        for(const auto& change:changes) {
-            std::error_code status;
-            if(fs::exists(change.from,status)||status)continue;
-            auto target=change.to;
-            for(size_t followed=0;;++followed) {
-                if(fs::exists(target,status)&&!status)break;
-                if(status)break;
-                if(followed>destinations.size())throw std::runtime_error("cyclic repair journal");
-                const auto next=destinations.find(Key(target));
-                if(next==destinations.end())break;
-                target=next->second;
-            }
-            if(fs::is_regular_file(target,status)&&!status)completed.push_back({change.from,target});
+        if(!entries_.empty()&&!entries_.back().done&&!entries_.back().legacy) {
+            const auto& entry=entries_.back();
+            if(Identity(entry.path.from)==entry.source)Finish(false);
+            else if(Identity(entry.path.to)==entry.target)Finish(true);
+            else throw std::runtime_error("pending recording identity changed; repair journal retained");
         }
-        return RepairLinks(root,completed,error)&&win32::DeleteOnClose(file_.value);
+        std::vector<PathChange> completed;
+        for(const auto& entry:entries_) {
+            if(entry.legacy) {
+                if(Identity(entry.path.from)) {
+                    if(Identity(entry.path.to))throw std::runtime_error("ambiguous legacy move; repair journal retained");
+                    continue;
+                }
+            } else if(!entry.done)continue;
+            completed.push_back(entry.path);
+        }
+        if(!RepairLinks(root,completed,error,id_))return false;
+        // Only prune ancestors actually emptied by a confirmed move or deletion.
+        for(const auto& change:completed)for(auto parent=change.from.parent_path();parent!=root&&!parent.empty();parent=parent.parent_path()) {
+            if(RemoveDirectoryW(WindowsPath(parent.native()).c_str()))continue;
+            if(!win32::PathMissing(GetLastError()))break;
+        }
+        return win32::DeleteOnClose(file_.value);
     }
 };
 HANDLE OpenRecording(const fs::path& path,DWORD access=GENERIC_READ|DELETE) {
@@ -195,8 +252,12 @@ bool Move(Item& item,const fs::path& destination,Journal& journal) {
     Options options;options.root=destination.parent_path();
     if(!SameSong(item,Describe(item.path,actual,options)))return false;
     if(!EnsureDirectory(destination.parent_path().native()))return false;
-    journal.Record(item.path,destination);
-    if(!RenameWithoutReplacing(source.value,destination.native()))return false;
+    journal.Record(item.path,destination,source.value,source.value);
+    const bool moved=RenameWithoutReplacing(source.value,destination.native());
+#ifdef FLOGGFY_REORGANIZER_TEST
+    if(moved)TestPhase(L"recording moved",destination);
+#endif
+    journal.Finish(moved);if(!moved)return false;
     item.path=destination;return true;
 }
 bool Consolidate(Item& loser,Item& winner,Journal& journal) {
@@ -210,10 +271,11 @@ bool Consolidate(Item& loser,Item& winner,Journal& journal) {
     const auto current=Describe(loser.path,old,options),retained=Describe(winner.path,kept,options);
     if(!SameSong(loser,current)||!SameSong(winner,retained)||!SameSong(current,retained)||
        (!SameQuality(kept.quality,old.quality)&&!HigherQuality(kept.quality,old.quality)))return false;
+    if(!kept.owned&&(old.has_artwork||!old.tags.cover.empty()||!old.picture_comments.empty()))return false;
     Handle published;
     if(kept.owned) {
         std::vector<uint8_t> merged;std::string error;
-        const auto result=FillRecordingMetadata(target_bytes,old.tags,winner.catalog,merged,error);
+        const auto result=FillRecordingMetadata(target_bytes,source_bytes,winner.catalog,merged,error);
         if(result==MetadataUpdate::Invalid)return false;
         if(result==MetadataUpdate::Updated) {
             if(PublishMetadataBytes(winner.path.native(),merged.data(),merged.size(),winner.catalog,target.value)!=FilePublication::Upgraded)return false;
@@ -223,8 +285,10 @@ bool Consolidate(Item& loser,Item& winner,Journal& journal) {
                !SameQuality(checked.quality,kept.quality)||!SameSong(retained,Describe(winner.path,checked,options)))return false;
         }
     }
-    journal.Record(loser.path,winner.path);
-    return win32::DeleteOnClose(source.value);
+    journal.Record(loser.path,winner.path,source.value,published.value!=INVALID_HANDLE_VALUE?published.value:target.value);
+    const bool removed=win32::DeleteOnClose(source.value);
+    if(removed){CloseHandle(source.value);source.value=INVALID_HANDLE_VALUE;}
+    journal.Finish(removed);return removed;
 }
 fs::path Available(const fs::path& path) {
     for(unsigned index=0;index<10000;++index) {
@@ -256,6 +320,13 @@ bool Run(const Options& input,Result& result,std::wstring& error) {
             if(!IsPlainDirectoryPath(options.root.native()))throw std::runtime_error("choose an existing plain library folder");
             if(options.layout==MusicLayout::Custom&&!ValidMusicPathTemplate(options.path_template))
                 throw std::runtime_error("layout 4 requires a valid quoted --template");
+            if(!options.preview) {
+                journal=std::make_unique<Journal>(options.root);
+                if(!journal->Empty()) {
+                    if(!journal->Complete(options.root,error))return false;
+                    journal.reset();journal=std::make_unique<Journal>(options.root);
+                }
+            }
             std::map<std::wstring,std::vector<Item>> groups;
             report(Phase::Scanning,{}, {},L"Scanning recordings");
             if(result.cancelled)return false;
@@ -281,7 +352,6 @@ bool Run(const Options& input,Result& result,std::wstring& error) {
             for(const auto& group:groups)total+=group.second.size();
             report(Phase::Processing,{}, {},options.preview?L"Planning layout changes":L"Organizing recordings");
             if(result.cancelled)return false;
-            if(!options.preview)journal=std::make_unique<Journal>(options.root);
             for(auto& group:groups) {
                 if(result.cancelled)break;
                 auto& items=group.second;
@@ -371,16 +441,6 @@ bool Run(const Options& input,Result& result,std::wstring& error) {
             if(!journal->Complete(options.root,repair_error)){error=repair_error;success=false;}
         }
         catch(const std::exception& failure){error=Wide(failure.what());success=false;}
-    }
-    if(success&&!options.preview) {
-        try {
-            std::vector<fs::path> directories;
-            for(fs::recursive_directory_iterator it(options.root),end;it!=end;++it)if(it->is_directory()) {
-                if(SkippedDirectory(it->path())||it->is_symlink())it.disable_recursion_pending();
-                else directories.push_back(it->path());
-            }
-            for(auto it=directories.rbegin();it!=directories.rend();++it){std::error_code ignored;fs::remove(*it,ignored);}
-        }catch(const std::exception& failure){error=Wide(failure.what());success=false;}
     }
     report(Phase::Complete,{}, {},result.cancelled?L"Cancelled":success?L"Complete":L"Finished with errors");
     return success;

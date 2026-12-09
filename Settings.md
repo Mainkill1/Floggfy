@@ -285,12 +285,26 @@ Both settings are INI only.
 
 | Setting | Default | Accepted Values | Description |
 |---|---|---|---|
-| `MaxBufferedMiB` | `512` | 8–1024 MiB | Sets the memory budget for buffered recording data. |
+| `MaxBufferedMiB` | `1024` | 8–1024 MiB | Sets the memory budget for capture and publication. |
 | `MetadataCacheReadMiB` | `256` | 1–4096 MiB | Limits disk reads per cached metadata lookup. |
 
 Metadata cache searches run in the background without a fixed time
 cutoff. The recording-buffer budget is not a limit on total Spotify
-process memory usage.
+process memory usage. An existing explicit `MaxBufferedMiB=512` stays in effect.
+
+### [Storage] — Floggfy Data Folder
+
+These INI-only settings select where Floggfy stores Saved databases, logs,
+and raw stream dumps. Restart Spotify after editing them.
+
+| Setting | Default | Accepted Values | Description |
+|---|---|---|---|
+| `FloggfyDataLocation` | `0` | 0, 1, 2 | `0` uses the `Floggfy` folder beside `Spotify.exe`. `1` uses `Save Location\Floggfy`. `2` uses `FloggfyLogDir`. |
+| `FloggfyLogDir` | `"{SpotDir}/Floggfy"` | Quoted absolute path or template | Selects the data folder when `FloggfyDataLocation=2`. |
+
+`{SpotDir}` expands to the folder containing `Spotify.exe` and `{SaveDir}`
+expands to the music Save Location. Windows environment variables expand too.
+Both slash styles work. For example, `"{SaveDir}/Floggfy"` is equivalent to mode 1.
 
 ### [Telemetry] — Privacy Controls
 
@@ -331,6 +345,7 @@ All diagnostic settings are INI only and require restarting Spotify.
 | Setting | Default | Accepted Values | Description |
 |---|---|---|---|
 | `LogLevel` | `1` | 0, 1, 2, 4 | Controls logging verbosity. |
+| `LogMaxMiB` | `5` | 1–1024 MiB | Caps each text log. Invalid values use 5 MiB. |
 | `DebugConnect` | `0` | 0, 1 | Enables additional Spotify Connect observations. Requires LogLevel 4. |
 | `DebugNetworking` | `0` | 0, 1 | Enables additional networking diagnostics and an optional network observation hook. Requires LogLevel 4. |
 | `DebugHookDiagnostics` | `0` | 0, 1 | Enables callback timing, worker activity and stall diagnostics. Requires LogLevel 4. |
@@ -346,8 +361,12 @@ All diagnostic settings are INI only and require restarting Spotify.
 | `2` | Activity | Standard logging plus recording lifecycle and operational activity |
 | `4` | Diagnostics | Detailed matching, capture, hook and worker diagnostics |
 
+Standard logs trim old complete lines when another write would exceed the cap.
+The telemetry log keeps its existing entries and stops accepting new entries
+when full. `LogMaxMiB` applies only to text logs. Raw stream dumps and validated
+unmatched recordings have their own folders.
+
 Diagnostic logging can increase processing overhead and disk usage.
-Raw stream dumps are separate from validated unmatched recordings.
 
 ### Additional Menu Functions
 
@@ -380,17 +399,16 @@ Floggfy separates the recording library from its internal runtime data.
 | Location | Contents |
 |---|---|
 | `SpotifyHistory.ini` | User configuration |
-| `Floggfy\` beside Spotify.exe | Runtime logs, diagnostics and recovery state |
-| `Floggfy\Catalogs\<library id>\` | Per-library Saved databases and playlist records |
-| `Floggfy\DumpStreams\` | Raw stream diagnostics |
-| `Floggfy\Floggfy-telemetry.log` | Blocked telemetry diagnostics when enabled |
+| `Floggfy\` beside `Spotify.exe` | Update-permission recovery state and the normal-exit cleanup log |
+| Selected data folder | Activity, diagnostic and optional `Floggfy-telemetry.log` files |
+| `Catalogs\<library id>\` in the selected data folder | Per-library Saved databases and playlist records |
+| `DumpStreams\` in the selected data folder | Raw stream diagnostics |
 | `Save Location\PlayLists\` | Exported M3U8 playlists |
 | `Save Location\Unmatched\` | Complete unidentified recordings |
 | `Save Location\Duplicates\` | Recordings requiring collision-safe filenames |
 
-Individual runtime log files are capped at 5 MiB. Startup migration moves
-known legacy logs and verified dump sessions when possible. Dump sessions
-move only within the same volume. Unrelated files, locked files and
+Startup migration moves known legacy logs and verified dump sessions when
+possible. Dump sessions move only within the same volume. Unrelated files, locked files and
 destination conflicts remain in place for recovery.
 
 See [Audio History](AUDIO-HISTORY.md)

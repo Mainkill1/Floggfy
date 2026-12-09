@@ -83,7 +83,8 @@ bool MissingSavedDate(const RecordingFile& existing) {
            std::none_of(existing.tags.fields.begin(),existing.tags.fields.end(),
                         [](const auto& field){return CommentKey(field.first)==saved_key;});
 }
-MetadataPlan PlanMetadata(const RecordingFile& existing,const Tags& incoming,bool fill_saved_date) {
+MetadataPlan PlanMetadata(const RecordingFile& existing,const Tags& incoming,bool fill_saved_date,
+                          bool allow_picture_upgrade=true) {
     MetadataPlan plan;
     if(!existing.complete || !existing.owned)return plan;
     auto& delta=plan.delta;
@@ -101,7 +102,7 @@ MetadataPlan PlanMetadata(const RecordingFile& existing,const Tags& incoming,boo
         delta.fields.emplace_back(key,field.second);
     }
     ReleaseDateDelta(existing.tags,incoming,delta);LyricsDelta(existing.tags,incoming,delta);
-    plan.picture=BetterArtwork(existing,incoming);
+    plan.picture=allow_picture_upgrade&&BetterArtwork(existing,incoming);
     if(plan.picture) {
         const auto source=Value(incoming,artwork_source);
         if(source=="spotify-client")delta.fields.emplace_back(artwork_source,source);
@@ -110,11 +111,12 @@ MetadataPlan PlanMetadata(const RecordingFile& existing,const Tags& incoming,boo
     return plan;
 }
 bool FillFlac(const std::vector<uint8_t>& source,const Tags& delta,const std::vector<uint8_t>& picture,
-              std::vector<uint8_t>& output,std::string& error) {
+              const std::vector<std::vector<uint8_t>>& additional_pictures,std::vector<uint8_t>& output,
+              std::string& error) {
     FlacInfo info;size_t audio=0;
     if(ParseFlacMetadata(source,info,audio)!=FlacParse::Valid){error="invalid FLAC metadata";return false;}
     if(picture.size()>0xffffff){error="FLAC metadata block too large";return false;}
-    bool found=false;
+    bool found=false;size_t last=0;
     output.assign(source.begin(),source.begin()+4);
     for(size_t p=4;p<audio;) {
         const auto type=source[p]&127;const size_t size=(size_t(source[p+1])<<16)|(size_t(source[p+2])<<8)|source[p+3];
@@ -122,6 +124,7 @@ bool FillFlac(const std::vector<uint8_t>& source,const Tags& delta,const std::ve
         // the old last block is a picture, its replacement keeps the last bit;
         // otherwise insert before the original last block, preserving padding.
         if((source[p]&128) && !picture.empty())AppendFlacBlock(output,uint8_t(6|(type==6?128:0)),picture);
+        last=output.size();
         if(type==4) {
             if(found){error="duplicate FLAC comment blocks";return false;}
             found=true;
@@ -136,11 +139,17 @@ bool FillFlac(const std::vector<uint8_t>& source,const Tags& delta,const std::ve
         p+=4+size;
     }
     if(!found){error="owned recording has no comments";return false;}
+    if(!additional_pictures.empty()) {
+        output[last]&=127;
+        for(const auto& block:additional_pictures)
+            AppendFlacBlock(output,&block==&additional_pictures.back()?128|6:6,block);
+    }
     output.insert(output.end(),source.begin()+audio,source.end());return true;
 }
-// Copy opaque FLAC PICTURE payloads, including booklets or images beyond our
+// Visit opaque FLAC PICTURE payloads, including booklets or images beyond our
 // inspection budget. Failure to assess an old image never authorizes its loss.
-bool FlacPictures(const std::vector<uint8_t>& source,std::vector<std::vector<uint8_t>>& pictures) {
+template<class Visit>
+bool FlacPictures(const std::vector<uint8_t>& source,const Visit& visit) {
     FlacInfo info;
     size_t audio=0;
     if(ParseFlacMetadata(source,info,audio)!=FlacParse::Valid)return false;
@@ -148,7 +157,7 @@ bool FlacPictures(const std::vector<uint8_t>& source,std::vector<std::vector<uin
         const unsigned type=source[at]&127;
         const size_t length=(size_t(source[at+1])<<16)|(size_t(source[at+2])<<8)|source[at+3];
         at+=4;
-        if(type==6)pictures.emplace_back(source.begin()+at,source.begin()+at+length);
+        if(type==6)visit(std::string_view(reinterpret_cast<const char*>(source.data()+at),length));
         at+=length;
     }
     return true;
@@ -156,18 +165,15 @@ bool FlacPictures(const std::vector<uint8_t>& source,std::vector<std::vector<uin
 bool OwnedMatch(const RecordingFile& recording,const Catalog& catalog) {
     return recording.complete && recording.owned && MatchesRecording(recording,catalog);
 }
+bool ReadMetadataSource(const std::vector<uint8_t>& source,const Catalog& catalog,RecordingFile& existing,std::string& error) {
+    if(InspectRecording(source.data(),source.size(),existing)&&OwnedMatch(existing,catalog))return true;
+    error="recording is not complete, owned and identity matched";
+    return false;
 }
-bool NeedsRecordingMetadata(const RecordingFile& existing,const Tags& incoming,bool backfill_saved_date) {
-    return (backfill_saved_date && MissingSavedDate(existing)) || PlanMetadata(existing,incoming,false).Needed();
-}
-MetadataUpdate FillRecordingMetadata(const std::vector<uint8_t>& source,const Tags& incoming,
-    const Catalog& catalog,std::vector<uint8_t>& output,std::string& error) {
-    output.clear();error.clear();RecordingFile existing;
-    if(!InspectRecording(source.data(),source.size(),existing) || !OwnedMatch(existing,catalog)) {
-        error="recording is not complete, owned and identity matched";return MetadataUpdate::Invalid;
-    }
-    auto plan=PlanMetadata(existing,incoming,true);
-    if(!plan.Needed())return MetadataUpdate::Unchanged;
+MetadataUpdate WriteMetadata(const std::vector<uint8_t>& source,const RecordingFile& existing,const Tags& incoming,
+    MetadataPlan plan,const Catalog& catalog,std::vector<uint8_t>& output,std::string& error,
+    const std::vector<std::vector<uint8_t>>& additional_pictures={}) {
+    if(!plan.Needed()&&additional_pictures.empty())return MetadataUpdate::Unchanged;
     auto& delta=plan.delta;
     const auto saved_date=Value(delta,saved_key);
     const auto codec=existing.quality.codec;
@@ -175,7 +181,7 @@ MetadataUpdate FillRecordingMetadata(const std::vector<uint8_t>& source,const Ta
     if(codec==Codec::Flac) {
         std::vector<uint8_t> picture;
         if(plan.picture && !BuildPicture(incoming,picture)){error="invalid artwork candidate";return MetadataUpdate::Invalid;}
-        updated=FillFlac(source,delta,picture,output,error);
+        updated=FillFlac(source,delta,picture,additional_pictures,output,error);
     } else if(codec==Codec::Mp3) {
         updated=AddMp3TextFrame(source,saved_key,saved_date,output);
     } else {
@@ -189,6 +195,50 @@ MetadataUpdate FillRecordingMetadata(const std::vector<uint8_t>& source,const Ta
         output.clear();return MetadataUpdate::Invalid;
     }
     return MetadataUpdate::Updated;
+}
+}
+bool NeedsRecordingMetadata(const RecordingFile& existing,const Tags& incoming,bool backfill_saved_date) {
+    return (backfill_saved_date && MissingSavedDate(existing)) || PlanMetadata(existing,incoming,false).Needed();
+}
+MetadataUpdate FillRecordingMetadata(const std::vector<uint8_t>& source,const Tags& incoming,
+    const Catalog& catalog,std::vector<uint8_t>& output,std::string& error) {
+    output.clear();error.clear();RecordingFile existing;
+    if(!ReadMetadataSource(source,catalog,existing,error))return MetadataUpdate::Invalid;
+    return WriteMetadata(source,existing,incoming,PlanMetadata(existing,incoming,true),catalog,output,error);
+}
+MetadataUpdate FillRecordingMetadata(const std::vector<uint8_t>& source,const std::vector<uint8_t>& candidate_bytes,
+    const Catalog& catalog,std::vector<uint8_t>& output,std::string& error) {
+    output.clear();error.clear();RecordingFile existing,candidate;
+    if(!ReadMetadataSource(source,catalog,existing,error))return MetadataUpdate::Invalid;
+    if(!InspectRecording(candidate_bytes.data(),candidate_bytes.size(),candidate)||!candidate.complete) {
+        error="candidate recording is incomplete or invalid";return MetadataUpdate::Invalid;
+    }
+    const auto codec=existing.quality.codec;
+    const auto unsupported=[&] {
+        error="candidate artwork cannot be preserved in the retained recording";
+        return MetadataUpdate::Invalid;
+    };
+    auto plan=PlanMetadata(existing,candidate.tags,true,false);
+    std::vector<std::vector<uint8_t>> pictures;
+    if(candidate.quality.codec==Codec::Flac&&candidate.has_artwork) {
+        std::set<std::string_view> known;
+        if(codec==Codec::Flac&&!FlacPictures(source,[&](std::string_view picture){known.insert(picture);}))return unsupported();
+        if(!FlacPictures(candidate_bytes,[&](std::string_view picture){
+            if(known.insert(picture).second)pictures.emplace_back(picture.begin(),picture.end());
+        })||(!pictures.empty()&&codec!=Codec::Flac))return unsupported();
+    } else if(candidate.quality.codec!=Codec::Vorbis&&(candidate.has_artwork||!candidate.tags.cover.empty())) {
+        return unsupported();
+    }
+    std::set<std::string_view> comments(existing.picture_comments.begin(),existing.picture_comments.end());
+    bool changed=false;
+    for(const auto& comment:candidate.picture_comments)if(comments.insert(comment).second) {
+        if(codec!=Codec::Flac&&codec!=Codec::Vorbis)return unsupported();
+        // Supplying this key replaces its old values. Carry them all forward.
+        if(!changed)for(const auto& old:existing.picture_comments)plan.delta.fields.emplace_back("METADATA_BLOCK_PICTURE",old);
+        changed=true;
+        plan.delta.fields.emplace_back("METADATA_BLOCK_PICTURE",comment);
+    }
+    return WriteMetadata(source,existing,candidate.tags,std::move(plan),catalog,output,error,pictures);
 }
 bool PreserveUpgradeMetadata(const std::vector<uint8_t>& source,const RecordingFile& old,
     const std::vector<uint8_t>& incoming,const RecordingFile& next,
@@ -237,7 +287,7 @@ bool PreserveUpgradeMetadata(const std::vector<uint8_t>& source,const RecordingF
     if(next.quality.codec==Codec::Flac) {
         std::vector<std::vector<uint8_t>> pictures;
         if(!plan.picture && old.quality.codec==Codec::Flac) {
-            if(!FlacPictures(source,pictures))return false;
+            if(!FlacPictures(source,[&](std::string_view picture){pictures.emplace_back(picture.begin(),picture.end());}))return false;
         } else if(plan.picture || old.has_artwork) {
             pictures.emplace_back();
             if(!BuildPicture(plan.picture ? next.tags : old.tags,pictures.back()))return false;

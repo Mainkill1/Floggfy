@@ -59,6 +59,37 @@ int wmain(int argc,wchar_t** argv) {
     const auto final_path=winner.parent_path()/L"Moved again.flac";fs::rename(winner,final_path);
     assert(reorganizer::RepairLinks(root,{{winner,final_path}},error)&&error.empty());
     {auto check=sqlite::Prepare(db,"SELECT path FROM marked_files");assert(check);sqlite::Execution row(check);assert(row.Step()==SQLITE_ROW&&row.Text(0)==final_path.lexically_relative(root).u8string());}
+    {
+        const auto a=root/L"A.flac",z=root/L"Z.flac",other=root/L"Other.flac";
+        Write(a,"recording A");Write(z,"recording B");
+        Sql(db.get(),"CREATE TABLE playlist_entries(playlist_uri TEXT,position INTEGER,media_uri TEXT,local_path TEXT);"
+            "CREATE TABLE playlist_export_entries(playlist_uri TEXT,position INTEGER,media_uri TEXT,local_path TEXT);");
+        for(const char* table:{"playlist_entries","playlist_export_entries"}) {
+            auto insert=sqlite::Prepare(db,(std::string("INSERT INTO ")+table+" VALUES('reuse',?,?,?)").c_str());assert(insert);
+            for(int position=0;position<2;++position) {
+                sqlite::Execution row(insert);assert(row.BindInteger(1,position)&&row.BindText(2,position?"B":"A")&&
+                    row.BindText(3,(position?other:z).u8string())&&row.Step()==SQLITE_DONE);
+            }
+        }
+        Sql(db.get(),"INSERT INTO marked_files VALUES('Z.flac','A','2020-01-01T00:00:00Z',1,1),('Other.flac','B','2020-01-02T00:00:00Z',1,1);");
+        const auto reuse=root/L"PlayLists"/L"Reuse.m3u8";Write(reuse,"#EXTM3U\n..\\Z.flac\n..\\Other.flac\n");
+        const std::vector<reorganizer::PathChange> moves{{z,a},{other,z}};
+        assert(reorganizer::RepairLinks(root,moves,error,"reuse-fixture"));
+        const auto repaired=Read(reuse);assert(repaired.find("\n..\\A.flac\n..\\Z.flac\n")!=repaired.npos);
+        // The same journal can replay after a crash following the SQLite commit.
+        assert(reorganizer::RepairLinks(root,moves,error,"reuse-fixture")&&Read(reuse)==repaired);
+        for(const char* table:{"playlist_entries","playlist_export_entries"}) {
+            auto select=sqlite::Prepare(db,(std::string("SELECT local_path FROM ")+table+" ORDER BY position").c_str());assert(select);
+            sqlite::Execution row(select);assert(row.Step()==SQLITE_ROW&&row.Text(0)==a.u8string());
+            assert(row.Step()==SQLITE_ROW&&row.Text(0)==z.u8string()&&row.Step()==SQLITE_DONE);
+        }
+        auto select=sqlite::Prepare(db,"SELECT path FROM marked_files WHERE uri IN ('A','B') ORDER BY uri");assert(select);
+        {sqlite::Execution row(select);assert(row.Step()==SQLITE_ROW&&row.Text(0)=="A.flac");
+            assert(row.Step()==SQLITE_ROW&&row.Text(0)=="Z.flac"&&row.Step()==SQLITE_DONE);}
+        const auto missing=root/L"PlayLists"/L"Missing.m3u8";
+        Write(fs::path(missing.native()+L".reorganizer-empty-fixture.previous"),"#EXTM3U\n..\\A.flac\n");
+        assert(reorganizer::RepairLinks(root,{},error,"empty-fixture")&&Read(missing)=="#EXTM3U\n..\\A.flac\n");
+    }
     std::wcout<<L"PASS: Unicode playlist repair, transitive collapse, Saved timestamps, DB paths and commit rollback\n";
     return 0;
 }
