@@ -1919,6 +1919,9 @@ static void ProcessFilenameCheck(const FilenameCheck& check) {
                         LogEvent(LogKind::Failure,"failed","metadata update failed; existing file retained | "+identity);
                 }
                 if(!current())return true;
+                // An unchanged recording can still be absent from the Saved index.
+                if(result==FileMetadataUpdate::Skipped&&resolved.recording.owned&&check.settings.marked_when_downloaded)
+                    QueueMarkedFile(check.settings.root,resolved.path);
                 const auto playback_key=check.catalog.spotify_uri+"\x1f"+check.playback_instance;
                 if(result!=FileMetadataUpdate::Failed&&resolved.recording.owned&&check.settings.auto_skip_downloaded&&
                    check.catalog.kind!=MediaKind::Podcast&&playback_key!=last_auto_skip_playback&&
