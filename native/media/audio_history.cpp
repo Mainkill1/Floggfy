@@ -287,7 +287,7 @@ static void QueuePlaybackBoundary(uintptr_t context,unsigned epoch,
     probe->generation=++decoder_input_generation;
     probe->playback_id=instance;if(probe->state!=DecoderInputState::Capturing)probe->state=DecoderInputState::Probing;
     if(count==capacity){RecordCaptureQueueLossLocked(context,epoch,0);probe->state=DecoderInputState::Rejected;return;}
-    auto& boundary=PushEncodedSlotLocked(context,AudioEventKind::Mp3Boundary,nullptr,0,time,epoch,probe->generation);
+    auto& boundary=PushEncodedSlotLocked(context,AudioEventKind::Mp3Boundary,instance.data(),instance.size(),time,epoch,probe->generation);
     boundary.format=probe->prior_inflight?1:0;boundary.input_length=prior_generation;
     if(event)SetEvent(event);
 }
@@ -785,6 +785,8 @@ struct Capture {
     size_t mp3_end_checked_bytes=0;
     size_t mp3_marker=std::numeric_limits<size_t>::max(),mp3_cut=std::numeric_limits<size_t>::max();
     bool mp3_source_staged=false,mp3_prior_uncertain=false;double mp3_bound_duration=0;
+    double mp3_ready_boundary_at=0;
+    std::array<unsigned char,playback_identity::kInstanceBytes> mp3_ready_playback_id{};
     FlacInfo flac;
     FlacCoverage coverage;
     FlacCaptureReader flac_source;
@@ -2527,11 +2529,15 @@ static uint64_t BindDirectReadyCapture(
     const auto inspect=[&](Capture& capture) {
         const auto report=[&](const char* reason){ReportNativeDecision(capture,media,generation,*buffers.ownership_tracker,reason);};
         if(capture.ambiguous){report("reader-marked-ambiguous");return;}
-        const bool mp3_rewind=capture.mp3_source_staged&&capture.mp3_rewind_predecessor&&record&&
+        const bool complete_mp3=capture.mp3_source_staged&&capture.mp3_info.DeclaredComplete()&&
+            std::fabs(capture.Duration()-media.duration)<=mp3_duration_tolerance;
+        const bool mp3_rewind=complete_mp3&&!capture.mp3_ready_boundary_at&&capture.mp3_rewind_predecessor&&record&&
             record->rewind_after>=0&&capture.born>=record->rewind_after&&capture.born<=record->metadata.finish&&
-            (!record->rewind_left_start||capture.born<=record->rewind_left_start)&&
-            capture.mp3_info.DeclaredComplete()&&std::fabs(capture.Duration()-media.duration)<=mp3_duration_tolerance;
-        if(capture.mp3_source_staged&&!mp3_rewind){report("source-staged");return;}
+            (!record->rewind_left_start||capture.born<=record->rewind_left_start);
+        playback_identity::Instance expected{};
+        const bool mp3_ready_boundary=complete_mp3&&capture.mp3_ready_boundary_at&&
+            playback_identity::ParseInstance(media.playback_instance,expected)&&expected.bytes==capture.mp3_ready_playback_id;
+        if(capture.mp3_source_staged&&!mp3_rewind&&!mp3_ready_boundary){report("source-staged");return;}
         if(!capture.capture_token||!capture.decoder_owner){report("decoder-owner-unavailable");return;}
         if(!match_count){report("no-native-id-match-for-metadata");return;}
         bool exact=false,inherited=false;
@@ -2542,7 +2548,8 @@ static uint64_t BindDirectReadyCapture(
                matches[index].role==playback_identity::SnapshotRole::PlayerPlaybackId&&
                matches[index].decoder==capture.decoder_owner) {
                 const auto& match=matches[index];
-                if(match.ObservedDuring(capture.born,capture.identity_closed_at))exact=true;
+                if(match.ObservedDuring(capture.born,capture.identity_closed_at)&&
+                   (!mp3_ready_boundary||(match.epoch==capture.capture_epoch&&match.observed_at>=capture.mp3_ready_boundary_at)))exact=true;
                 if(!inherited&&match.observed_at>0&&match.observed_at<capture.born) {
                     // A first native snapshot can precede the first bytes of a
                     // cold stream. Only an existing metadata/source lifecycle
@@ -2559,8 +2566,8 @@ static uint64_t BindDirectReadyCapture(
                 }
             }
         if(!exact){report("no-native-id-in-capture-lifetime");return;}
-        if(mp3_rewind) {
-            if(CachedFinalValidation(capture)!=FinalCaptureValidation::Valid){report("invalid-rewind-source");return;}
+        if(mp3_rewind||mp3_ready_boundary) {
+            if(CachedFinalValidation(capture)!=FinalCaptureValidation::Valid){report("invalid-staged-mp3-source");return;}
         } else if(inherited) {
             // Refreshing unchanged provider bytes is not a new source identity.
             // Same-ID restarts can bind once their full codec coverage and
@@ -2595,7 +2602,7 @@ static uint64_t BindDirectReadyCapture(
         return 0;
     }
     const bool already_bound=candidate->exact_identity&&candidate->listen_generation==generation;
-    const auto rewind_predecessor=candidate->mp3_source_staged?candidate->mp3_rewind_predecessor:0;
+    const auto rewind_predecessor=candidate->mp3_source_staged&&!candidate->mp3_ready_boundary_at?candidate->mp3_rewind_predecessor:0;
     const char* rejection_reason=nullptr;
     if(!buffers.ownership_tracker->BindCaptureExact(candidate->capture_token,
         media.playback_instance,media.spotify_uri,generation,observed,
@@ -2605,7 +2612,7 @@ static uint64_t BindDirectReadyCapture(
     }
     candidate->listen_generation=generation;
     candidate->exact_identity=true;
-    if(rewind_predecessor)candidate->mp3_source_staged=false;
+    if(rewind_predecessor||candidate->mp3_ready_boundary_at)candidate->mp3_source_staged=false;
     ReportNativeDecision(*candidate,media,generation,*buffers.ownership_tracker,"bound-native-id");
     const auto binding=buffers.ownership_tracker->Binding(candidate->capture_token);
     if(!already_bound&&(DebugLoggingEnabled()||stream_dump::Enabled())) {
@@ -3190,10 +3197,30 @@ static void ReconcileMp3Bytes(uintptr_t context,CaptureBuffers& buffers,double t
         probe.prior_inflight=false;break;
     }}
 }
+static void RememberReadyMp3Boundary(const Slot& slot,CaptureBuffers& buffers) {
+    if(slot.format!=0||slot.length!=playback_identity::kInstanceBytes||!slot.input_length||
+       slot.input_generation<=slot.input_length||slot.time<=0)return;
+    Capture* selected=nullptr;
+    for(const auto& capture:buffers.ready) {
+        if(!capture->mp3||!capture->mp3_source_staged||capture->ambiguous||capture->mp3_prior_uncertain||
+           capture->capture_context!=slot.context||capture->capture_epoch!=slot.epoch||
+           capture->mp3_generation!=slot.input_length||capture->identity_closed_at||
+           !capture->mp3_source_closed||!capture->mp3_info.DeclaredComplete()||capture->finished>slot.time)continue;
+        if(selected)return;
+        selected=capture.get();
+    }
+    // A source can close while it is still staged for a successor ID. Keep
+    // the actual encoded generation for loss accounting and await exact binding.
+    if(selected&&!selected->mp3_ready_boundary_at) {
+        selected->mp3_ready_boundary_at=slot.time;
+        std::memcpy(selected->mp3_ready_playback_id.data(),slot.bytes,slot.length);
+    }
+}
 static void ProcessMp3Capture(const Slot& s,CaptureBuffers& buffers) {
     auto& active=buffers.active;auto found=active.find(s.context);
     if(s.kind==AudioEventKind::Mp3Boundary) {
-        if(found==active.end()||!found->second->mp3||found->second->capture_epoch!=s.epoch)return;
+        if(found==active.end()){RememberReadyMp3Boundary(s,buffers);return;}
+        if(!found->second->mp3||found->second->capture_epoch!=s.epoch)return;
         auto& capture=*found->second;
         if(s.format==2) {
             if(capture.mp3_source_staged) {
@@ -3779,6 +3806,9 @@ static void AssociateTimingMatches(CaptureBuffers& buffers,const Settings& prefe
             continue;
         }
         if(!duration) {RecordMatcherDecision(*candidate,metadata,MatcherReason::WaitingDuration,true);continue;}
+        if(candidate->mp3_source_staged&&candidate->mp3_ready_boundary_at) {
+            RecordMatcherDecision(*candidate,metadata,MatcherReason::WaitingNativeIdentity,true,true);continue;
+        }
         if(native_fallback&&!CanMatchWithoutNativeIdentity(buffers,*candidate,metadata))continue;
         if(!native_fallback&&candidate->decoder_owner&&buffers.ownership_tracker) {
             const bool reconcile=buffers.unidentified_successor_uri==metadata.media.spotify_uri&&

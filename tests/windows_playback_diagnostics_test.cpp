@@ -1578,6 +1578,7 @@ void CalibratedPlaybackBoundarySurvivesIdentityLock() {
     assert(playback_identity::ParseInstance("00112233445566778899aabbccddeeff",first));
     assert(playback_identity::ParseInstance("102132435465768798a9bacbdcedfe0f",next));
     QueuePlaybackBoundary(decoder,CaptureEpoch(),first.bytes,Now());assert(count==0);
+    const auto prior_generation=DecoderInputGeneration(decoder,CaptureEpoch());
     memcpy(state.data()+0xa08,next.bytes.data(),next.bytes.size());
     playback_pump_decoder_offset=0x70;playback_id_state_offset=0xa08;
     original_playback_pump=[](void*,void*,void*)->int {
@@ -1589,6 +1590,8 @@ void CalibratedPlaybackBoundarySurvivesIdentityLock() {
     const auto result=PlaybackPumpHook(owner.data(),nullptr,nullptr);const auto error=GetLastError();
     ReleaseSRWLockExclusive(&playback_identity_lock);
     assert(result==17&&error==4321);Slot slot{};assert(Pop(slot)&&slot.kind==AudioEventKind::Mp3Boundary&&!Pop(slot));
+    assert(slot.format==0&&slot.input_length==prior_generation&&slot.input_generation>prior_generation);
+    assert(slot.length==next.bytes.size()&&std::equal(next.bytes.begin(),next.bytes.end(),slot.bytes));
     delete[] queue;CloseHandle(event);queue=prior_queue;event=prior_event;head=prior_head;tail=prior_tail;count=prior_count;
     ResetDecoderInputs();original_playback_pump=prior_pump;playback_pump_decoder_offset=prior_decoder_offset;
     playback_id_state_offset=prior_field_offset;
@@ -2300,6 +2303,112 @@ void RestartedMp3KeepsMetadataClaim() {
                             Mp3RewindCase::Corrupt})Mp3RewindClaim(scenario);
     std::puts("PASS: verified same-instance MP3 rewinds save the exact MPEG audio and episode identity; prefetched, partial and corrupt input remain unresolved");
 }
+enum class Mp3ReturnCase { Early, Late, FirstIdentity, Uncertain, WrongGeneration, WrongEpoch,
+                           WrongId, StaleMatch, WrongDuration, NoOutput, LostInput, MultipleReady, NoExactId };
+void Mp3ReturnAfterPrefetch(Mp3ReturnCase scenario) {
+    const bool boundary_late=scenario!=Mp3ReturnCase::Early;
+    const auto old_sink=decoded_sink_target;
+    const auto old_reserved=capture_reserved.load();
+    const auto old_pump=playback_identity_available.load();
+    decoded_sink_target=reinterpret_cast<void*>(0x1000);
+    ownership::DecoderOwnershipTracker tracker;tracker.Reset(0);
+    CaptureBuffers buffers;buffers.ownership_tracker=&tracker;
+    Media current;auto episode=RecordingMedia("episode-first",120.*1152/44100);
+    episode.spotify_uri="spotify:episode:0000000000000000000001";episode.position=2.5;
+    auto generation=ObserveRecordingMetadata(episode,buffers,current,100);
+
+    Slot slot{};slot.context=0x8000;slot.time=100.01;slot.input_generation=1;slot.sequence=1;
+    slot.kind=AudioEventKind::Mp3Begin;ProcessMp3Capture(slot,buffers);
+    const auto send=[&](const uint8_t* data,size_t size) {
+        slot.kind=AudioEventKind::Mp3Bytes;slot.time+=.01;++slot.sequence;
+        slot.length=unsigned(size);std::memcpy(slot.bytes,data,size);ProcessMp3Capture(slot,buffers);
+    };
+    const auto decoded=[&] {
+        ownership::DecodedActivity output{};output.owner=slot.context;output.calls=1;output.produced_floats=32;
+        output.first=output.last=slot.time;output.sequence=slot.sequence;tracker.ObserveDecoded(output);
+    };
+    const auto bind=[&](double observed_at) {
+        std::array<playback_identity::Match,playback_identity::kObservationCapacity> matches{};
+        auto& match=matches[0];match.metadata_generation=generation;match.decoder=slot.context;
+        match.role=playback_identity::SnapshotRole::PlayerPlaybackId;match.observed_at=observed_at;
+        const auto count=scenario==Mp3ReturnCase::NoExactId&&slot.input_generation==2?0u:1u;
+        const auto playback=BindDirectReadyCapture(buffers,current,generation,slot.time,matches,count);
+        if(playback)RememberBoundCaptureIdentity(buffers,current,generation,playback);
+        return playback;
+    };
+    // The first listen supplies all frames, without a Xing/VBRI declaration.
+    // A different Ready item alone cannot close that decoder's source.
+    const auto first_source=PodcastFrames(120);send(first_source.data(),first_source.size());decoded();
+    const auto initial=bind(slot.time);assert(initial);
+    const auto first_generation=generation;
+    slot.time+=.1;ObserveRecordingMetadata(RecordingMedia("music-between"),buffers,current,slot.time);
+    const char* returned_id="102132435465768798a9bacbdcedfe0f";
+    episode.playback_instance=returned_id;episode.position=0;
+    if(scenario!=Mp3ReturnCase::NoExactId)episode.duration-=1152./44100; // Allow the Xing frame difference.
+    if(scenario==Mp3ReturnCase::WrongDuration)episode.duration+=.3;
+    playback_identity::Instance boundary_id{};
+    assert(playback_identity::ParseInstance(scenario==Mp3ReturnCase::WrongId?
+        "00112233445566778899aabbccddeeff":returned_id,boundary_id));
+
+    const auto boundary=[&] {
+        slot.time+=.1;++slot.sequence;slot.kind=AudioEventKind::Mp3Boundary;
+        slot.input_length=slot.input_generation;slot.input_generation=2;
+        slot.length=unsigned(boundary_id.bytes.size());std::memcpy(slot.bytes,boundary_id.bytes.data(),slot.length);
+        slot.format=scenario==Mp3ReturnCase::FirstIdentity?2:scenario==Mp3ReturnCase::Uncertain?1:0;
+        if(slot.format==2){slot.input_generation=slot.input_length;slot.length=0;}
+        if(scenario==Mp3ReturnCase::WrongGeneration){slot.input_length=2;slot.input_generation=3;}
+        if(scenario==Mp3ReturnCase::WrongEpoch)slot.epoch=1;
+        ProcessMp3Capture(slot,buffers);
+    };
+    auto full=PodcastFrames(120);std::memcpy(full.data()+46,"Xing",4);full[53]=1;full[57]=119;
+    const size_t first=10+417*2;
+    send(full.data(),first);if(scenario!=Mp3ReturnCase::NoOutput)decoded();
+    if(!boundary_late)boundary();
+    send(full.data()+first,full.size()-first);
+    assert(buffers.active.empty()&&buffers.ready.size()==2&&buffers.ready.back()->mp3_info.DeclaredComplete());
+    assert(ValidateFinalCapture(*buffers.ready.front())==FinalCaptureValidation::Valid);
+    const auto before_boundary=slot.time;
+    if(scenario==Mp3ReturnCase::MultipleReady) {
+        const auto& staged=*buffers.ready.back();
+        auto competing=std::make_unique<Capture>();
+        competing->mp3=competing->mp3_source_staged=competing->mp3_source_closed=true;
+        competing->capture_context=staged.capture_context;competing->capture_epoch=staged.capture_epoch;
+        competing->mp3_generation=staged.mp3_generation;competing->mp3_info=staged.mp3_info;
+        competing->finished=staged.finished;buffers.ready.push_back(std::move(competing));
+    }
+    if(boundary_late)boundary();
+    if(scenario==Mp3ReturnCase::MultipleReady) {
+        assert(!buffers.ready.back()->mp3_ready_boundary_at);buffers.ready.pop_back();
+    }
+    if(scenario==Mp3ReturnCase::LostInput) {
+        CaptureQueueLossBatch loss;loss.count=1;loss.entries[0]={slot.context,0,1};
+        assert(!ApplyCaptureQueueLosses(buffers,loss,slot.time));
+    }
+    slot.time+=.1;generation=ObserveRecordingMetadata(episode,buffers,current,slot.time);
+    assert(generation!=first_generation);diagnostic_lines.clear();
+    const bool expect_save=scenario==Mp3ReturnCase::Early||scenario==Mp3ReturnCase::Late;
+    const auto rebound=bind(scenario==Mp3ReturnCase::StaleMatch?before_boundary:slot.time);
+    if(expect_save&&!rebound)for(const auto& line:diagnostic_lines)std::fprintf(stderr,"%s\n",line.c_str());
+    assert(bool(rebound)==expect_save&&rebound!=initial&&"the returned episode needs its exact new native ID");
+    if(scenario==Mp3ReturnCase::NoExactId)playback_identity_available=true;
+    ScheduleStreamPublications(buffers,0,slot.time);SaveJob job;
+    assert(saves.Pop(job)&&!job.unmatched&&job.heard.generation==first_generation);
+    job.capture.reset();job.metadata_counter.Reset();publishing_reserved.fetch_sub(job.reserved);
+    assert(saves.Pop(job)==expect_save);
+    if(expect_save) {
+        assert(!job.unmatched&&job.heard.generation==generation);
+        if(scenario==Mp3ReturnCase::Late)AssertPublishedMp3Rewind(job,full);
+        job.capture.reset();job.metadata_counter.Reset();publishing_reserved.fetch_sub(job.reserved);
+    }
+    decoded_sink_target=old_sink;capture_reserved.store(old_reserved);playback_identity_available=old_pump;
+}
+void Mp3ReturnWithNewInstance() {
+    for(const auto scenario:{Mp3ReturnCase::Early,Mp3ReturnCase::Late,Mp3ReturnCase::FirstIdentity,
+         Mp3ReturnCase::Uncertain,Mp3ReturnCase::WrongGeneration,Mp3ReturnCase::WrongEpoch,Mp3ReturnCase::WrongId,
+         Mp3ReturnCase::StaleMatch,Mp3ReturnCase::WrongDuration,Mp3ReturnCase::NoOutput,Mp3ReturnCase::LostInput,
+         Mp3ReturnCase::MultipleReady,Mp3ReturnCase::NoExactId})Mp3ReturnAfterPrefetch(scenario);
+    std::puts("PASS: a fresh exact native ID can bind a completed MP3 after returning to an episode");
+}
 void Mp3BoundaryDoesNotProveCompleteness() {
     CaptureBuffers buffers;auto capture=std::make_unique<Capture>();
     const auto prefix=PodcastFrames(383);capture->mp3=true;capture->born=100;capture->last_input=110;
@@ -2642,6 +2751,7 @@ int wmain(int argc,wchar_t** argv) {
     if(argc==2&&!wcscmp(argv[1],L"--review-retry-allocation")){UnmatchedArchiveRetry(true);return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--mp3-separate-decoder")){Mp3SeparateDecoderCompletion();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--mp3-restart-metadata")){RestartedMp3KeepsMetadataClaim();return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--mp3-return")){Mp3ReturnWithNewInstance();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--review-mp3-prefix")){Mp3BoundaryDoesNotProveCompleteness();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--flac-memory-padding")){PaddedFlacFitsNamedSaveBudget();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--aac-extraction-limit")){AacConstructionLimitReleasesRecording(true);return 0;}
@@ -2676,7 +2786,8 @@ int wmain(int argc,wchar_t** argv) {
     FlacMemoryRetryCanContinueAfterIoFailure();CommittedFlacReceiptsSurviveMemoryDenial();
     puts("PASS: FLAC publication recovers from oversized and competing memory requests, preserving I/O retries and committed receipts");
     FlacInputCompletesWithoutDecodedCallbacks();FlacRepeatedInputCompletesWithoutDecodedCallbacks();CompletedSourceQueueLossCannotRelabel();NativeIdentityUsesRecordingLifetime();CalibratedPlaybackBoundarySurvivesIdentityLock();CompletedRecordingFallsBackWithoutNativeIdentity();PrefetchCannotSupplyCurrentIdentity();MatcherToleranceAndLogs();RetirementCannotManufactureMatch();RetiredMetadataCannotManufactureMatch();MatcherCandidateInventory();LateDurationContradictionStaysRejected();ReleaseAuditHonorsBudget();
-    CaptureJournalRoundTrip();RestartedFlacKeepsMetadataClaim();RestartedMp3KeepsMetadataClaim();Mp3SeparateDecoderCompletion();Mp3BoundaryDoesNotProveCompleteness();IndependentSaveProgress();
+    CaptureJournalRoundTrip();RestartedFlacKeepsMetadataClaim();RestartedMp3KeepsMetadataClaim();Mp3ReturnWithNewInstance();
+    Mp3SeparateDecoderCompletion();Mp3BoundaryDoesNotProveCompleteness();IndependentSaveProgress();
     ReleaseAuditOwnership();CapturePopCopiesOccupiedBytes();CaptureRemovalAccounting();
     RecordingQueueCounters();StreamOwnedCompletion();UnmatchedRetention();UnmatchedWriterRejectsPartial();UnmatchedArchiveRetry();UnmatchedArchiveRetry(true);
     Connectivity();PodcastCatalog();PublicationLogging();ReadyUpgradesPreboundPlaybackGeneration();
