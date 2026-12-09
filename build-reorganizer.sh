@@ -2,6 +2,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
 source tools/windows-build.sh
+floggfy_build_epoch=${SOURCE_DATE_EPOCH:-$(date +%s)}
 mkdir -p build/reorganizer
 python3 tools/embed_assets.py
 x86_64-w64-mingw32-windres -I . native/reorganizer/main.rc -O coff -o build/reorganizer/resources.o
@@ -18,4 +19,4 @@ x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" -Os -municode \
     "${recording_sources[@]}" "${quality_sources[@]}" native/media/existing_quality.cpp \
     native/media/file_publication.cpp native/media/metadata_update_core.cpp \
     build/reorganizer/*.o -lole32 -luuid -lshell32 -o build/Floggfy-Reorganizer.exe
-SOURCE_DATE_EPOCH=1 x86_64-w64-mingw32-strip --strip-unneeded build/Floggfy-Reorganizer.exe
+SOURCE_DATE_EPOCH="$floggfy_build_epoch" x86_64-w64-mingw32-strip --strip-unneeded build/Floggfy-Reorganizer.exe

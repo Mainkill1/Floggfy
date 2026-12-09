@@ -1,4 +1,5 @@
 """Exercise package failures without modifying the real release files."""
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import os
 import runpy
@@ -77,6 +78,32 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b'Floggfy.exe', result.stderr)
         self.assert_previous_files_preserved()
+
+    def test_archives_share_the_current_package_date_by_default(self):
+        environment = os.environ.copy()
+        environment.pop('SOURCE_DATE_EPOCH', None)
+        earliest = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=2)
+        subprocess.run([sys.executable, str(self.script)], check=True, capture_output=True,
+                       env=environment)
+        latest = datetime.now(timezone.utc).replace(tzinfo=None)
+        dates = set()
+        for path in (self.archive, self.reorganizer):
+            with zipfile.ZipFile(path) as archive:
+                for member in archive.infolist():
+                    date = datetime(*member.date_time)
+                    self.assertLessEqual(earliest, date, member.filename)
+                    self.assertLessEqual(date, latest, member.filename)
+                    dates.add(member.date_time)
+        self.assertEqual(len(dates), 1)
+
+    def test_archives_honor_the_release_epoch_in_utc(self):
+        environment = dict(os.environ, SOURCE_DATE_EPOCH='1704067205', TZ='America/Los_Angeles')
+        subprocess.run([sys.executable, str(self.script)], check=True, capture_output=True,
+                       env=environment)
+        for path in (self.archive, self.reorganizer):
+            with zipfile.ZipFile(path) as archive:
+                for member in archive.infolist():
+                    self.assertEqual(member.date_time, (2024, 1, 1, 0, 0, 4), member.filename)
 
     def test_launcher_archive_contains_only_binaries_readme_and_ini(self):
         subprocess.run([sys.executable, str(self.script)], check=True, capture_output=True)

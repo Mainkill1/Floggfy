@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Package the automatic DLL, launcher ZIP and standalone reorganizer ZIP."""
 import argparse
+import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 import zipfile
 
 root = Path(__file__).resolve().parent
@@ -19,6 +21,8 @@ if len(parts) != 2 or any(not part.isascii() or not part.isdecimal() or int(part
 out = root / 'dist'
 out.mkdir(exist_ok=True)
 vendor = root / 'native' / 'vendor'
+source_date_epoch = os.environ.get('SOURCE_DATE_EPOCH')
+package_date = time.gmtime(int(source_date_epoch) if source_date_epoch is not None else time.time())[:6]
 
 readme = (root / 'docs' / 'releases' / 'launcher-readme.md').read_text(encoding='utf-8')
 readme_sections = [readme.format(version=version).strip(), '## Licenses and notices']
@@ -65,7 +69,7 @@ reorganizer_payloads = {
 def write_zip(target, contents):
     with zipfile.ZipFile(target, 'w') as archive:
         for name, data in contents.items():
-            info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            info = zipfile.ZipInfo(name, package_date)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o100644 << 16
             archive.writestr(info, data)
