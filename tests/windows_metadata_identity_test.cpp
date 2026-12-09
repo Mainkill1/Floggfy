@@ -54,9 +54,46 @@ extern "C" __declspec(dllexport) int cef_post_task(int,history::Task* task) {
 }
 static std::vector<history::Task*> scheduled_polls;
 static int QueuePoll(int,history::Task* task) {scheduled_polls.push_back(task);return 1;}
+static void FrameAdd(history::Base*) {}
+static int FrameDrop(history::Base*) {return 0;}
+static int FrameReady(history::Frame*) {return 1;}
+static void FrameScript(history::Frame*,const history::String*,const history::String*,int) {}
+static history::Frame MakePollingFrame() {
+    history::Frame frame{};frame.base.size=sizeof(frame);frame.base.add=FrameAdd;frame.base.release=FrameDrop;
+    frame.methods[0]=reinterpret_cast<void*>(FrameReady);frame.methods[15]=reinterpret_cast<void*>(FrameReady);
+    frame.methods[14]=reinterpret_cast<void*>(FrameScript);return frame;
+}
+static void ClearPollingFrame() {
+    history::Frame* frame;
+    {history::ExclusiveSrw guard(history::frame_lock);frame=history::polling_frame;history::polling_frame=nullptr;}
+    history::Release(frame);
+}
+static HANDLE poll_posted=nullptr;
+static std::atomic<unsigned> startup_posts{0};
+static int StartupPoll(int,history::Task* task) {
+    {history::SharedSrw guard(history::frame_lock);
+     assert(history::polling_frame&&"cef_post_task must not run before a CEF main frame is observed");}
+    ++startup_posts;task->base.release(&task->base);SetEvent(poll_posted);return 0;
+}
+static void CheckPollStartup() {
+    const auto previous=history::post_task;history::post_task=StartupPoll;
+    poll_posted=CreateEventW(nullptr,TRUE,FALSE,nullptr);assert(poll_posted);
+    auto worker=PrepareWorkerForFinalization();
+    history::FinalizeMetadataCollector(true);
+    history::SchedulePoll(); // Exercise the real entry point as well as its worker heartbeat.
+    assert(WaitForSingleObject(poll_posted,650)==WAIT_TIMEOUT&&startup_posts==0);
+    auto frame=MakePollingFrame();history::Inject(&frame);
+    assert(WaitForSingleObject(poll_posted,5000)==WAIT_OBJECT_0&&startup_posts>0);
+    history::metadata_running=false;SetEvent(history::message_event);
+    assert(WaitForSingleObject(worker,5000)==WAIT_OBJECT_0);CloseHandle(worker);
+    CloseHandle(history::message_event);history::message_event=nullptr;history::metadata_polling=false;
+    ClearPollingFrame();history::post_task=previous;CloseHandle(poll_posted);poll_posted=nullptr;
+    std::puts("PASS: metadata startup and heartbeat defer CEF tasks until a main frame is observed");
+}
 static void CheckPollWakeups() {
     const auto previous=history::post_task;
     history::post_task=QueuePoll;
+    auto frame=MakePollingFrame();history::Inject(&frame);
     history::SchedulePoll();
     history::SchedulePoll(); // Dates arrived while the previous task was queued.
     assert(scheduled_polls.size()==1);
@@ -66,12 +103,14 @@ static void CheckPollWakeups() {
     auto second=scheduled_polls.back();
     second->execute(second);second->base.release(&second->base);
     assert(scheduled_polls.size()==2&&!history::poll_pending);
+    ClearPollingFrame();
     history::post_task=previous;
 }
 extern "C" __declspec(dllexport) __attribute__((noinline)) int cef_browser_host_create_browser(
     const void*,history::Client*,const history::String*,const void*,void*,void*) { return 17; }
 
 int main(int argc,char** argv){
+    if(argc==2&&!std::strcmp(argv[1],"--poll-startup")){CheckPollStartup();return 0;}
     CheckPollWakeups();
     if(argc==2&&!std::strcmp(argv[1],"--unknown-cef")) {
         assert(history::PrepareMetadataCollector(GetModuleHandleW(nullptr))&&
@@ -341,6 +380,7 @@ int main(int argc,char** argv){
     history::metadata_running=false;SetEvent(history::message_event);
     assert(WaitForSingleObject(preserved_worker,5000)==WAIT_OBJECT_0);CloseHandle(preserved_worker);
     CloseHandle(history::message_event);history::message_event=nullptr;
+    CheckPollStartup();
     std::puts("PASS: metadata preparation can retry; failed activation preserves trampoline and worker resources");
     std::puts("metadata client/handler identity and original callback ownership preserved");
 }
