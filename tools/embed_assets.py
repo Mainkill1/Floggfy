@@ -19,10 +19,16 @@ def write_header(target, declaration):
 
 def write_version_header(source, target, macro, part_count):
     version = source.read_text(encoding="ascii").strip()
-    parts = version.split(".")
-    if len(parts) != part_count or any(not part.isascii() or not part.isdecimal() or int(part) > 65535 for part in parts):
-        raise ValueError(f"{source.relative_to(root)} must contain {part_count} dot-separated version numbers (0 to 65535)")
-    resource_version = ",".join(parts + ["0"] * (4 - part_count))
+    base, prerelease, candidate = version.partition("-RC")
+    parts = base.split(".")
+    if (len(parts) != part_count or
+            any(not part.isascii() or not part.isdecimal() or int(part) > 65535 for part in parts) or
+            (prerelease and (not candidate.isascii() or not candidate.isdecimal() or not 1 <= int(candidate) <= 65535))):
+        raise ValueError(f"{source.relative_to(root)} must contain {part_count} dot-separated version numbers (0 to 65535), optionally followed by -RC1 to -RC65535")
+    resource_parts = parts + ["0"] * (4 - part_count)
+    if prerelease:
+        resource_parts[-1] = candidate
+    resource_version = ",".join(resource_parts)
     write_header(target,
                  f'#define {macro} "{version}"\n'
                  f'#define {macro}_W L"{version}"\n'
