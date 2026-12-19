@@ -9,6 +9,7 @@ template<class T> struct CefStorage {
     void* object=this;
     void* wrapper=this;
     T api{};
+    void* appended=nullptr; // Storage for CEF 158's appended client input getter.
     CefStorage(){api.base.size=sizeof(T);}
 };
 namespace {
@@ -318,6 +319,7 @@ int main(int argc,char** argv){
     assert(history::ReadClientPlaybackQuality(media).empty());
     assert(MH_Initialize()==MH_OK);
     CefStorage<history::Client> storage;
+    if(argc==2&&!std::strcmp(argv[1],"--cef158"))storage.api.base.size+=sizeof(void*);
     expected_client=&storage.api;
     storage.api.methods[4]=reinterpret_cast<void*>(OriginalDisplay);
     storage.api.methods[14]=reinterpret_cast<void*>(OriginalLoad);
@@ -325,6 +327,9 @@ int main(int argc,char** argv){
     load.api.methods[0]=reinterpret_cast<void*>(OriginalLoading);
     load.api.methods[2]=reinterpret_cast<void*>(OriginalEnd);
     browser.api.base.release=ReleaseBrowser;
+    auto short_client=storage.api;short_client.base.size=sizeof(history::Client)-sizeof(void*);
+    assert(history::ObserveClient(&short_client)==&short_client);
+    assert(!history::display_getter.target.load()&&!history::load_getter.target.load());
     const auto original_client=storage.api;
     const auto original_display=display.api;
     const auto original_load=load.api;
@@ -333,6 +338,8 @@ int main(int argc,char** argv){
     history::original_view=ReceiveViewClient;
     assert(history::CreateHook(nullptr,&storage.api,nullptr,nullptr,nullptr,nullptr)==1);
     assert(received_client==&storage.api&&"metadata interception replaced Spotify's CEF client identity");
+    assert(hooks::compatibility::Read()[size_t(hooks::compatibility::Hook::DisplayGetter)]==hooks::compatibility::Status::Active);
+    assert(hooks::compatibility::Read()[size_t(hooks::compatibility::Hook::LoadGetter)]==hooks::compatibility::Status::Active);
     assert(history::SyncHook(nullptr,&storage.api,nullptr,nullptr,nullptr,nullptr)==&browser.api);
     assert(received_client==&storage.api);
     assert(history::ViewHook(&storage.api,nullptr,nullptr,nullptr,nullptr,nullptr)==&browser.api);

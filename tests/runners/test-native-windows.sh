@@ -44,6 +44,7 @@ x86_64-w64-mingw32-g++ "${common[@]}" tests/windows_metadata_identity_test.cpp n
  -lruntimeobject -lwinhttp -o "$floggfy_test_root/windows-metadata-identity-test.exe"
 "$floggfy_test_root/windows-history-test.exe"
 "$floggfy_test_root/windows-metadata-identity-test.exe"
+"$floggfy_test_root/windows-metadata-identity-test.exe" --cef158
 "$floggfy_test_root/windows-metadata-identity-test.exe" --unknown-cef
 "$floggfy_test_root/windows-metadata-identity-test.exe" --missing-cef-exports
 
