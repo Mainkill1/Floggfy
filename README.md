@@ -1,9 +1,10 @@
 # <img width="32" height="32" alt="Floggfy - icon" src="https://github.com/user-attachments/assets/421873ec-b178-4fc2-898c-5b59f1d0047a" /> Floggfy
 
 
-Save the music you play in Spotify on Windows.
+Save music you listen to in Spotify
 
-Development testing covered Spotify 1.2.97, 1.3.9, 1.3.10, 1.3.11 and 1.3.12 on Windows x64. Spotify 1.3.12.2781 was used for live startup, FLAC capture and playlist extraction checks. Final cross-version checks used telemetry blocking disabled.
+Development testing covered Spotify 1.2.97 -> 1.3.14 on Windows x64.  
+I recommend you make sure you stop auto updates as I do not monitor for changes often. `BlockUpdates=1`
 
 - Saves fully played songs with available artwork, metadata and lyrics.
 - Creates local versions of your playlists on demand.
