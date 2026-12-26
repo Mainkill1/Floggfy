@@ -43,6 +43,7 @@
 #include "mp3_header.h"
 #include "mp3_stream.h"
 #include "mp3_encoder.h"
+#include "mp3_output.h"
 #include "../tooling/spotify_hook_discovery.h"
 #include "decoded_output_speed.h"
 #include "decoder_ownership.h"
@@ -815,31 +816,61 @@ static void ResetPlaybackIdentityBridge(bool reset_sequence=false) noexcept {
 }
 constexpr double mp3_duration_tolerance=.25;
 constexpr double rewind_start_position=1.0;
-struct Capture {
+// Each output retains its own validation, prepared bytes and commit receipts.
+// The compressed capture and its readers remain owned once by Capture.
+struct PublicationState {
+    bool lossless=false,aac=false,mp3=false,transcoded=false;
+    mutable int final_validation=-1;
+    mutable const char* validation_reason="not-evaluated";
+    Mp3Info mp3_info;
+    bool mp3_source_closed=false;
+    double mp3_bound_duration=0;
+    std::vector<uint8_t> publication_source;
+    PreparedArtifact publication_artifact;
+    FormatUpgradeReceipt format_receipt;
+    std::wstring committed_destination;
+    Quality committed_quality;
+    size_t committed_bytes=0;
+    bool publication_committed=false,publication_acknowledged=false,publication_source_validated=false;
+    std::string publication_error;
+    std::optional<ConstructionMemoryDenial> construction_memory_denial;
+    std::optional<Publication> publication_result;
+    unsigned memory_retry_attempt=0;
+    bool Committed() const noexcept {return publication_committed||format_receipt.committed;}
+    bool UncommittedConstructionMemoryDenial() const {
+        return construction_memory_denial&&!Committed();
+    }
+    size_t Capacity() const {
+        return publication_source.capacity()+publication_artifact.Capacity()+format_receipt.Capacity()+
+            committed_destination.capacity()*sizeof(wchar_t)+publication_error.capacity();
+    }
+};
+static_assert(std::is_nothrow_move_constructible<PublicationState>::value&&
+              std::is_nothrow_move_assignable<PublicationState>::value,
+              "publication output scopes must restore state during exception recovery");
+struct Capture : PublicationState {
     RecordCounter stream_counter;
     Stream stream;
-    bool lossless=false,metadata=false,aac=false,mp3=false,ambiguous=false;
+    bool metadata=false,ambiguous=false;
     // Experimental PCM conversion is independent of compressed completeness.
     // Keep the native bytes until publication, including after encoder failure.
     Mp3Conversion pcm_mode=Mp3Conversion::Off;
-    unsigned pcm_quality=2;
+    Mp3EncodingSettings pcm_settings;
     std::unique_ptr<Mp3Encoder> pcm_encoder;
-    bool pcm_rejected=false,pcm_callback_complete=false,transcoded=false,pcm_native_flac=false;
+    bool pcm_rejected=false,pcm_callback_complete=false,pcm_native_flac=false;
     uint64_t pcm_begin_sequence=0,pcm_end_sequence=0,pcm_generation=0,pcm_confirmed_generation=0;
     uint64_t pcm_source_samples=0;
     double pcm_last=0,pcm_source_duration=0;
-    mutable int final_validation=-1;
-    mutable const char* validation_reason="not-evaluated";
     size_t publication_reserved=0;
     // This capture's share of the last capture-store accounting snapshot.
     // Transfers to a publication/audit lease remove exactly this prior charge.
     size_t retained_reserved=0;
     SpacStream spac;
-    Mp3Info mp3_info,mp3_scan;
+    Mp3Info mp3_scan;
     uint64_t mp3_pending_generation=0,mp3_rewind_predecessor=0;
     size_t mp3_end_checked_bytes=0;
     size_t mp3_marker=std::numeric_limits<size_t>::max(),mp3_cut=std::numeric_limits<size_t>::max();
-    bool mp3_source_staged=false,mp3_prior_uncertain=false;double mp3_bound_duration=0;
+    bool mp3_source_staged=false,mp3_prior_uncertain=false;
     double mp3_ready_boundary_at=0;
     std::array<unsigned char,playback_identity::kInstanceBytes> mp3_ready_playback_id{};
     FlacInfo flac;
@@ -866,21 +897,13 @@ struct Capture {
     std::optional<RecordingMetadata> association;
     bool exact_identity=false;
     std::vector<uint64_t> inherited_native_generations;
-    bool mp3_source_closed=false;
     bool fallback_ambiguous=false;
     uint64_t retention_start=0;
     SYSTEMTIME started_utc{};
-    std::vector<uint8_t> publication_source;
-    PreparedArtifact publication_artifact;
-    FormatUpgradeReceipt format_receipt;
-    std::wstring committed_destination;
-    Quality committed_quality;
-    size_t committed_bytes=0;
-    bool publication_committed=false,publication_acknowledged=false,publication_source_validated=false;
+    std::optional<PublicationState> original_publication;
+    bool failed_output_native=false,original_publication_required=false;
     std::wstring unmatched_name;
     std::vector<UnmatchedAttempt> unmatched_attempts;
-    std::string publication_error;
-    std::optional<ConstructionMemoryDenial> construction_memory_denial;
     std::string retention_reason;
     std::map<uint64_t,unsigned> matcher_reports;
     std::map<uint64_t,const char*> native_decisions;
@@ -895,14 +918,14 @@ struct Capture {
     uint64_t matcher_signature=0,matcher_diagnostic_id=0;
     bool queue_wait_reported=false,pending_notice_reported=false;
     CompressedBuffer data;
-    bool UncommittedConstructionMemoryDenial() const {
-        return construction_memory_denial&&!publication_committed&&!format_receipt.committed;
+    PublicationState& FailedPublication() noexcept {
+        return failed_output_native&&original_publication?*original_publication:*this;
     }
     size_t Capacity() const {
         size_t size=sizeof(Capture)+data.capacity()+flac_source.MemoryUsage()+(aac?spac.MemoryUsage():0)+
             (pcm_encoder?pcm_encoder->Capacity():0)+
-            publication_source.capacity()+publication_artifact.Capacity()+format_receipt.Capacity()+committed_destination.capacity()*sizeof(wchar_t)+
-            bound_identity.capacity()+publication_error.capacity()+retention_reason.capacity()+
+            PublicationState::Capacity()+(original_publication?original_publication->Capacity():0)+
+            bound_identity.capacity()+retention_reason.capacity()+
             unmatched_name.capacity()*sizeof(wchar_t)+unmatched_attempts.capacity()*sizeof(UnmatchedAttempt)+(matcher_reports.size()+native_decisions.size())*64+
             inherited_native_generations.capacity()*sizeof(uint64_t);
         for(const auto& attempt:unmatched_attempts)size+=(attempt.root.capacity()+attempt.base.capacity())*sizeof(wchar_t);
@@ -956,14 +979,28 @@ struct Capture {
         return lossless?"native compressed FLAC input":"native compressed Ogg pages";
     }
 };
+class PublicationOutputScope {
+    PublicationState& active_;
+    PublicationState& stored_;
+public:
+    PublicationOutputScope(Capture& capture,PublicationState& stored) noexcept:active_(capture),stored_(stored) {
+        std::swap(active_,stored_);
+    }
+    ~PublicationOutputScope() {std::swap(active_,stored_);}
+    PublicationOutputScope(const PublicationOutputScope&)=delete;
+    PublicationOutputScope& operator=(const PublicationOutputScope&)=delete;
+};
 static void RejectPcmConversion(Capture& capture,const char* reason) noexcept {
     if(capture.pcm_mode==Mp3Conversion::Off||capture.pcm_rejected)return;
     capture.pcm_rejected=true;capture.pcm_encoder.reset();
     if(capture.transcoded) {
-        capture.transcoded=false;capture.mp3=false;capture.lossless=capture.pcm_native_flac;
-        capture.mp3_info={};capture.mp3_source_closed=false;capture.mp3_bound_duration=0;
-        std::vector<uint8_t>().swap(capture.publication_source);
-        capture.publication_source_validated=false;capture.final_validation=-1;
+        if(capture.original_publication) {
+            static_cast<PublicationState&>(capture)=std::move(*capture.original_publication);
+            capture.original_publication.reset();
+        } else {
+            static_cast<PublicationState&>(capture)=PublicationState{};
+            capture.lossless=capture.pcm_native_flac;
+        }
     }
     char line[240];snprintf(line,sizeof(line),
         "experimental MP3 conversion fallback capture=%llu reason=%s; native format save rules apply",
@@ -1028,7 +1065,12 @@ static FinalCaptureValidation ValidateAacCapture(const Capture& capture) {
     return ValidationResult(capture,FinalCaptureValidation::Valid,"aac-complete");
 }
 static FinalCaptureValidation ValidateFinalCapture(const Capture& capture) {
-    if(capture.bytes!=capture.data.size())return ValidationResult(capture,FinalCaptureValidation::Invalid,"buffer-byte-count-mismatch");
+    const bool retained_native=capture.transcoded&&capture.original_publication&&
+        capture.original_publication->final_validation==int(FinalCaptureValidation::Valid)&&
+        capture.original_publication->publication_source_validated&&
+        capture.original_publication->publication_source.size()==capture.bytes;
+    if(capture.bytes!=capture.data.size()&&!retained_native)
+        return ValidationResult(capture,FinalCaptureValidation::Invalid,"buffer-byte-count-mismatch");
     if(capture.mp3) {
         Mp3Info parsed;std::string error;
         const bool inspected=capture.transcoded?
@@ -1382,7 +1424,7 @@ static FilenameConversion ConvertResolvedFilename(RecordingDestination& resolved
     if(result==FilenameConversion::Renamed) {
         resolved.path.swap(renamed); // renamed now holds the previous path.
         RelocateRecentDownload(renamed,resolved.path);
-        if(settings.marked_when_downloaded)QueueMarkedFile(settings.root,resolved.path);
+        if(settings.marked_when_downloaded)QueueMarkedFile(GetSettings().root,resolved.path);
         RefreshSongDestination();
         LogEvent(LogKind::Activity,"renamed","removed filename number prefix; existing audio and metadata retained | "+Utf8(catalog.title));
     }
@@ -1398,16 +1440,28 @@ struct DestinationPermit {
     uint64_t metadata_revision=0;
     Publication rejected=Publication::Replan;
     Mp3Conversion conversion=Mp3Conversion::Off;
+    Mp3EncodingSettings conversion_settings;
+    bool native_output=false;
+    std::wstring output_root;
 };
-static bool ConversionStillEnabled(Mp3Conversion mode,const Settings& settings) noexcept {
-    return mode==Mp3Conversion::Off||(Mp3EncoderAvailable()&&settings.mp3_conversion==mode);
+static bool ConversionStillEnabled(Mp3Conversion mode,const Settings& settings,const Mp3EncodingSettings& encoding) noexcept {
+    return mode==Mp3Conversion::Off||(Mp3EncoderAvailable()&&settings.mp3_enabled&&
+        settings.mp3_conversion==mode&&Mp3SettingsFor(mode,settings.mp3_encoder)==encoding);
+}
+static bool PublicationOutputEnabled(Codec codec,MediaKind kind,const Settings& settings,bool native_copy) noexcept {
+    return settings.downloads&&MediaTypeEnabled(kind,settings)&&(native_copy||SourceFormatEnabled(codec,settings));
 }
 static bool PublicationStillCurrent(void* context) {
     auto& permit=*static_cast<DestinationPermit*>(context);const auto latest=GetSettings();
-    if(latest.capture_epoch!=permit.epoch||!PublicationEnabled(permit.codec,permit.kind,latest)||
-       !ConversionStillEnabled(permit.conversion,latest)) {
+    if(latest.capture_epoch!=permit.epoch||!PublicationOutputEnabled(permit.codec,permit.kind,latest,permit.native_output)||
+       !ConversionStillEnabled(permit.conversion,latest,permit.conversion_settings)||
+       (permit.native_output&&!latest.mp3_keep_original)) {
         permit.rejected=Publication::Cancelled;return false;
     }
+    if(permit.conversion!=Mp3Conversion::Off&&!permit.native_output&&
+       (latest.mp3_separate_directory!=permit.settings.mp3_separate_directory||
+        latest.mp3_directory!=permit.settings.mp3_directory||
+        ResolveMp3OutputRoot(latest)!=permit.output_root))return false;
     return latest.destination_revision==permit.settings.destination_revision&&
         latest.root==permit.settings.root&&latest.music_folder==permit.settings.music_folder&&
         latest.music_layout==permit.settings.music_layout&&
@@ -1620,7 +1674,7 @@ struct PublicationMemoryBudget {
     }
     bool Reset() {peak=0;return ReserveConstruction(capture,0);}
 };
-static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch) {
+static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch,bool native_output=false) {
     c.construction_memory_denial.reset();
     PublicationMemoryBudget inspection_budget(c);
     RecordingReadMemoryScope inspection_memory(PublicationMemoryBudget::Admit,&inspection_budget);
@@ -1670,9 +1724,17 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
     const auto metadata_revision=MetadataRevision();
     auto catalog=CatalogFor(heard.media,settings.music_layout,settings.music_path_template);
     Quality quality=c.Encoding();
-    if(settings.capture_epoch!=expected_epoch || !PublicationEnabled(quality.codec,catalog.kind,settings)||
-       (c.transcoded&&!ConversionStillEnabled(c.pcm_mode,settings)))
+    if(settings.capture_epoch!=expected_epoch || !PublicationOutputEnabled(quality.codec,catalog.kind,settings,native_output)||
+       ((c.transcoded||native_output)&&!ConversionStillEnabled(c.pcm_mode,settings,c.pcm_settings))||
+       (native_output&&!settings.mp3_keep_original))
         return finish(Publication::Cancelled,"skipped","capture settings changed or downloads/format disabled");
+    auto output_settings=settings;
+    if(c.transcoded) {
+        output_settings.root=ResolveMp3OutputRoot(settings);
+        if(output_settings.root.empty())
+            return finish(Publication::RetryIO,"deferred","MP3 output directory is unavailable; completed audio retained");
+        if(output_settings.root!=settings.root)output_settings.music_folder=false;
+    }
     Tags tags;
     tags.fields={{"TITLE",Utf8(heard.media.title)},{"ARTIST",Utf8(heard.media.artist)},
       {"ALBUM",Utf8(heard.media.album)},{"ALBUMARTIST",Utf8(heard.media.album_artist)},
@@ -1691,7 +1753,10 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
     if(c.transcoded) {
         tags.fields.push_back({"HISTORY_PCM_INPUT_SAMPLES",std::to_string(c.pcm_source_samples)});
         tags.fields.push_back({"HISTORY_MP3_CONVERSION",std::to_string(unsigned(c.pcm_mode))});
-        tags.fields.push_back({"HISTORY_MP3_ENCODER_QUALITY",std::to_string(c.pcm_quality)});
+        tags.fields.push_back({"HISTORY_MP3_ENCODER_QUALITY",std::to_string(c.pcm_settings.encoder_quality)});
+        tags.fields.push_back({"HISTORY_MP3_RATE_CONTROL",std::to_string(unsigned(c.pcm_settings.mode))});
+        tags.fields.push_back({"HISTORY_MP3_VBR_QUALITY",std::to_string(c.pcm_settings.vbr_quality)});
+        tags.fields.push_back({"HISTORY_MP3_TARGET_BITRATE",std::to_string(c.pcm_settings.bitrate)});
     }
     if(!heard.media.genre.empty())tags.fields.push_back({"GENRE",Utf8(heard.media.genre)});
     EnrichTags(heard.media,tags);
@@ -1700,10 +1765,10 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
     // and path planning agree before inspecting any existing recording.
     catalog=CatalogFor(heard.media,settings.music_layout,settings.music_path_template);ApplyCatalogIdentity(tags,catalog);
     DestinationPermit permit{settings,preferences,expected_epoch,quality.codec,catalog.kind,metadata_revision,Publication::Replan,
-        c.transcoded?c.pcm_mode:Mp3Conversion::Off};
+        c.transcoded||native_output?c.pcm_mode:Mp3Conversion::Off,c.pcm_settings,native_output,output_settings.root};
     if(!PublicationStillCurrent(&permit))return finish(permit.rejected,"deferred","publication inputs changed; completed audio retained");
     PublicationDestinations destinations;
-    auto failure=ResolvePublicationDestinations(c,settings,catalog,quality,false,destinations);
+    auto failure=ResolvePublicationDestinations(c,output_settings,catalog,quality,false,destinations);
     if(failure==DestinationFailure::Directory)
         return finish(Publication::RetryIO,"failed","recording directory could not be listed; publication deferred");
     if(failure==DestinationFailure::Ogg)
@@ -1720,7 +1785,7 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
         destinations.resolved.recording.quality.codec==Codec::Vorbis&&!destinations.resolved.recording.owned;
     if(!destinations.HasExisting()||external_vorbis) {
         PublicationDestinations duplicate;
-        failure=ResolvePublicationDestinations(c,settings,catalog,quality,true,duplicate);
+        failure=ResolvePublicationDestinations(c,output_settings,catalog,quality,true,duplicate);
         if(failure!=DestinationFailure::None)
             return finish(Publication::RetryIO,"failed","duplicate recording destination could not be verified; publication deferred");
         const bool use_duplicate=external_vorbis?duplicate.HasOwned():
@@ -1732,7 +1797,7 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
     const bool format_upgrade=destinations.FormatUpgrade();
     const auto* preferred=destinations.preferred;
     const auto extension=preferred?preferred->extension:c.Extension();
-    if(ConvertResolvedFilename(resolved,catalog,settings,extension,0,destinations.duplicate_namespace)==FilenameConversion::Failed)
+    if(ConvertResolvedFilename(resolved,catalog,output_settings,extension,0,destinations.duplicate_namespace)==FilenameConversion::Failed)
         return finish(Publication::RetryIO,"failed","filename conversion failed; existing file retained");
     const auto& destination=resolved.path;
     const auto& inspected=resolved.recording;
@@ -1748,7 +1813,7 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
         const auto latest=GetSettings();
         const auto target_codec=preferred?preferred->codec:quality.codec;
         auto result=FileMetadataUpdate::Skipped;
-        if(SourceFormatEnabled(target_codec,settings)&&latest.generation==settings.generation&&
+        if((native_output||SourceFormatEnabled(target_codec,settings))&&latest.generation==settings.generation&&
            latest.downloads&&latest.metadata&&latest.update_existing_metadata)
             result=FillExistingRecording(resolved,tags,catalog,settings);
         if(result==FileMetadataUpdate::Skipped&&!PublicationStillCurrent(&permit))
@@ -1839,8 +1904,42 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
     return finish(Publication::Saved,publication==FilePublication::Upgraded ? "upgraded" : "finished",
         SavedAudioDetails(quality,published_bytes),publication==FilePublication::Saved);
 }
+static bool PublicationPending(Publication result) noexcept {
+    return result==Publication::RetryIO||result==Publication::Replan||result==Publication::Blocked;
+}
+static Publication PublishOutputs(Capture& capture,const Heard& heard,unsigned epoch) {
+    capture.failed_output_native=false;
+    if(!capture.original_publication)return Publish(capture,heard,epoch);
+    if(!capture.original_publication->publication_result)
+        capture.original_publication_required=capture.original_publication->Committed()||GetSettings().mp3_keep_original;
+    {
+        PublicationOutputScope original(capture,*capture.original_publication);
+        if(!capture.publication_result) {
+            if(capture.original_publication_required) {
+                capture.failed_output_native=true;
+                const auto result=Publish(capture,heard,epoch,true);
+                if(PublicationPending(result))return result;
+                capture.publication_result=result;
+            } else capture.publication_result=Publication::Cancelled;
+        }
+    }
+    const auto native=*capture.original_publication->publication_result;
+    if(capture.original_publication_required&&(native==Publication::Rejected||native==Publication::Cancelled))
+        return native;
+    capture.failed_output_native=false;
+    if(!capture.publication_result) {
+        const auto result=Publish(capture,heard,epoch);
+        if(PublicationPending(result))return result;
+        capture.publication_result=result;
+    }
+    const auto converted=*capture.publication_result;
+    if(native==Publication::Rejected||converted==Publication::Rejected)return Publication::Rejected;
+    if(native==Publication::Saved||converted==Publication::Saved)return Publication::Saved;
+    if(native==Publication::AlreadyPresent||converted==Publication::AlreadyPresent)return Publication::AlreadyPresent;
+    return Publication::Cancelled;
+}
 struct SaveJob {std::unique_ptr<Capture> capture;Heard heard;unsigned epoch=0;size_t reserved=0;
-    bool unmatched=false;std::string correlation;unsigned retry_attempt=0,memory_retry_attempt=0;
+    bool unmatched=false;std::string correlation;unsigned retry_attempt=0;
     RecordCounter metadata_counter;};
 static BoundedQueue<SaveJob,2> saves;
 struct ReleaseAuditJob {
@@ -2195,15 +2294,16 @@ static DWORD WINAPI SaveWorker(LPVOID) {
         auto& capture=*job.capture;
         auto result=Publication::RetryIO;
         try {
-            result=job.unmatched?PublishUnmatched(job):Publish(capture,job.heard,job.epoch);
+            result=job.unmatched?PublishUnmatched(job):PublishOutputs(capture,job.heard,job.epoch);
         } catch(...) {
             TraceCaptureDisposition(*job.capture,"publication-retry","publication-exception");
             Log(LogKind::Failure,"publication exception; completed recording retained for retry");
         }
-        const bool memory_blocked=result==Publication::Blocked&&capture.UncommittedConstructionMemoryDenial();
+        auto& failed_output=capture.FailedPublication();
+        const bool memory_blocked=result==Publication::Blocked&&failed_output.UncommittedConstructionMemoryDenial();
         if(memory_blocked) {
-            const auto& denial=*capture.construction_memory_denial;
-            const bool release=denial.intrinsic_oversize||job.memory_retry_attempt!=0;
+            const auto& denial=*failed_output.construction_memory_denial;
+            const bool release=denial.intrinsic_oversize||failed_output.memory_retry_attempt!=0;
             const auto* disposition=denial.intrinsic_oversize?"recording exceeds the configured budget":
                 release?"memory still unavailable after retry":"waiting 30 seconds to retry";
             constexpr double MiB=1024*1024;
@@ -2214,16 +2314,18 @@ static DWORD WINAPI SaveWorker(LPVOID) {
                 denial.limit/MiB,denial.intrinsic_peak/MiB,denial.intrinsic_peak,
                 denial.global_peak/MiB,denial.global_peak,static_cast<unsigned long long>(capture.capture_token));
             Log(release?LogKind::Failure:LogKind::Warning,detail);
-            capture.publication_error.clear();
-            if(release)result=Publication::Rejected;
-            else ++job.memory_retry_attempt;
+            failed_output.publication_error.clear();
+            if(release) {
+                failed_output.publication_result=Publication::Rejected;
+                result=capture.original_publication&&!job.unmatched?Publication::Replan:Publication::Rejected;
+            } else ++failed_output.memory_retry_attempt;
         }
         const char* outcome=result==Publication::Saved?"saved":result==Publication::AlreadyPresent?"already-present":
             result==Publication::Replan?"settings-or-metadata-changed":result==Publication::RetryIO?"retry-io":
             result==Publication::Blocked?"blocked":result==Publication::Rejected?"rejected":"cancelled";
         TraceCaptureDisposition(*job.capture,job.unmatched?"unmatched-publication":"named-publication",outcome);
-        if((result==Publication::RetryIO||result==Publication::Blocked)&&!job.capture->publication_error.empty())
-            TraceCaptureDisposition(*job.capture,"publication-detail",job.capture->publication_error.c_str());
+        if((result==Publication::RetryIO||result==Publication::Blocked)&&!failed_output.publication_error.empty())
+            TraceCaptureDisposition(*job.capture,"publication-detail",failed_output.publication_error.c_str());
         const auto reserved=job.capture->Capacity();
         {
             ExclusiveSrw guard(memory_budget_lock);
@@ -2839,8 +2941,12 @@ static void BeginCaptureOwnership(Capture& capture,CaptureBuffers& buffers,
     capture.pcm_generation=input_generation;capture.pcm_confirmed_generation=0;capture.pcm_last=0;
     if((codec==ownership::DecoderCodec::Flac||codec==ownership::DecoderCodec::Ogg)&&
        Mp3ConversionMode()!=Mp3Conversion::Off) {
-        const auto preferences=GetSettings();capture.pcm_mode=preferences.mp3_conversion;
-        capture.pcm_quality=preferences.mp3_quality;capture.pcm_native_flac=codec==ownership::DecoderCodec::Flac;
+        const auto preferences=GetSettings();
+        if(preferences.mp3_enabled&&preferences.capture_epoch==epoch) {
+            capture.pcm_mode=preferences.mp3_conversion;
+            capture.pcm_settings=Mp3SettingsFor(capture.pcm_mode,preferences.mp3_encoder);
+            capture.pcm_native_flac=codec==ownership::DecoderCodec::Flac;
+        }
     }
     capture.capture_context=context;
     capture.stream_counter.Begin(RecordKind::Stream);
@@ -3673,7 +3779,7 @@ static void ProcessDecodedPcm(const Slot& slot,CaptureBuffers& buffers) {
         }
         try {
             auto encoder=std::make_unique<Mp3Encoder>();
-            if(!encoder->Begin(capture.pcm_mode,source.rate,capture.pcm_quality,error)) {
+            if(!encoder->Begin(capture.pcm_mode,source.rate,capture.pcm_settings,error)) {
                 RejectPcmConversion(capture,error.c_str());return;
             }
             capture.pcm_encoder=std::move(encoder);
@@ -4209,7 +4315,10 @@ static bool PreparePcmPublication(Capture& candidate,bool unmatched) {
                    !inspected.DeclaredComplete()||inspected.rate!=candidate.Encoding().rate||inspected.channels!=2) {
                     RejectPcmConversion(candidate,error.empty()?"encoded-MP3-validation":error.c_str());
                 } else {
-                    candidate.pcm_encoder.reset();candidate.publication_source=std::move(encoded);
+                    candidate.pcm_encoder.reset();
+                    candidate.original_publication.emplace(std::move(static_cast<PublicationState&>(candidate)));
+                    static_cast<PublicationState&>(candidate)=PublicationState{};
+                    candidate.publication_source=std::move(encoded);
                     candidate.mp3_info=inspected;candidate.mp3=true;candidate.lossless=false;candidate.transcoded=true;
                     candidate.mp3_source_closed=true;candidate.mp3_bound_duration=candidate.pcm_source_duration;
                     candidate.final_validation=-1;candidate.publication_source_validated=false;

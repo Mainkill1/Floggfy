@@ -60,10 +60,11 @@ struct MediaFoundation {
 };
 struct TemporaryMp3 {
     std::wstring path;
-    TemporaryMp3(unsigned profile,const std::vector<std::uint8_t>& bytes) {
+    TemporaryMp3(unsigned profile,unsigned quality,const std::vector<std::uint8_t>& bytes) {
         wchar_t temporary[MAX_PATH];const auto length=GetTempPathW(MAX_PATH,temporary);
         Require(length&&length<MAX_PATH,"Windows TEMP is unavailable");
-        path=std::wstring(temporary)+L"Floggfy-mp3-decode-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(profile)+L".mp3";
+        path=std::wstring(temporary)+L"Floggfy-mp3-decode-"+std::to_wstring(GetCurrentProcessId())+L"-"+
+            std::to_wstring(profile)+L"-q"+std::to_wstring(quality)+L".mp3";
         const auto file=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_TEMPORARY,nullptr);
         Require(file!=INVALID_HANDLE_VALUE,"Could not create synthetic MP3 in Windows TEMP");
         DWORD written=0;const bool ok=WriteFile(file,bytes.data(),DWORD(bytes.size()),&written,nullptr)&&written==bytes.size();
@@ -117,8 +118,8 @@ double Correlation(const std::vector<float>& source,const std::vector<std::int16
     }
     return xx&&yy?xy/std::sqrt(xx*yy):0;
 }
-void Verify(unsigned profile,const std::vector<float>& source,const std::vector<std::int16_t>& decoded,
-            const std::vector<std::uint8_t>& bytes) {
+void Verify(unsigned profile,unsigned quality,const std::vector<float>& source,const std::vector<std::int16_t>& decoded,
+            const std::vector<std::uint8_t>& bytes,bool attenuated=false) {
     history::Mp3Info info;std::string error;
     if(!history::InspectMp3Source(bytes.data(),bytes.size(),info,error))throw std::runtime_error(error);
     Require(info.DeclaredComplete()&&info.rate==rate&&info.channels==channels,"Encoded MP3 framing is incomplete");
@@ -138,8 +139,21 @@ void Verify(unsigned profile,const std::vector<float>& source,const std::vector<
     // Windows can retain encoder padding and decode the CBR Info frame. Bound
     // its output by exact gapless input and the actual encoded MPEG sample count.
     Require(decoded_frames>=gapless_frames&&decoded_frames<=info.samples,"Decoded duration is outside the encoded gapless/framing bounds");
-    std::printf("profile=%u encoded_samples=%llu gapless_samples=%llu delay=%u padding=%u\n",profile,
+    std::printf("profile=%u quality=%u encoded_samples=%llu gapless_samples=%llu delay=%u padding=%u\n",profile,quality,
                 static_cast<unsigned long long>(info.samples),static_cast<unsigned long long>(gapless_frames),delay,padding);
+    if(attenuated) {
+        const size_t first=max_alignment*2,last=std::min(frames,decoded_frames)-max_alignment*2;
+        for(unsigned channel=0;channel<channels;++channel) {
+            double squares=0;
+            for(size_t i=first;i<last;++i) {
+                const auto value=double(decoded[i*channels+channel])/32768;squares+=value*value;
+            }
+            const auto rms=std::sqrt(squares/double(last-first));
+            Require(rms<0.01,"Requested filter did not attenuate the out-of-band test tone");
+            std::printf("profile=%u channel=%u filtered RMS=%.6f\n",profile,channel,rms);
+        }
+        return;
+    }
     int best_lag=0;double best=-1;
     for(int lag=-int(max_alignment);lag<=int(max_alignment);++lag) {
         const auto correlation=Correlation(source,decoded,lag,0,max_alignment,4096);
@@ -166,8 +180,8 @@ void Verify(unsigned profile,const std::vector<float>& source,const std::vector<
         Require(std::abs(frequency-1000)<2,"Decoded test tone frequency changed");
         Require(std::abs(rms/expected_rms-1)<0.08,"Decoded channel level changed");
         Require(correlation>0.995,"Decoded waveform correlation is too low");
-        std::printf("profile=%u channel=%u frames=%zu frequency=%.2f Hz RMS=%.4f correlation=%.6f alignment=%d\n",
-                    profile,channel,decoded_frames,frequency,rms,correlation,best_lag);
+        std::printf("profile=%u quality=%u channel=%u frames=%zu frequency=%.2f Hz RMS=%.4f correlation=%.6f alignment=%d\n",
+                    profile,quality,channel,decoded_frames,frequency,rms,correlation,best_lag);
     }
 }
 }
@@ -183,9 +197,32 @@ int main() {
             source[i*channels]=float(0.35*std::sin(2*pi*1000*double(i)/rate));
             source[i*channels+1]=float(0.20*std::sin(2*pi*1000*double(i)/rate+0.4));
         }
-        for(unsigned profile=1;profile<=4;++profile) {
+        struct Case {
+            const char* name;
+            history::Mp3Conversion profile;
+            history::Mp3EncodingSettings settings;
+            bool attenuated=false;
+        };
+        std::vector<Case> cases{{"V0",history::Mp3Conversion::V0,{}},
+            {"CBR 256",history::Mp3Conversion::Cbr256,{}},{"CBR 320",history::Mp3Conversion::Cbr320,{}}};
+        history::Mp3EncodingSettings settings;settings.mode=history::Mp3RateControl::Cbr;
+        settings.bitrate=96;cases.push_back({"custom CBR 96",history::Mp3Conversion::Custom,settings});
+        settings.bitrate=192;cases.push_back({"custom CBR 192",history::Mp3Conversion::Custom,settings});
+        settings.mode=history::Mp3RateControl::Vbr;settings.vbr_quality=5;
+        cases.push_back({"custom VBR V5",history::Mp3Conversion::Custom,settings});
+        settings.mode=history::Mp3RateControl::Abr;settings.bitrate=128;
+        cases.push_back({"custom ABR 128",history::Mp3Conversion::Custom,settings});
+        settings.mode=history::Mp3RateControl::Vbr;settings.vbr_quality=3;
+        settings.min_bitrate=96;settings.max_bitrate=192;settings.lowpass_hz=16000;settings.highpass_hz=600;
+        cases.push_back({"custom bounded VBR with passband filters",history::Mp3Conversion::Custom,settings});
+        settings={};settings.mode=history::Mp3RateControl::Cbr;settings.bitrate=192;settings.lowpass_hz=500;
+        cases.push_back({"custom lowpass 500 Hz rejects 1000 Hz",history::Mp3Conversion::Custom,settings,true});
+        settings.lowpass_hz=0;settings.highpass_hz=3000;
+        cases.push_back({"custom highpass 3000 Hz rejects 1000 Hz",history::Mp3Conversion::Custom,settings,true});
+        for(const auto& test:cases) {
+            std::printf("case=%s\n",test.name);
             history::Mp3Encoder encoder;std::string error;
-            if(!encoder.Begin(history::Mp3Conversion(profile),rate,2,error))throw std::runtime_error(error);
+            if(!encoder.Begin(test.profile,rate,test.settings,error))throw std::runtime_error(error);
             for(size_t at=0;at<frames;) {
                 const auto take=std::min<size_t>(137,frames-at);
                 if(!encoder.Push(source.data()+at*channels,take*channels,16*1024*1024,error))throw std::runtime_error(error);
@@ -193,9 +230,10 @@ int main() {
             }
             std::vector<std::uint8_t> bytes;
             if(!encoder.Finish(frames,bytes,error))throw std::runtime_error(error);
-            TemporaryMp3 file(profile,bytes);Verify(profile,source,Decode(mf,file.path),bytes);
+            TemporaryMp3 file(unsigned(test.profile),test.settings.encoder_quality,bytes);
+            Verify(unsigned(test.profile),test.settings.encoder_quality,source,Decode(mf,file.path),bytes,test.attenuated);
         }
-        std::puts("PASS: Windows Media Foundation decodes all four MP3 profiles with correct duration, stereo levels, frequency and waveform");
+        std::puts("PASS: Windows Media Foundation decodes built-in and custom VBR/CBR/ABR with correct duration, stereo levels, frequency, waveform and requested filter attenuation");
     }catch(const Gap& error){std::fprintf(stderr,"GAP: Media Foundation MP3 decode unavailable: %s\n",error.what());result=77;}
     catch(const std::exception& error){std::fprintf(stderr,"FAIL: MP3 audio decode: %s\n",error.what());result=1;}
     CoUninitialize();return result;

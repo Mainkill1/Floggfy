@@ -8,6 +8,9 @@ python3 tools/embed_assets.py
 x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" tests/windows_mp3_settings_test.cpp \
     -lole32 -luuid -lshell32 -o "$floggfy_mp3_settings_root/settings/mp3-settings-test.exe"
 "$floggfy_mp3_settings_root/settings/mp3-settings-test.exe"
+x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" tests/windows_mp3_output_test.cpp \
+    -o "$floggfy_mp3_settings_root/settings/mp3-output-test.exe"
+"$floggfy_mp3_settings_root/settings/mp3-output-test.exe"
 python3 tests/create_quality_fixtures.py "$floggfy_mp3_settings_root/menu"
 build_windows_minhook build/mp3-settings
 x86_64-w64-mingw32-gcc -std=c11 -O2 -I native/vendor/libogg/include \

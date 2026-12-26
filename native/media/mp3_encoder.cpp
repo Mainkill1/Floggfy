@@ -16,11 +16,18 @@ struct Api {
     Lame (*init)()=nullptr;
     int (*close)(Lame)=nullptr;
     int (*rate)(Lame,int)=nullptr;
+    int (*output_rate)(Lame,int)=nullptr;
     int (*channels)(Lame,int)=nullptr;
     int (*quality)(Lame,int)=nullptr;
     int (*vbr)(Lame,int)=nullptr;
     int (*bitrate)(Lame,int)=nullptr;
+    int (*vbr_quality)(Lame,float)=nullptr;
     int (*average)(Lame,int)=nullptr;
+    int (*minimum)(Lame,int)=nullptr;
+    int (*maximum)(Lame,int)=nullptr;
+    int (*hard_minimum)(Lame,int)=nullptr;
+    int (*lowpass)(Lame,int)=nullptr;
+    int (*highpass)(Lame,int)=nullptr;
     int (*vbr_tag)(Lame,int)=nullptr;
     int (*replay_gain)(Lame,int)=nullptr;
     void (*id3)(Lame,int)=nullptr;
@@ -48,9 +55,15 @@ BOOL CALLBACK LoadEncoder(PINIT_ONCE,void* owner,void**) {
         Api loaded;
         const bool complete=
             Resolve(module,"lame_init",loaded.init)&&Resolve(module,"lame_close",loaded.close)&&
-            Resolve(module,"lame_set_in_samplerate",loaded.rate)&&Resolve(module,"lame_set_num_channels",loaded.channels)&&
+            Resolve(module,"lame_set_in_samplerate",loaded.rate)&&Resolve(module,"lame_set_out_samplerate",loaded.output_rate)&&
+            Resolve(module,"lame_set_num_channels",loaded.channels)&&
             Resolve(module,"lame_set_quality",loaded.quality)&&Resolve(module,"lame_set_VBR",loaded.vbr)&&
-            Resolve(module,"lame_set_brate",loaded.bitrate)&&Resolve(module,"lame_set_VBR_mean_bitrate_kbps",loaded.average)&&
+            Resolve(module,"lame_set_brate",loaded.bitrate)&&Resolve(module,"lame_set_VBR_quality",loaded.vbr_quality)&&
+            Resolve(module,"lame_set_VBR_mean_bitrate_kbps",loaded.average)&&
+            Resolve(module,"lame_set_VBR_min_bitrate_kbps",loaded.minimum)&&
+            Resolve(module,"lame_set_VBR_max_bitrate_kbps",loaded.maximum)&&
+            Resolve(module,"lame_set_VBR_hard_min",loaded.hard_minimum)&&
+            Resolve(module,"lame_set_lowpassfreq",loaded.lowpass)&&Resolve(module,"lame_set_highpassfreq",loaded.highpass)&&
             Resolve(module,"lame_set_bWriteVbrTag",loaded.vbr_tag)&&Resolve(module,"lame_set_findReplayGain",loaded.replay_gain)&&
             Resolve(module,"lame_set_write_id3tag_automatic",loaded.id3)&&Resolve(module,"lame_init_params",loaded.params)&&
             Resolve(module,"lame_encode_buffer_interleaved_ieee_float",loaded.encode)&&
@@ -63,8 +76,28 @@ BOOL CALLBACK LoadEncoder(PINIT_ONCE,void* owner,void**) {
 }
 constexpr size_t packet_bytes=32768,encoder_workspace=2*1024*1024;
 bool Error(std::string& error,const char* detail){error=detail;return false;}
+bool ValidSettings(const Mp3EncodingSettings& settings) {
+    // Keep CBR in the supported range where LAME can retain its completion tag
+    // at both input rates without resampling or changing the requested bitrate.
+    return unsigned(settings.mode)<=unsigned(Mp3RateControl::Abr)&&settings.bitrate>=32&&settings.bitrate<=320&&
+        (settings.mode!=Mp3RateControl::Cbr||(settings.bitrate>=96&&IsMp3Bitrate(settings.bitrate)))&&
+        settings.vbr_quality<=9&&settings.encoder_quality<=9&&
+        (!settings.min_bitrate||IsMp3Bitrate(settings.min_bitrate))&&
+        (!settings.max_bitrate||IsMp3Bitrate(settings.max_bitrate))&&
+        (!settings.min_bitrate||!settings.max_bitrate||settings.min_bitrate<=settings.max_bitrate)&&
+        settings.lowpass_hz<=22050&&settings.highpass_hz<=22050&&
+        (!settings.lowpass_hz||!settings.highpass_hz||settings.highpass_hz<settings.lowpass_hz);
+}
 }
 
+Mp3EncodingSettings Mp3SettingsFor(Mp3Conversion mode,const Mp3EncodingSettings& settings) noexcept {
+    if(mode==Mp3Conversion::Custom)return settings;
+    Mp3EncodingSettings profile;profile.encoder_quality=settings.encoder_quality;
+    if(mode==Mp3Conversion::Cbr256||mode==Mp3Conversion::Cbr320) {
+        profile.mode=Mp3RateControl::Cbr;profile.bitrate=mode==Mp3Conversion::Cbr256?256:320;
+    }
+    return profile;
+}
 bool InitializeMp3Encoder(HMODULE owner) noexcept {
     InitOnceExecuteOnce(&once,LoadEncoder,owner,nullptr);return Mp3EncoderAvailable();
 }
@@ -89,20 +122,27 @@ struct Mp3Encoder::State {
 };
 Mp3Encoder::Mp3Encoder()=default;
 Mp3Encoder::~Mp3Encoder()=default;
-bool Mp3Encoder::Begin(Mp3Conversion mode,unsigned rate,unsigned quality,std::string& error) {
+bool Mp3Encoder::Begin(Mp3Conversion mode,unsigned rate,const Mp3EncodingSettings& requested,std::string& error) {
     state_.reset();error.clear();
     if(!Mp3EncoderAvailable())return Error(error,"LAME DLL unavailable");
-    if(unsigned(mode)<1||unsigned(mode)>4||quality>9||(rate!=44100&&rate!=48000))
+    const auto settings=Mp3SettingsFor(mode,requested);
+    if((mode!=Mp3Conversion::V0&&mode!=Mp3Conversion::Cbr256&&mode!=Mp3Conversion::Cbr320&&mode!=Mp3Conversion::Custom)||
+       !ValidSettings(settings)||(rate!=44100&&rate!=48000))
         return Error(error,"Unsupported MP3 conversion settings");
     try {
         auto next=std::make_unique<State>();next->handle=api.init();
         if(!next->handle)return Error(error,"LAME initialization failed");
         const auto handle=next->handle;
-        const int bitrate=mode==Mp3Conversion::Abr256||mode==Mp3Conversion::Cbr256?256:320;
-        const bool abr=mode==Mp3Conversion::Abr256||mode==Mp3Conversion::Abr320;
-        // vbr_off=0 and vbr_abr=3 are public enum values in lame.h.
-        if(api.rate(handle,int(rate))<0||api.channels(handle,2)<0||api.quality(handle,int(quality))<0||
-           api.vbr(handle,abr?3:0)<0||api.bitrate(handle,bitrate)<0||api.average(handle,bitrate)<0||
+        // vbr_off=0, vbr_abr=3 and vbr_mtrh=4 are public enum values in lame.h.
+        const int vbr=settings.mode==Mp3RateControl::Vbr?4:settings.mode==Mp3RateControl::Abr?3:0;
+        if(api.rate(handle,int(rate))<0||api.output_rate(handle,int(rate))<0||api.channels(handle,2)<0||
+           api.quality(handle,int(settings.encoder_quality))<0||api.vbr(handle,vbr)<0||
+           (settings.mode==Mp3RateControl::Cbr&&api.bitrate(handle,int(settings.bitrate))<0)||
+           (settings.mode==Mp3RateControl::Abr&&api.average(handle,int(settings.bitrate))<0)||
+           api.vbr_quality(handle,float(settings.vbr_quality))<0||
+           api.minimum(handle,int(settings.min_bitrate))<0||api.maximum(handle,int(settings.max_bitrate))<0||
+           api.hard_minimum(handle,settings.min_bitrate?1:0)<0||
+           api.lowpass(handle,int(settings.lowpass_hz))<0||api.highpass(handle,int(settings.highpass_hz))<0||
            api.vbr_tag(handle,1)<0||api.replay_gain(handle,0)<0)
             return Error(error,"LAME rejected encoder settings");
         api.id3(handle,0); // Floggfy writes its existing metadata after validation.

@@ -20,10 +20,13 @@ needed.
 ## Optional MP3 conversion (experimental)
 
 Keep `libmp3lame.dll` beside `Floggfy.dll` after extracting the launcher ZIP. Select
-**MP3 Conversion** before playing a track from the beginning. The menu offers
-ABR 256/320 kbps average targets and CBR 256/320 kbps. Without the encoder,
-the conversion menu is hidden. `[MP3] Conversion=0` keeps the native format;
-`1`/`2` select ABR 256/320 and `3`/`4` select CBR 256/320.
+**MP3 Conversion → Enabled** before playing a track from the beginning.
+**Quality** offers LAME V0 (recommended) and CBR 256/320 kbps. **Output** selects
+the MP3 folder and whether to keep the original format too. Without the encoder,
+the conversion menu is hidden. `[MP3] Enabled=0` disables conversion;
+`Quality=0` selects V0, `1` selects CBR 256, `2` selects CBR 320 and `3` uses
+the custom `[Media-Encoder]` settings. That section supports V0–V9, CBR/ABR
+bitrates, bitrate limits and frequency filters; the INI explains each setting.
 
 This test build converts supported stereo FLAC/Ogg at 44.1 or 48 kHz. Interrupted
 or unverifiable conversion follows the native-format save settings. LAME's

@@ -10,6 +10,7 @@
 #include <cstring>
 #include "async_log.h"
 #include "runtime_paths.h"
+#include "directory_template.h"
 #include "srw_guard.h"
 #include "settings_file.h"
 #include "../telemetry/telemetry_options.h"
@@ -102,9 +103,96 @@ static bool ReadFilenameOptions(Settings& target,const settings_file::Snapshot& 
 static bool ReadCaptureSpeed(Settings& target,const settings_file::Snapshot& file) {
     return file.ReadChoice(settings_file::Find(file.text,L"CaptureSpeed"),target.capture_speed,-1,{-1,0,1,2,4,8,10});
 }
+static bool ValidMp3Directory(const std::wstring& directory) {
+    return directory.size()<=2047&&!ResolveDirectoryTemplate(directory,L"C:\\Music").empty();
+}
+static bool ParseUnsignedSetting(const settings_file::IniValue&,unsigned,unsigned,unsigned&);
+struct MediaEncoderOption {
+    const wchar_t* key;
+    unsigned Mp3EncodingSettings::*member;
+    unsigned initial,maximum,minimum=0;
+};
+static constexpr MediaEncoderOption media_encoder_options[]={
+    {L"Bitrate",&Mp3EncodingSettings::bitrate,192,320,32},
+    {L"VBRQuality",&Mp3EncodingSettings::vbr_quality,0,9},
+    {L"EncoderQuality",&Mp3EncodingSettings::encoder_quality,2,9},
+    {L"MinBitrate",&Mp3EncodingSettings::min_bitrate,0,320},
+    {L"MaxBitrate",&Mp3EncodingSettings::max_bitrate,0,320},
+    {L"LowpassHz",&Mp3EncodingSettings::lowpass_hz,0,22050},
+    {L"HighpassHz",&Mp3EncodingSettings::highpass_hz,0,22050},
+};
+static bool ReadMediaEncoderOptionsText(Mp3EncodingSettings& target,std::wstring_view text) {
+    target={};
+    auto read=[](const settings_file::IniValue& value,unsigned minimum,unsigned maximum,unsigned& parsed) {
+        return ParseUnsignedSetting(value,minimum,maximum,parsed)&&value.raw_value==std::to_wstring(parsed);
+    };
+    unsigned mode=0;
+    bool pending=!read(settings_file::Find(text,L"Mode",L"[Media-Encoder]"),0,2,mode);
+    target.mode=pending?Mp3RateControl::Vbr:static_cast<Mp3RateControl>(mode);
+    for(const auto& option:media_encoder_options) {
+        auto value=settings_file::Find(text,option.key,L"[Media-Encoder]");
+        if(!value.present&&option.member==&Mp3EncodingSettings::encoder_quality) {
+            value=settings_file::Find(text,L"EncoderQuality",L"[MP3]");
+            pending=true;
+        }
+        unsigned parsed=0;
+        const bool valid=read(value,option.minimum,option.maximum,parsed);
+        target.*(option.member)=valid?parsed:option.initial;
+        pending|=!valid;
+    }
+    if(target.mode==Mp3RateControl::Cbr&&(target.bitrate<96||!IsMp3Bitrate(target.bitrate))) {
+        target.bitrate=192;pending=true;
+    }
+    for(auto* bound:{&target.min_bitrate,&target.max_bitrate})
+        if(*bound&&!IsMp3Bitrate(*bound)){*bound=0;pending=true;}
+    if(target.min_bitrate&&target.max_bitrate&&target.min_bitrate>target.max_bitrate) {
+        target.min_bitrate=target.max_bitrate=0;pending=true;
+    }
+    if(target.highpass_hz&&target.lowpass_hz&&target.highpass_hz>=target.lowpass_hz) {
+        target.highpass_hz=target.lowpass_hz=0;pending=true;
+    }
+    return pending||settings_file::Find(text,L"EncoderQuality",L"[MP3]").present;
+}
+static void NormalizeMediaEncoderOptions(std::wstring& text) {
+    // Parse the current file so valid INI edits made after startup survive menu writes.
+    Mp3EncodingSettings encoder;ReadMediaEncoderOptionsText(encoder,text);
+    settings_file::Set(text,L"Mode",std::to_wstring(unsigned(encoder.mode)),L"[Media-Encoder]");
+    for(const auto& option:media_encoder_options)
+        settings_file::Set(text,option.key,std::to_wstring(encoder.*(option.member)),L"[Media-Encoder]");
+    settings_file::Erase(text,L"EncoderQuality",L"[MP3]");
+}
 static bool ReadMp3Options(Settings& target,const settings_file::Snapshot& file) {
-    bool pending=file.ReadChoice(settings_file::Find(file.text,L"Conversion",L"[MP3]"),target.mp3_conversion,0,{0,1,2,3,4});
-    pending|=file.ReadChoice(settings_file::Find(file.text,L"EncoderQuality",L"[MP3]"),target.mp3_quality,2,{0,1,2,3,4,5,6,7,8,9});
+    const auto enabled=settings_file::Find(file.text,L"Enabled",L"[MP3]");
+    const auto quality=settings_file::Find(file.text,L"Quality",L"[MP3]");
+    bool pending=false;
+    bool legacy_enabled=false;
+    if(!quality.present) {
+        // Release-candidate INIs combined enablement and ABR/CBR selection.
+        unsigned legacy=0;
+        pending|=file.ReadChoice(settings_file::Find(file.text,L"Conversion",L"[MP3]"),legacy,0,{0,1,2,3,4});
+        legacy_enabled=legacy!=0;
+        target.mp3_conversion=legacy==3?Mp3Conversion::Cbr256:legacy==4?Mp3Conversion::Cbr320:Mp3Conversion::V0;
+        pending|=file.readable;
+    } else {
+        unsigned selected=0;
+        pending|=file.ReadChoice(quality,selected,0,{0,1,2,3});
+        target.mp3_conversion=selected==1?Mp3Conversion::Cbr256:selected==2?Mp3Conversion::Cbr320:
+            selected==3?Mp3Conversion::Custom:Mp3Conversion::V0;
+    }
+    if(!enabled.present&&!quality.present)target.mp3_enabled=legacy_enabled;
+    else pending|=file.ReadChoice(enabled,target.mp3_enabled,0,{0,1});
+    pending|=file.readable&&settings_file::Find(file.text,L"Conversion",L"[MP3]").present;
+    const bool encoder_pending=ReadMediaEncoderOptionsText(target.mp3_encoder,file.text);
+    pending|=file.readable&&encoder_pending;
+    pending|=file.ReadChoice(settings_file::Find(file.text,L"KeepOriginal",L"[MP3]"),target.mp3_keep_original,0,{0,1});
+    pending|=file.ReadChoice(settings_file::Find(file.text,L"SeparateDirectory",L"[MP3]"),target.mp3_separate_directory,0,{0,1});
+    const auto directory=settings_file::Find(file.text,L"OutputDirectory",L"[MP3]");
+    const auto raw=directory.raw_value;
+    const bool quoted=directory.present&&!directory.duplicate&&raw.size()>=2&&raw.front()==L'"'&&raw.back()==L'"';
+    const auto parsed=quoted?std::wstring(raw.substr(1,raw.size()-2)):std::wstring{};
+    const bool valid=quoted&&ValidMp3Directory(parsed);
+    target.mp3_directory=valid?parsed:L"{SaveDir}\\MP3";
+    pending|=file.readable&&!valid;
     return pending;
 }
 static bool CategoriesNeedMigration(std::wstring_view text) {
@@ -354,11 +442,7 @@ static void InsertMissingRestartDefaults(std::wstring& text) {
     unsigned log_mib=0;
     if(!ParseUnsignedSetting(settings_file::Find(text,L"LogMaxMiB",L"[Debug]"),1,1024,log_mib))
         settings_file::Set(text,L"LogMaxMiB",L"5",L"[Debug]");
-    // Encoder effort is INI-only; retain valid edits made after startup.
-    const auto quality=settings_file::Find(text,L"EncoderQuality",L"[MP3]");
-    unsigned parsed_quality=0;
-    if(!ParseUnsignedSetting(quality,0,9,parsed_quality)||quality.raw_value!=std::to_wstring(parsed_quality))
-        settings_file::Set(text,L"EncoderQuality",L"2",L"[MP3]");
+    NormalizeMediaEncoderOptions(text);
     for(const auto& flag:restart_flags) {
         const auto* option=SectionFor(flag.key);const auto* section=option?option->section:L"[To Disk]";
         if(!settings_file::Find(text,flag.key,section).present)
@@ -400,7 +484,14 @@ static DWORD WINAPI PersistSettings(LPVOID) {
                     settings_file::Set(text,option.key,snapshot.*(option.member)?L"1":L"0",L"[Fallbacks]");
                 settings_file::Set(text,L"WindowsPlaybackFallback",snapshot.windows_playback_fallback?L"1":L"0",L"[Fallbacks]");
                 settings_file::Set(text,L"CaptureSpeed",std::to_wstring(snapshot.capture_speed));
-                settings_file::Set(text,L"Conversion",std::to_wstring(unsigned(snapshot.mp3_conversion)),L"[MP3]");
+                const unsigned mp3_quality=snapshot.mp3_conversion==Mp3Conversion::Cbr256?1:snapshot.mp3_conversion==Mp3Conversion::Cbr320?2:
+                    snapshot.mp3_conversion==Mp3Conversion::Custom?3:0;
+                settings_file::Set(text,L"Quality",std::to_wstring(mp3_quality),L"[MP3]");
+                settings_file::Erase(text,L"Conversion",L"[MP3]");
+                settings_file::Set(text,L"Enabled",snapshot.mp3_enabled?L"1":L"0",L"[MP3]");
+                settings_file::Set(text,L"KeepOriginal",snapshot.mp3_keep_original?L"1":L"0",L"[MP3]");
+                settings_file::Set(text,L"SeparateDirectory",snapshot.mp3_separate_directory?L"1":L"0",L"[MP3]");
+                settings_file::Set(text,L"OutputDirectory",L"\""+snapshot.mp3_directory+L"\"",L"[MP3]");
                 flag(L"UpdateExistingMetadata",snapshot.update_existing_metadata);
                 flag(L"AutoSkipDownloaded",snapshot.auto_skip_downloaded);
                 settings_file::Set(text,L"NeverPause",std::to_wstring(snapshot.never_pause));
@@ -513,7 +604,7 @@ void InitSettings(HMODULE proxy) {
     settings.music_folder=IsMusic(settings.root);
     downloads_enabled=settings.downloads; ogg_enabled=settings.ogg; flac_enabled=settings.flac; aac_enabled=settings.aac;
     capture_speed_value=LONG(settings.capture_speed);
-    InterlockedExchange(&mp3_conversion_value,LONG(settings.mp3_conversion));
+    InterlockedExchange(&mp3_conversion_value,LONG(settings.mp3_enabled?settings.mp3_conversion:Mp3Conversion::Off));
     log_level_value=LONG(settings.log_level);networking_enabled=settings.debug_networking;connect_logging_enabled=settings.debug_connect;hook_diagnostics_enabled=settings.debug_hook_diagnostics;
     InterlockedExchange(&log_max_mib_value,LONG(settings.log_max_mib));
     StartLogger();
@@ -625,16 +716,46 @@ bool SetDownloads(bool v) { return Set(v,settings.downloads,&downloads_enabled);
 bool SetOgg(bool v) { return Set(v,settings.ogg,&ogg_enabled); }
 bool SetAAC(bool v) { return Set(v,settings.aac,&aac_enabled); }
 bool SetFlac(bool v) { return Set(v,settings.flac,&flac_enabled); }
+static void Mp3SettingsChanged() {
+    ++settings.artifact_revision;
+    ++settings.capture_epoch;
+    InterlockedExchange(&capture_epoch,LONG(settings.capture_epoch));
+    InterlockedExchange(&mp3_conversion_value,LONG(settings.mp3_enabled?settings.mp3_conversion:Mp3Conversion::Off));
+}
+bool SetMp3Enabled(bool enabled) {
+    return ChangeSettings([&] {
+        if(settings.mp3_enabled!=enabled){settings.mp3_enabled=enabled;Mp3SettingsChanged();}
+        return true;
+    });
+}
 bool SetMp3Conversion(Mp3Conversion mode) {
-    if(unsigned(mode)>unsigned(Mp3Conversion::Cbr320))return false;
+    if(mode!=Mp3Conversion::Off&&mode!=Mp3Conversion::V0&&mode!=Mp3Conversion::Cbr256&&mode!=Mp3Conversion::Cbr320&&mode!=Mp3Conversion::Custom)return false;
+    if(mode==Mp3Conversion::Off)return SetMp3Enabled(false);
     return ChangeSettings([&] {
         if(settings.mp3_conversion!=mode) {
             settings.mp3_conversion=mode;
-            ++settings.artifact_revision;
-            InterlockedExchange(&mp3_conversion_value,LONG(mode));
-            ++settings.capture_epoch;
-            InterlockedExchange(&capture_epoch,LONG(settings.capture_epoch));
+            Mp3SettingsChanged();
         }
+        return true;
+    });
+}
+bool SetMp3KeepOriginal(bool enabled) {
+    return ChangeSettings([&] {
+        if(settings.mp3_keep_original!=enabled){settings.mp3_keep_original=enabled;Mp3SettingsChanged();}
+        return true;
+    });
+}
+bool SetMp3SeparateDirectory(bool enabled) {
+    return ChangeSettings([&] {
+        if(settings.mp3_separate_directory!=enabled){settings.mp3_separate_directory=enabled;Mp3SettingsChanged();}
+        return true;
+    });
+}
+bool SetMp3Directory(const std::wstring& directory) {
+    if(!ValidMp3Directory(directory))return false;
+    auto next_directory=directory;
+    return ChangeSettings([&] {
+        if(settings.mp3_directory!=next_directory){settings.mp3_directory.swap(next_directory);Mp3SettingsChanged();}
         return true;
     });
 }
@@ -689,32 +810,38 @@ bool SetSaveLocation(const std::wstring& root) {
         return true;
     });
 }
-static DWORD WINAPI Picker(LPVOID argument) {
-    HWND owner=static_cast<HWND>(argument);
+static void PickDirectory(HWND owner,bool mp3) {
     HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
-    if(FAILED(hr)) return 0;
+    if(FAILED(hr))return;
     IFileOpenDialog* dialog=nullptr;
     hr=CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_IFileOpenDialog,reinterpret_cast<void**>(&dialog));
     if(SUCCEEDED(hr)) {
         DWORD flags=0; dialog->GetOptions(&flags); dialog->SetOptions(flags|FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST);
-        dialog->SetTitle(L"To Disk — Save Location");
+        dialog->SetTitle(mp3?L"To Disk — MP3 Output Folder":L"To Disk — Save Location");
         auto current=GetSettings(); IShellItem* initial=nullptr;
-        if(SUCCEEDED(SHCreateItemFromParsingName(current.root.c_str(),nullptr,IID_IShellItem,reinterpret_cast<void**>(&initial)))) {
+        const auto initial_path=mp3?ResolveDirectoryTemplate(current.mp3_directory,current.root).native():current.root;
+        if(SUCCEEDED(SHCreateItemFromParsingName(initial_path.c_str(),nullptr,IID_IShellItem,reinterpret_cast<void**>(&initial)))) {
             dialog->SetFolder(initial); initial->Release();
         }
         if(SUCCEEDED(dialog->Show(owner))) {
             IShellItem* item=nullptr; PWSTR path=nullptr;
             if(SUCCEEDED(dialog->GetResult(&item))) {
                 if(SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,&path))) {
-                    if(!SetSaveLocation(path)) MessageBoxW(owner,L"The save location could not be saved.",L"To Disk",MB_OK|MB_ICONERROR);
+                    const bool ok=mp3?SetMp3Directory(path):SetSaveLocation(path);
+                    if(!ok)MessageBoxW(owner,mp3?L"The MP3 output folder could not be saved.":L"The save location could not be saved.",L"To Disk",MB_OK|MB_ICONERROR);
                     CoTaskMemFree(path);
                 } item->Release();
             }
         } dialog->Release();
     }
-    CoUninitialize(); return 0;
+    CoUninitialize();
 }
+static DWORD WINAPI Picker(LPVOID owner) {PickDirectory(static_cast<HWND>(owner),false);return 0;}
+static DWORD WINAPI Mp3Picker(LPVOID owner) {PickDirectory(static_cast<HWND>(owner),true);return 0;}
 void PickSaveLocation(HWND owner) {
     HANDLE thread=CreateThread(nullptr,0,Picker,owner,0,nullptr); if(thread) CloseHandle(thread);
+}
+void PickMp3Directory(HWND owner) {
+    HANDLE thread=CreateThread(nullptr,0,Mp3Picker,owner,0,nullptr);if(thread)CloseHandle(thread);
 }
 }

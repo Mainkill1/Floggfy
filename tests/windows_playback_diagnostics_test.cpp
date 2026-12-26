@@ -3,6 +3,7 @@
 #include "../native/tooling/async_log.h"
 #include "../native/media/client_playback.h"
 #include "../native/tooling/retry_schedule.h"
+#include "../native/ui/marked_catalog.h"
 #include <atomic>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -32,13 +33,18 @@ public:
     std::optional<uint64_t> NextDeadline() const{return schedule_.NextDeadline();}
 };
 }
-namespace history {void CaptureLogEvent(LogKind,const char*,const std::string&);}
+namespace history {
+void CaptureLogEvent(LogKind,const char*,const std::string&);
+void CaptureMarkedFile(const std::wstring&,const std::wstring&,const Catalog* saved_track=nullptr);
+}
 void ReleaseAuditTestPhase();
 #define FLOGGFY_RELEASE_AUDIT_TEST
 #define LogEvent CaptureLogEvent
 #define RetrySchedule FaultableRetrySchedule
 #define GetTickCount64 FixtureGetTickCount64
+#define QueueMarkedFile CaptureMarkedFile
 #include "../native/media/audio_history.cpp"
+#undef QueueMarkedFile
 #undef GetTickCount64
 #undef RetrySchedule
 #undef LogEvent
@@ -55,6 +61,9 @@ void ReleaseAuditTestPhase();
 
 namespace {
 std::vector<std::string> diagnostic_lines;
+struct MarkedNotice {std::wstring root,path;std::string uri;};
+std::vector<MarkedNotice> publication_notices;
+bool capture_publication_notices=false,fail_mp3_acknowledgement=false,fail_native_acknowledgement=false;
 unsigned failure_events=0;
 bool Contains(const char* text) {
     return std::any_of(diagnostic_lines.begin(),diagnostic_lines.end(),[text](const auto& line){return line.find(text)!=std::string::npos;});
@@ -927,14 +936,14 @@ void HookBoundaries() {
     unsupported->lossless=true;unsupported->flac.rate=96000;unsupported->flac.channels=2;
     unsupported->capture_context=owner;unsupported->capture_epoch=epoch;
     unsupported->pcm_generation=fresh_generation;unsupported->pcm_begin_sequence=1;
-    unsupported->pcm_mode=Mp3Conversion::Abr256;
+    unsupported->pcm_mode=Mp3Conversion::V0;
     auto* unsupported_capture=unsupported.get();pcm_buffers.active.emplace(owner,std::move(unsupported));
     slot={};slot.kind=AudioEventKind::DecodedPcm;slot.context=owner;slot.epoch=epoch;
     slot.input_generation=fresh_generation;slot.sequence=10;slot.requested=9;slot.length=2*sizeof(float);slot.format=1;
     ProcessDecodedPcm(slot,pcm_buffers);
     assert(unsupported_capture->pcm_rejected&&unsupported_capture->lossless&&!unsupported_capture->mp3&&
            !unsupported_capture->pcm_encoder);
-    Capture converted;converted.pcm_mode=Mp3Conversion::Abr256;converted.pcm_native_flac=true;
+    Capture converted;converted.pcm_mode=Mp3Conversion::V0;converted.pcm_native_flac=true;
     converted.transcoded=converted.mp3=true;converted.publication_source={1,2,3};
     RejectPcmConversion(converted,"fixture-control");
     assert(converted.pcm_rejected&&!converted.transcoded&&!converted.mp3&&converted.lossless&&converted.publication_source.empty());
@@ -2654,13 +2663,42 @@ public:
 };
 void RealPcmConversionPublication() {
     assert(InitializeMp3Encoder(GetModuleHandleW(nullptr))&&"put the optional LAME DLL beside this fixture executable");
-    const auto previous_mode=InterlockedExchange(&history::mp3_conversion_value,LONG(Mp3Conversion::Cbr256));
+    const auto previous_mode=InterlockedExchange(&history::mp3_conversion_value,LONG(Mp3Conversion::V0));
     const auto previous_limit=memory_limit;
-    for(const bool flac:{true,false}) {
+    for(const bool flac:{true,false})for(const bool keep_original:{false,true})for(const unsigned location:{0u,1u,2u})
+    for(const unsigned scenario:{0u,1u,2u,3u,4u})for(const unsigned tuning:{0u,1u,2u,3u}) {
+        const bool queue_fallback=scenario==1;
+        if(scenario&&(!flac||!keep_original||location!=(scenario>=3?1u:0u)))continue;
+        if(tuning&&(scenario||!flac||!keep_original||location!=1))continue;
         SaveWorkerFixture fixture(32);memory_limit=32*fixture.MiB;
-        history::settings.mp3_conversion=Mp3Conversion::Cbr256;
-        history::settings.mp3_quality=2;history::settings.metadata=true;
-        history::settings.ogg=true;history::settings.podcasts=false; // Converted music is independent of podcast permission.
+        history::settings.mp3_enabled=true;
+        const auto mode=tuning?Mp3Conversion::Custom:Mp3Conversion::V0;
+        history::settings.mp3_conversion=mode;
+        InterlockedExchange(&history::mp3_conversion_value,LONG(mode));
+        history::settings.mp3_keep_original=keep_original;
+        history::settings.mp3_separate_directory=location!=0;
+        const auto external=fixture.root.wstring()+L"-external";
+        history::settings.mp3_directory=location==2?external:L"{SaveDir}\\MP3";
+        history::settings.mp3_encoder={};history::settings.metadata=true;
+        if(tuning==1)history::settings.mp3_encoder.vbr_quality=5;
+        if(tuning==2) {
+            history::settings.mp3_encoder.mode=Mp3RateControl::Cbr;
+            history::settings.mp3_encoder.bitrate=96;
+        }
+        if(tuning==3) {
+            history::settings.mp3_encoder.mode=Mp3RateControl::Abr;
+            history::settings.mp3_encoder.bitrate=160;
+        }
+        const auto encoding=Mp3SettingsFor(mode,history::settings.mp3_encoder);
+        assert(ConversionStillEnabled(mode,GetSettings(),encoding));
+        auto changed_encoding=GetSettings();++changed_encoding.mp3_encoder.encoder_quality;
+        assert(!ConversionStillEnabled(mode,changed_encoding,encoding)&&
+            "publication must retain the encoder settings captured at stream start");
+        // Explicit original preservation is authorized even when native-only
+        // downloads are disabled. The same policy still permits MP3-only saves.
+        history::settings.ogg=history::settings.flac=location!=2;
+        history::settings.podcasts=false; // Converted music is independent of podcast permission.
+        publication_notices.clear();capture_publication_notices=true;
         ResetDecoderInputs();head=tail=count=0;
         queue=new Slot[capacity];event=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(event);
         const uintptr_t owner=0x9900;const auto generation=DecoderInputGeneration(owner,0);
@@ -2674,19 +2712,132 @@ void RealPcmConversionPublication() {
                buffers.ready[0]->pcm_encoder->Frames()==frames&&
                CachedFinalValidation(*buffers.ready[0])==FinalCaptureValidation::Valid);
         auto media=RecordingMedia(flac?"converted-flac":"converted-ogg",double(frames)/44100);
+        media.track=3;
         Media current;const auto metadata=ObserveRecordingMetadata(media,buffers,current,101);
         auto& recording=*buffers.ready[0];recording.association=buffers.history.Find(metadata)->metadata;
+        assert(recording.pcm_mode==mode&&recording.pcm_settings==encoding);
         recording.exact_identity=true;
         assert(recording.pcm_confirmed_generation==metadata);
         {
             CaptureBudgetScope budget(buffers);
+            if(queue_fallback) {
+                SaveJob first,second;assert(saves.Push(std::move(first))&&saves.Push(std::move(second)));
+                assert(!QueueRecording(buffers.ready[0],0,false)&&buffers.ready[0]->transcoded&&
+                    buffers.ready[0]->original_publication&&buffers.ready[0]->data.size()==source.size());
+                RejectPcmConversion(*buffers.ready[0],"fixture-queue-full-reconciliation");
+                assert(!buffers.ready[0]->transcoded&&!buffers.ready[0]->original_publication&&
+                    buffers.ready[0]->lossless&&ValidateFinalCapture(*buffers.ready[0])==FinalCaptureValidation::Valid);
+                SaveJob filler;assert(saves.Pop(filler)&&saves.Pop(filler));
+                assert(!std::filesystem::exists(fixture.root)&&"queue-full conversion/fallback cannot publish a partial file");
+            }
             assert(QueueRecording(buffers.ready[0],0,false));buffers.ready.clear();
         }
-        SaveJob job;assert(saves.Pop(job)&&job.capture->transcoded&&job.capture->mp3&&
+        SaveJob job;assert(saves.Pop(job));
+        auto cleanup=[&] {
+            if(job.capture) {
+                const auto charged=job.capture->publication_reserved?job.capture->publication_reserved:job.reserved;
+                job.capture.reset();publishing_reserved.fetch_sub(charged);
+            }
+            ReleaseCaptureBuffers(buffers);ResetDecoderInputs();
+            CloseHandle(event);event=nullptr;delete[] queue;queue=nullptr;
+            capture_publication_notices=false;std::filesystem::remove_all(external);
+        };
+        if(queue_fallback) {
+            assert(!job.capture->transcoded&&job.capture->lossless&&PublishOutputs(*job.capture,job.heard,0)==Publication::Saved);
+            assert(std::filesystem::exists(OutputPath(fixture.root.wstring(),CatalogFor(media),L".flac",false))&&
+                !std::filesystem::exists(OutputPath(fixture.root.wstring(),CatalogFor(media),L".mp3",false)));
+            cleanup();continue;
+        }
+        assert(job.capture->transcoded&&job.capture->mp3&&
             job.capture->data.size()==source.size()&&job.capture->pcm_source_samples==frames);
         const auto expected_samples=job.capture->mp3_info.samples;
-        assert(Publish(*job.capture,job.heard,0)==Publication::Saved);
-        const auto path=OutputPath(fixture.root.wstring(),CatalogFor(media),L".mp3",false);
+        const auto native_path=OutputPath(fixture.root.wstring(),CatalogFor(media),flac?L".flac":L".ogg",false);
+        const auto path=OutputPath(ResolveMp3OutputRoot(GetSettings()),CatalogFor(media),L".mp3",false);
+        auto worker_finish=[&] {
+            assert(saves.Push(std::move(job)));fixture.Start();
+            assert(fixture.WaitFor([]{return !publishing_reserved;}));fixture.Stop();
+        };
+        if(scenario==2) {
+            const auto saved=recording_counters.saved.load();
+            history::settings.max_buffered_mib=8;
+            worker_finish();
+            assert(recording_counters.saved.load()==saved&&Contains("unsaved recording released")&&
+                !std::filesystem::exists(native_path)&&!std::filesystem::exists(path)&&
+                "a permanently rejected required original must stop MP3 publication");
+            cleanup();continue;
+        }
+        auto expect_saved=[&] {
+            const auto result=PublishOutputs(*job.capture,job.heard,0);
+            if(result!=Publication::Saved) {
+                std::fprintf(stderr,"dual-output result=%u flac=%d keep=%d location=%u native_failed=%d detail=%s\n",
+                    unsigned(result),flac,keep_original,location,job.capture->failed_output_native,
+                    job.capture->FailedPublication().publication_error.c_str());
+                for(const auto& detail:diagnostic_lines)std::fprintf(stderr,"%s\n",detail.c_str());
+            }
+            assert(result==Publication::Saved);
+        };
+        const bool retry_mp3=keep_original&&location==1;
+        const bool recover_mp3=keep_original&&location==2;
+        if(retry_mp3) {
+            std::filesystem::create_directories(fixture.root);
+            std::ofstream blocker{fixture.root/L"MP3",std::ios::binary};assert(blocker);blocker<<"blocked";blocker.close();
+            assert(PublishOutputs(*job.capture,job.heard,0)==Publication::RetryIO);
+            assert(job.capture->original_publication->publication_result==Publication::Saved&&
+                   job.capture->failed_output_native==false&&!job.capture->publication_committed);
+            assert(std::filesystem::exists(native_path)&&!std::filesystem::exists(path));
+            const auto native_written=std::filesystem::last_write_time(native_path);
+            std::filesystem::remove(fixture.root/L"MP3");
+            if(scenario==3||scenario==4) {
+                const auto saved=recording_counters.saved.load();
+                if(scenario==3)history::settings.max_buffered_mib=8;
+                worker_finish();
+                assert(std::filesystem::exists(native_path)&&
+                    std::filesystem::last_write_time(native_path)==native_written&&
+                    std::filesystem::exists(path)==(scenario==4));
+                assert(recording_counters.saved.load()==saved+(scenario==4?1u:0u)&&
+                    publication_notices.size()==(scenario==4?2u:1u)&&
+                    "two outputs count once; MP3 memory rejection must retain the completed original");
+                cleanup();continue;
+            }
+            expect_saved();
+            assert(std::filesystem::last_write_time(native_path)==native_written&&
+                   "a successful native output must not be republished during MP3 retry");
+        } else if(recover_mp3) {
+            fail_mp3_acknowledgement=true;
+            bool interrupted=false;try {PublishOutputs(*job.capture,job.heard,0);}catch(const std::bad_alloc&){interrupted=true;}
+            assert(interrupted&&job.capture->publication_committed&&!job.capture->publication_acknowledged&&
+                   job.capture->original_publication->publication_result==Publication::Saved);
+            const auto previous=history::settings;
+            history::settings.root=fixture.root.wstring()+L"-changed";
+            history::settings.mp3_enabled=history::settings.mp3_keep_original=false;
+            ++history::settings.capture_epoch;
+            expect_saved();
+            assert(!std::filesystem::exists(history::settings.root));
+            history::settings=previous;
+        } else if(keep_original) {
+            fail_native_acknowledgement=true;
+            bool interrupted=false;try {PublishOutputs(*job.capture,job.heard,0);}catch(const std::bad_alloc&){interrupted=true;}
+            assert(interrupted&&job.capture->transcoded&&!job.capture->publication_committed&&
+                job.capture->original_publication->publication_committed&&job.capture->failed_output_native);
+            expect_saved();
+        } else expect_saved();
+        assert(std::filesystem::exists(native_path)==keep_original);
+        assert(CachedFinalValidation(*job.capture)==FinalCaptureValidation::Valid&&
+               "native flattening must preserve independent validation of converted audio");
+        assert(job.capture->original_publication&&publication_notices.size()==(keep_original?2u:1u));
+        for(const auto& notice:publication_notices) {
+            assert(notice.uri==media.spotify_uri);
+            assert(notice.root==fixture.root.wstring()||recover_mp3);
+            assert(notice.path==path||notice.path==native_path);
+        }
+        if(keep_original) {
+            RecordingFile native;assert(ReadRecording(native_path,native)&&native.complete&&native.owned&&
+                native.quality.codec==(flac?Codec::Flac:Codec::Vorbis));
+            assert(std::find(native.tags.fields.begin(),native.tags.fields.end(),
+                std::make_pair(std::string("HISTORY_TRANSCODED"),std::string("0")))!=native.tags.fields.end());
+        }
+        std::vector<RecentDownload> recent;assert(ReadRecentDownloads(recent));
+        assert(std::count_if(recent.begin(),recent.end(),[&](const auto& saved){return saved.path==path;})==1);
         RecordingFile published;
         assert(ReadRecording(path,published)&&published.owned&&published.complete&&published.quality.codec==Codec::Mp3);
         const auto field=[&](const char* name,const std::string& value) {
@@ -2697,34 +2848,48 @@ void RealPcmConversionPublication() {
                field("HISTORY_CAPTURE","LAME encoded PCM")&&field("HISTORY_TRANSCODED","1")&&
                field("HISTORY_SAMPLES",std::to_string(expected_samples))&&
                field("HISTORY_PCM_INPUT_SAMPLES",std::to_string(frames))&&
-               field("HISTORY_MP3_CONVERSION",std::to_string(unsigned(Mp3Conversion::Cbr256)))&&
-               field("HISTORY_MP3_ENCODER_QUALITY","2"));
+               field("HISTORY_MP3_CONVERSION",std::to_string(unsigned(mode)))&&
+               field("HISTORY_MP3_ENCODER_QUALITY","2")&&
+               field("HISTORY_MP3_RATE_CONTROL",std::to_string(unsigned(encoding.mode)))&&
+               field("HISTORY_MP3_VBR_QUALITY",std::to_string(encoding.vbr_quality))&&
+               field("HISTORY_MP3_TARGET_BITRATE",std::to_string(encoding.bitrate)));
+        if(!keep_original&&location==1) {
+            auto output_settings=GetSettings();
+            output_settings.root=ResolveMp3OutputRoot(output_settings);output_settings.music_folder=false;
+            history::settings.convert_numbered_filenames=output_settings.convert_numbered_filenames=true;
+            const auto catalog=CatalogFor(media);
+            const auto numbered=OutputPath(output_settings.root,catalog,L".mp3",false,true);
+            assert(MoveFileW(path.c_str(),numbered.c_str()));
+            auto resolved=ResolveRecordingDestination(path,catalog,false);
+            assert(ConvertResolvedFilename(resolved,catalog,output_settings,L".mp3")==FilenameConversion::Renamed);
+            assert(resolved.path==path&&publication_notices.back().root==fixture.root.wstring()&&
+                publication_notices.back().path==path&&"separate MP3 filename conversion must notify the main library");
+        }
         // MP3's existing edit policy supports saved-date backfill. Exercise
         // that path without widening its intentionally conservative ID3 edits.
-        auto undated=published.tags;
-        undated.fields.erase(std::remove_if(undated.fields.begin(),undated.fields.end(),
-            [](const auto& value){return value.first=="HISTORY_SAVED_UTC";}),undated.fields.end());
-        std::vector<uint8_t> legacy;std::string error;
-        assert(MakeOwnedMp3(job.capture->publication_source.data(),job.capture->publication_source.size(),undated,legacy,error));
-        {
-            std::ofstream target{std::filesystem::path(path),std::ios::binary|std::ios::trunc};assert(target);
-            target.write(reinterpret_cast<const char*>(legacy.data()),std::streamsize(legacy.size()));assert(target);
+        if(!keep_original&&!location) {
+            auto undated=published.tags;
+            undated.fields.erase(std::remove_if(undated.fields.begin(),undated.fields.end(),
+                [](const auto& value){return value.first=="HISTORY_SAVED_UTC";}),undated.fields.end());
+            std::vector<uint8_t> legacy;std::string error;
+            assert(MakeOwnedMp3(job.capture->publication_source.data(),job.capture->publication_source.size(),undated,legacy,error));
+            {
+                std::ofstream target{std::filesystem::path(path),std::ios::binary|std::ios::trunc};assert(target);
+                target.write(reinterpret_cast<const char*>(legacy.data()),std::streamsize(legacy.size()));assert(target);
+            }
+            FilenameCheck update;update.catalog=CatalogFor(media);update.settings=GetSettings();
+            update.tags=undated;
+            update.serial=filename_check_serial.load(std::memory_order_acquire);
+            ProcessFilenameCheck(update);
+            assert(ReadRecording(path,published)&&published.owned&&published.complete&&
+                   std::any_of(published.tags.fields.begin(),published.tags.fields.end(),[](const auto& value) {
+                       return value.first=="HISTORY_SAVED_UTC"&&!value.second.empty();
+                   })&&"podcasts disabled must not block converted music saved-date backfill");
         }
-        FilenameCheck update;update.catalog=CatalogFor(media);update.settings=GetSettings();
-        update.tags=undated;
-        update.serial=filename_check_serial.load(std::memory_order_acquire);
-        ProcessFilenameCheck(update);
-        assert(ReadRecording(path,published)&&published.owned&&published.complete&&
-               std::any_of(published.tags.fields.begin(),published.tags.fields.end(),[](const auto& value) {
-                   return value.first=="HISTORY_SAVED_UTC"&&!value.second.empty();
-               })&&"podcasts disabled must not block converted music saved-date backfill");
-        const auto charged=job.capture->publication_reserved?job.capture->publication_reserved:job.reserved;
-        job.capture.reset();publishing_reserved.fetch_sub(charged);
-        ReleaseCaptureBuffers(buffers);ResetDecoderInputs();
-        CloseHandle(event);event=nullptr;delete[] queue;queue=nullptr;
+        cleanup();
     }
     memory_limit=previous_limit;InterlockedExchange(&history::mp3_conversion_value,previous_mode);
-    std::puts("PASS: real LAME converts synthetic FLAC/Ogg silence through capture, matched metadata, owned MP3 validation and atomic publication");
+    std::puts("PASS: real LAME publishes original/MP3 outputs across shared, nested and external roots with independent retry and commit recovery");
 }
 void AssertSavedFlac(const std::filesystem::path& path,bool tagged) {
     RecordingFile saved;
@@ -2939,6 +3104,15 @@ void ReleaseAuditTestPhase() {
     assert(worker&&WaitForSingleObject(worker,5000)==WAIT_OBJECT_0);CloseHandle(worker);
 }
 namespace history {
+void CaptureMarkedFile(const std::wstring& root,const std::wstring& path,const Catalog* track) {
+    if(!capture_publication_notices)return;
+    const bool mp3=std::filesystem::path(path).extension()==L".mp3";
+    if((mp3&&fail_mp3_acknowledgement)||(!mp3&&fail_native_acknowledgement)) {
+        (mp3?fail_mp3_acknowledgement:fail_native_acknowledgement)=false;
+        throw std::bad_alloc();
+    }
+    publication_notices.push_back({root,path,track?track->spotify_uri:std::string{}});
+}
 std::uint64_t MetadataRevision(){return 0;}
 void CaptureLogEvent(LogKind kind,const char* event,const std::string& message){
     if(!LoggingEnabled()||(kind==LogKind::Activity&&LogLevel()<2)||

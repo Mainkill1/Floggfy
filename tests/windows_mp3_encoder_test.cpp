@@ -8,17 +8,20 @@
 #include <limits>
 #include <vector>
 using namespace history;
-static std::vector<unsigned char> Encode(Mp3Conversion mode,unsigned rate,size_t chunk) {
-    constexpr size_t frames=48000;
+static std::vector<unsigned char> Encode(Mp3Conversion mode,unsigned rate,size_t chunk,const Mp3EncodingSettings& requested={}) {
+    constexpr size_t frames=96000;
     std::vector<float> pcm(frames*2);
     uint32_t seed=8123;
     for(size_t i=0;i<frames;++i) {
         seed=seed*1664525+1013904223;
-        pcm[i*2]=float(int(seed>>8)-8388608)/16777216.f;
+        // Alternate low and high complexity so V0 must adapt actual audio frames.
+        pcm[i*2]=i>=frames/3&&i<frames*2/3?
+            float(int(seed>>8)-8388608)/16777216.f:float(std::sin(i*0.037)*0.25);
         pcm[i*2+1]=float(std::sin(i*0.017)*0.2);
     }
     Mp3Encoder encoder;std::string error;
-    assert(encoder.Begin(mode,rate,2,error));
+    const auto settings=Mp3SettingsFor(mode,requested);
+    assert(encoder.Begin(mode,rate,requested,error));
     for(size_t at=0;at<frames;) {
         const auto take=std::min(chunk,frames-at);
         assert(encoder.Push(pcm.data()+at*2,take*2,16*1024*1024,error));at+=take;
@@ -26,17 +29,106 @@ static std::vector<unsigned char> Encode(Mp3Conversion mode,unsigned rate,size_t
     assert(encoder.Frames()==frames);
     std::vector<unsigned char> output;
     assert(!encoder.Finish(frames+1,output,error)&&output.empty());
-    assert(encoder.Finish(frames,output,error));
+    if(!encoder.Finish(frames,output,error)) {
+        std::fprintf(stderr,"Finish profile=%u rate=%u control=%u bitrate=%u V%u: %s\n",
+            unsigned(mode),rate,unsigned(settings.mode),settings.bitrate,settings.vbr_quality,error.c_str());
+        assert(false);
+    }
     Mp3Info info;assert(InspectMp3Source(output.data(),output.size(),info,error)&&info.DeclaredComplete());
     assert(info.rate==rate&&info.channels==2);
-    const auto expected=mode==Mp3Conversion::Cbr256?13u:14u;
-    if(mode==Mp3Conversion::Cbr256||mode==Mp3Conversion::Cbr320)
-        for(size_t at=0;at<output.size();) {
-            const Mp3FrameHeader header{(uint32_t(output[at])<<24)|(uint32_t(output[at+1])<<16)|
-                (uint32_t(output[at+2])<<8)|output[at+3]};
-            assert(!header.Error()&&header.BitrateIndex()==expected);at+=header.FrameBytes();
+    // The MPEG-1 stereo Xing/Info tag carries the exact input sample count.
+    const size_t xing=info.audio_offset+4+32;
+    assert(xing+8<=output.size());
+    const bool cbr=settings.mode==Mp3RateControl::Cbr;
+    assert(!std::memcmp(output.data()+xing,cbr?"Info":"Xing",4));
+    const auto flags=(unsigned(output[xing+4])<<24)|(unsigned(output[xing+5])<<16)|
+        (unsigned(output[xing+6])<<8)|output[xing+7];
+    const size_t lame=xing+8+((flags&1)?4:0)+((flags&2)?4:0)+((flags&4)?100:0)+((flags&8)?4:0);
+    assert(lame+24<=output.size()&&!std::memcmp(output.data()+lame,"LAME",4));
+    assert((output[lame+9]&15)==(cbr?1:settings.mode==Mp3RateControl::Vbr?4:2));
+    const unsigned delay=(unsigned(output[lame+21])<<4)|(output[lame+22]>>4);
+    const unsigned padding=((unsigned(output[lame+22])&15)<<8)|output[lame+23];
+    assert(info.samples==frames+1152+delay+padding);
+    constexpr unsigned bitrates[]={0,32,40,48,56,64,80,96,112,128,160,192,224,256,320};
+    unsigned bitrate_mask=0,frame_count=0;
+    for(size_t at=info.audio_offset,end=at+info.audio_size;at<end;) {
+        assert(end-at>=4);
+        const Mp3FrameHeader header{(uint32_t(output[at])<<24)|(uint32_t(output[at+1])<<16)|
+            (uint32_t(output[at+2])<<8)|output[at+3]};
+        assert(!header.Error()&&header.FrameBytes()<=end-at);
+        const auto bitrate=bitrates[header.BitrateIndex()];
+        if(cbr)assert(bitrate==settings.bitrate);
+        if(frame_count++) {
+            bitrate_mask|=1u<<header.BitrateIndex(); // Exclude the completion tag frame.
+            if(!cbr) {
+                assert(!settings.min_bitrate||bitrate>=settings.min_bitrate);
+                assert(!settings.max_bitrate||bitrate<=settings.max_bitrate);
+            }
         }
+        at+=header.FrameBytes();
+    }
+    assert(frame_count==info.frames);
+    if(!cbr&&(!settings.min_bitrate||settings.min_bitrate!=settings.max_bitrate))
+        assert(bitrate_mask&&(bitrate_mask&(bitrate_mask-1)));
     return output;
+}
+static void CustomSettings() {
+    Mp3EncodingSettings settings;
+    settings.mode=Mp3RateControl::Cbr;
+    for(unsigned bitrate:{96u,128u,192u,320u})for(unsigned rate:{44100u,48000u}) {
+        settings.bitrate=bitrate;
+        const auto streamed=Encode(Mp3Conversion::Custom,rate,137,settings);
+        assert(streamed==Encode(Mp3Conversion::Custom,rate,96000,settings));
+    }
+    settings.mode=Mp3RateControl::Vbr;
+    for(unsigned quality:{0u,1u,2u,3u,4u,5u,9u})for(unsigned rate:{44100u,48000u}) {
+        settings.vbr_quality=quality;
+        Encode(Mp3Conversion::Custom,rate,137,settings);
+    }
+    settings.mode=Mp3RateControl::Abr;
+    for(unsigned bitrate:{32u,128u,145u,192u})for(unsigned rate:{44100u,48000u}) {
+        settings.bitrate=bitrate;
+        Encode(Mp3Conversion::Custom,rate,137,settings);
+    }
+    settings.mode=Mp3RateControl::Vbr;settings.vbr_quality=3;
+    settings.min_bitrate=96;settings.max_bitrate=192;settings.lowpass_hz=16000;settings.highpass_hz=600;
+    const auto filtered=Encode(Mp3Conversion::Custom,48000,137,settings);
+    assert(filtered==Encode(Mp3Conversion::Custom,48000,96000,settings));
+    settings.mode=Mp3RateControl::Abr;
+    Encode(Mp3Conversion::Custom,44100,137,settings);
+    // Every built-in profile discards custom controls except encoder effort.
+    for(auto mode:{Mp3Conversion::V0,Mp3Conversion::Cbr256,Mp3Conversion::Cbr320}) {
+        assert(Encode(mode,48000,137,settings)==Encode(mode,48000,137));
+    }
+    assert(Mp3SettingsFor(Mp3Conversion::Custom,settings)==settings);
+    for(auto mode:{Mp3Conversion::V0,Mp3Conversion::Cbr256,Mp3Conversion::Cbr320}) {
+        const auto profile=Mp3SettingsFor(mode,settings);
+        assert(profile.encoder_quality==settings.encoder_quality&&!profile.min_bitrate&&!profile.max_bitrate&&
+               !profile.lowpass_hz&&!profile.highpass_hz&&profile.vbr_quality==0);
+    }
+    Mp3Encoder encoder;std::string error;
+    auto invalid=[&](Mp3EncodingSettings value) {
+        assert(!encoder.Begin(Mp3Conversion::Custom,48000,value,error)&&!error.empty()&&!encoder.Capacity());
+    };
+    settings={};settings.mode=Mp3RateControl(3);invalid(settings);
+    settings={};settings.bitrate=31;invalid(settings);
+    settings.bitrate=321;invalid(settings);
+    settings={};settings.mode=Mp3RateControl::Cbr;settings.bitrate=100;invalid(settings);
+    settings={};settings.vbr_quality=10;invalid(settings);
+    settings={};settings.encoder_quality=10;invalid(settings);
+    settings={};settings.min_bitrate=100;invalid(settings);
+    settings={};settings.max_bitrate=321;invalid(settings);
+    settings={};settings.min_bitrate=192;settings.max_bitrate=96;invalid(settings);
+    settings={};settings.lowpass_hz=22051;invalid(settings);
+    settings={};settings.highpass_hz=22051;invalid(settings);
+    settings={};settings.lowpass_hz=1000;settings.highpass_hz=1000;invalid(settings);
+    settings.highpass_hz=2000;invalid(settings);
+    settings={};settings.lowpass_hz=22050;
+    assert(encoder.Begin(Mp3Conversion::Custom,44100,settings,error));
+    for(auto bitrate:kMp3Bitrates) {
+        settings={};settings.mode=Mp3RateControl::Cbr;settings.bitrate=bitrate;
+        assert(encoder.Begin(Mp3Conversion::Custom,44100,settings,error)==(bitrate>=96));
+    }
 }
 int main(int argc,char** argv) {
     const bool available=InitializeMp3Encoder(GetModuleHandleW(nullptr));
@@ -46,17 +138,22 @@ int main(int argc,char** argv) {
         std::puts("PASS: missing/incompatible optional LAME leaves conversion unavailable");return 0;
     }
     assert(available);
-    for(unsigned mode=1;mode<=4;++mode)for(unsigned rate:{44100u,48000u}) {
-        const auto streamed=Encode(Mp3Conversion(mode),rate,137);
-        assert(streamed==Encode(Mp3Conversion(mode),rate,48000));
+    for(auto mode:{Mp3Conversion::V0,Mp3Conversion::Cbr256,Mp3Conversion::Cbr320})for(unsigned rate:{44100u,48000u}) {
+        const auto streamed=Encode(mode,rate,137);
+        assert(streamed==Encode(mode,rate,96000));
     }
+    CustomSettings();
     Mp3Encoder encoder;std::string error;float bad[]={std::numeric_limits<float>::quiet_NaN(),0};
     assert(!encoder.Begin(Mp3Conversion::Cbr320,96000,2,error));
     assert(!encoder.Begin(Mp3Conversion::Off,48000,2,error));
+    assert(!encoder.Begin(Mp3Conversion(1),48000,2,error));
+    assert(encoder.Begin(Mp3Conversion::Cbr320,48000,0,error));
+    assert(encoder.Begin(Mp3Conversion::Cbr320,48000,9,error));
+    assert(!encoder.Begin(Mp3Conversion::Cbr320,48000,10,error));
     assert(encoder.Begin(Mp3Conversion::Cbr320,48000,2,error));
     assert(!encoder.Push(bad,2,1024,error));
     assert(!encoder.Push(bad,1,1024,error));
     float silence[8192]{};
     assert(!encoder.Push(silence,8192,0,error));
-    std::puts("PASS: four MP3 profiles, exact chunk equivalence, complete headers, PCM validation and memory limits");
+    std::puts("PASS: built-in and custom VBR/CBR/ABR, MPEG-1 bitrate bounds and filters, preserved sample rates, exact gapless duration and chunk equivalence, invalid settings, PCM validation and memory limits");
 }
