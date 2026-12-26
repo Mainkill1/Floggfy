@@ -28,6 +28,7 @@ static bool IsMusic(std::wstring root) {
 static volatile LONG downloads_enabled=1,ogg_enabled=1,flac_enabled=1,aac_enabled=0,capture_epoch=0,capture_speed_value=-1,capture_acceleration_available=0,log_level_value=1,networking_enabled=0,connect_logging_enabled=0,hook_diagnostics_enabled=0;
 static volatile LONG log_max_mib_value=5;
 static volatile LONG mp3_conversion_value=LONG(Mp3Conversion::Off);
+static volatile LONG mp3_timing_value=0;
 static HANDLE settings_signal=nullptr,persist_done=nullptr;
 // A failed attempt is observable without acknowledging bytes never committed.
 static volatile LONG persisted_generation=-1,failed_generation=-1;
@@ -184,6 +185,7 @@ static bool ReadMp3Options(Settings& target,const settings_file::Snapshot& file)
     pending|=file.readable&&settings_file::Find(file.text,L"Conversion",L"[MP3]").present;
     const bool encoder_pending=ReadMediaEncoderOptionsText(target.mp3_encoder,file.text);
     pending|=file.readable&&encoder_pending;
+    pending|=file.ReadChoice(settings_file::Find(file.text,L"Timing",L"[Media-Encoder]"),target.mp3_timing,0,{0,1});
     pending|=file.ReadChoice(settings_file::Find(file.text,L"KeepOriginal",L"[MP3]"),target.mp3_keep_original,0,{0,1});
     pending|=file.ReadChoice(settings_file::Find(file.text,L"SeparateDirectory",L"[MP3]"),target.mp3_separate_directory,0,{0,1});
     const auto directory=settings_file::Find(file.text,L"OutputDirectory",L"[MP3]");
@@ -492,6 +494,7 @@ static DWORD WINAPI PersistSettings(LPVOID) {
                 settings_file::Set(text,L"KeepOriginal",snapshot.mp3_keep_original?L"1":L"0",L"[MP3]");
                 settings_file::Set(text,L"SeparateDirectory",snapshot.mp3_separate_directory?L"1":L"0",L"[MP3]");
                 settings_file::Set(text,L"OutputDirectory",L"\""+snapshot.mp3_directory+L"\"",L"[MP3]");
+                settings_file::Set(text,L"Timing",std::to_wstring(snapshot.mp3_timing),L"[Media-Encoder]");
                 flag(L"UpdateExistingMetadata",snapshot.update_existing_metadata);
                 flag(L"AutoSkipDownloaded",snapshot.auto_skip_downloaded);
                 settings_file::Set(text,L"NeverPause",std::to_wstring(snapshot.never_pause));
@@ -605,6 +608,7 @@ void InitSettings(HMODULE proxy) {
     downloads_enabled=settings.downloads; ogg_enabled=settings.ogg; flac_enabled=settings.flac; aac_enabled=settings.aac;
     capture_speed_value=LONG(settings.capture_speed);
     InterlockedExchange(&mp3_conversion_value,LONG(settings.mp3_enabled?settings.mp3_conversion:Mp3Conversion::Off));
+    InterlockedExchange(&mp3_timing_value,LONG(settings.mp3_timing));
     log_level_value=LONG(settings.log_level);networking_enabled=settings.debug_networking;connect_logging_enabled=settings.debug_connect;hook_diagnostics_enabled=settings.debug_hook_diagnostics;
     InterlockedExchange(&log_max_mib_value,LONG(settings.log_max_mib));
     StartLogger();
@@ -679,6 +683,9 @@ bool AACEnabled() { return downloads_enabled && aac_enabled; }
 Mp3Conversion Mp3ConversionMode() noexcept {
     return Mp3EncoderAvailable()?Mp3Conversion(InterlockedCompareExchange(&mp3_conversion_value,0,0)):Mp3Conversion::Off;
 }
+bool Mp3RealtimeEnabled() noexcept {
+    return Mp3ConversionMode()!=Mp3Conversion::Off&&InterlockedCompareExchange(&mp3_timing_value,0,0)==1;
+}
 bool DownloadsEnabled() { return downloads_enabled!=0; }
 unsigned CaptureEpoch() { return unsigned(InterlockedCompareExchange(&capture_epoch,0,0)); }
 unsigned CaptureSpeed() { return unsigned(std::max<LONG>(1,InterlockedCompareExchange(&capture_speed_value,0,0))); }
@@ -721,10 +728,18 @@ static void Mp3SettingsChanged() {
     ++settings.capture_epoch;
     InterlockedExchange(&capture_epoch,LONG(settings.capture_epoch));
     InterlockedExchange(&mp3_conversion_value,LONG(settings.mp3_enabled?settings.mp3_conversion:Mp3Conversion::Off));
+    InterlockedExchange(&mp3_timing_value,LONG(settings.mp3_timing));
 }
 bool SetMp3Enabled(bool enabled) {
     return ChangeSettings([&] {
         if(settings.mp3_enabled!=enabled){settings.mp3_enabled=enabled;Mp3SettingsChanged();}
+        return true;
+    });
+}
+bool SetMp3Timing(unsigned timing) {
+    if(timing>1)return false;
+    return ChangeSettings([&] {
+        if(settings.mp3_timing!=timing){settings.mp3_timing=timing;Mp3SettingsChanged();}
         return true;
     });
 }

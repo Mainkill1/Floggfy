@@ -44,6 +44,7 @@
 #include "mp3_header.h"
 #include "mp3_stream.h"
 #include "mp3_encoder.h"
+#include "media_transcode.h"
 #include "mp3_output.h"
 #include "../tooling/spotify_hook_discovery.h"
 #include "decoded_output_speed.h"
@@ -149,7 +150,8 @@ uint64_t producer_sequence=0;
 enum class DecoderInputState : unsigned char { Empty,Probing,Capturing,Rejected };
 struct DecoderInputSlot {
     uintptr_t context=0;unsigned epoch=0;DecoderInputState state=DecoderInputState::Empty;
-    uint64_t generation=0;std::array<unsigned char,16> playback_id{};bool identity_known=false;
+    uint64_t generation=0,clean_previous_pcm_generation=0;
+    std::array<unsigned char,16> playback_id{};bool identity_known=false;
     unsigned callbacks=0;bool prior_inflight=false;
     bool pcm_rejected=false;
 };
@@ -158,6 +160,7 @@ unsigned decoder_input_next=0;uint64_t decoder_input_generation=0;
 std::array<uint64_t,16> ownership_output_logged{};
 unsigned ownership_output_logged_count=0,ownership_output_logged_next=0;
 std::atomic<bool> quality_enabled{false};
+static std::atomic<bool> workers_running{false};
 std::wstring output;
 size_t memory_limit=size_t{kDefaultBufferedMiB}*1024*1024;
 static double Now() { return double(GetTickCount64())/1000.0; }
@@ -302,6 +305,11 @@ static void QueuePlaybackBoundary(uintptr_t context,unsigned epoch,
     // A native instance change is an ordered stream boundary even when the
     // decoder address is reused. The codec reader validates the source boundary.
     const auto prior_generation=probe->generation;
+    const bool clean_pcm=probe->state!=DecoderInputState::Rejected&&!probe->pcm_rejected&&
+        !probe->prior_inflight&&!probe->callbacks&&!probe->clean_previous_pcm_generation;
+    // All callbacks in the old generation have already queued their whole
+    // PCM spans. Keep one alias until its ordered boundary is consumed.
+    probe->clean_previous_pcm_generation=clean_pcm?prior_generation:0;
     probe->prior_inflight=probe->prior_inflight||probe->callbacks!=0;probe->callbacks=0;
     probe->generation=++decoder_input_generation;
     probe->pcm_rejected=false;
@@ -309,6 +317,7 @@ static void QueuePlaybackBoundary(uintptr_t context,unsigned epoch,
     if(count==capacity){RecordCaptureQueueLossLocked(context,epoch,0);probe->state=DecoderInputState::Rejected;return;}
     auto& boundary=PushEncodedSlotLocked(context,AudioEventKind::Mp3Boundary,instance.data(),instance.size(),time,epoch,probe->generation);
     boundary.format=probe->prior_inflight?1:0;boundary.input_length=prior_generation;
+    boundary.requested=clean_pcm?prior_generation:0;
     if(event)SetEvent(event);
 }
 // All audio formats enter through the same audited dispatcher. Copy only the
@@ -640,7 +649,7 @@ static void* DecodedSinkHook(void* context,void* result,decoded_output::Span* de
                 DecodedFallbackReason::OddSamples;
         }
         const auto time=Now();const auto epoch=CaptureEpoch();
-        const bool pcm=DownloadsEnabled()&&Mp3ConversionMode()!=Mp3Conversion::Off;
+        const bool pcm=DownloadsEnabled()&&Mp3RealtimeEnabled();
         if((DownloadsEnabled()||quality_enabled.load(std::memory_order_relaxed))&&(consumed||pcm)&&epoch==input_epoch)
             QueueEncoded(reinterpret_cast<uintptr_t>(context),static_cast<const unsigned char*>(encoded_before.data),consumed,time,epoch,input_generation,
                 pcm?static_cast<const float*>(decoded_before.data):nullptr,pcm?produced:0,pcm);
@@ -857,6 +866,7 @@ struct Capture : PublicationState {
     // Keep the native bytes until publication, including after encoder failure.
     Mp3Conversion pcm_mode=Mp3Conversion::Off;
     Mp3EncodingSettings pcm_settings;
+    unsigned mp3_timing=0;
     Quality pcm_source_quality;
     std::unique_ptr<Mp3Encoder> pcm_encoder;
     bool pcm_rejected=false,pcm_callback_complete=false,pcm_native_flac=false;
@@ -1009,13 +1019,22 @@ static void RejectPcmConversion(Capture& capture,const char* reason) noexcept {
         static_cast<unsigned long long>(capture.capture_token),reason);
     Log(LogKind::Warning,line);
 }
-static bool PcmInputLost(const Capture& capture) noexcept {
+static const char* PcmInputLossReason(const Capture& capture) noexcept {
+    if(!capture.pcm_generation)return "PCM-input-generation-loss";
     QueueGuard guard(false);
     for(const auto& probe:decoder_inputs)
-        if(probe.context==capture.capture_context&&probe.epoch==capture.capture_epoch)
-            return probe.generation!=capture.pcm_generation||probe.pcm_rejected||
-                probe.state==DecoderInputState::Rejected||probe.prior_inflight;
-    return true;
+        if(probe.context==capture.capture_context&&probe.epoch==capture.capture_epoch) {
+            if(probe.pcm_rejected)return "PCM-queue-loss";
+            if(probe.state==DecoderInputState::Rejected)return "PCM-native-input-rejected";
+            if(probe.prior_inflight)return "PCM-callback-overlap";
+            if(probe.generation!=capture.pcm_generation&&
+               probe.clean_previous_pcm_generation!=capture.pcm_generation)return "PCM-input-generation-loss";
+            return nullptr;
+        }
+    return "PCM-input-unavailable";
+}
+static bool PcmInputLost(const Capture& capture) noexcept {
+    return PcmInputLossReason(capture)!=nullptr;
 }
 enum class FinalCaptureValidation { Valid,Incomplete,Invalid };
 static FinalCaptureValidation ValidationResult(const Capture& capture,FinalCaptureValidation result,const char* reason) {
@@ -1897,9 +1916,65 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
 static bool PublicationPending(Publication result) noexcept {
     return result==Publication::RetryIO||result==Publication::Replan||result==Publication::Blocked;
 }
+static std::optional<Publication> PreparePostEncoding(Capture& capture,unsigned epoch) {
+    if(capture.mp3_timing!=0||capture.pcm_mode==Mp3Conversion::Off||capture.pcm_rejected||capture.transcoded)return {};
+    const auto settings=GetSettings();
+    if(settings.capture_epoch!=epoch||!settings.downloads||settings.mp3_timing!=0||
+       !ConversionStillEnabled(capture.pcm_mode,settings,capture.pcm_settings))return Publication::Cancelled;
+    if(!capture.association||capture.ambiguous||capture.fallback_ambiguous) {
+        RejectPcmConversion(capture,"post-encode-unresolved-source");return {};
+    }
+    if(const auto error=PreparePublicationSource(capture)) {
+        capture.publication_error=error->detail;return error->status;
+    }
+    struct Budget {
+        Capture& capture;unsigned epoch;size_t peak=0;
+        bool running=workers_running.load(std::memory_order_acquire);
+    } budget{capture,epoch};
+    const Mp3TranscodeGuard guard{&budget,[](void* context,size_t extra) {
+        auto& value=*static_cast<Budget*>(context);
+        const auto peak=extra>std::numeric_limits<size_t>::max()-value.peak?
+            std::numeric_limits<size_t>::max():value.peak+extra;
+        if(!ReserveConstruction(value.capture,peak))return false;
+        value.peak=peak;return true;
+    },[](void* context) {
+        const auto& value=*static_cast<Budget*>(context);const auto current=GetSettings();
+        return (!value.running||workers_running.load(std::memory_order_acquire))&&current.downloads&&
+            current.capture_epoch==value.epoch&&current.mp3_timing==0&&
+            ConversionStillEnabled(value.capture.pcm_mode,current,value.capture.pcm_settings);
+    }};
+    const auto source_quality=capture.Encoding();const auto samples=capture.Samples();
+    const auto duration=capture.Duration(),started=Now();
+    std::vector<uint8_t> encoded;std::string error;
+    const auto result=TranscodeMp3(capture.publication_source,source_quality,samples,capture.pcm_settings,encoded,guard,error);
+    if(result==Mp3TranscodeResult::MemoryDenied&&capture.construction_memory_denial) {
+        capture.publication_error=error;return Publication::Blocked;
+    }
+    if(result==Mp3TranscodeResult::Cancelled) {ReserveConstruction(capture,0);return Publication::Cancelled;}
+    Mp3Info inspected;
+    if(result!=Mp3TranscodeResult::Complete||
+       !InspectMp3Source(encoded.data(),encoded.size(),inspected,error)||!inspected.DeclaredComplete()||
+       inspected.rate!=source_quality.rate||inspected.channels!=source_quality.channels) {
+        RejectPcmConversion(capture,("post-encode: "+error).c_str());
+        ReserveConstruction(capture,0);return {};
+    }
+    capture.pcm_source_quality=source_quality;capture.pcm_source_samples=samples;capture.pcm_source_duration=duration;
+    capture.original_publication.emplace(std::move(static_cast<PublicationState&>(capture)));
+    static_cast<PublicationState&>(capture)=PublicationState{};
+    capture.publication_source=std::move(encoded);capture.mp3_info=inspected;
+    capture.mp3=capture.transcoded=capture.mp3_source_closed=true;capture.lossless=false;
+    capture.mp3_bound_duration=duration;
+    char line[200];snprintf(line,sizeof(line),"MP3 post-encode completed frames=%llu elapsed_ms=%.3f workspace_peak=%zu",
+        static_cast<unsigned long long>(samples),(Now()-started)*1000,budget.peak);
+    Log(LogKind::Activity,line);
+    if(!ReserveConstruction(capture,0))return Publication::Blocked;
+    return {};
+}
 static Publication PublishOutputs(Capture& capture,const Heard& heard,unsigned epoch) {
     capture.failed_output_native=false;
-    if(!capture.original_publication)return Publish(capture,heard,epoch);
+    if(const auto pending=PreparePostEncoding(capture,epoch))return *pending;
+    if(!capture.original_publication)return Publish(capture,heard,epoch,
+        capture.pcm_mode!=Mp3Conversion::Off&&capture.pcm_rejected&&GetSettings().mp3_keep_original);
     if(!capture.original_publication->publication_result)
         capture.original_publication_required=capture.original_publication->Committed()||GetSettings().mp3_keep_original;
     {
@@ -1940,7 +2015,6 @@ struct ReleaseAuditJob {
 };
 static BoundedQueue<ReleaseAuditJob,32> release_audits;
 static HANDLE save_event=nullptr;
-static std::atomic<bool> workers_running{false};
 // Keep the dump open until both reader and publisher have emitted their final
 // dispositions. The last worker closes it; neither waits for the other's I/O.
 static std::atomic<unsigned> dump_worker_count{0};
@@ -2294,18 +2368,25 @@ static DWORD WINAPI SaveWorker(LPVOID) {
         if(memory_blocked) {
             const auto& denial=*failed_output.construction_memory_denial;
             const bool release=denial.intrinsic_oversize||failed_output.memory_retry_attempt!=0;
+            const bool native_fallback=release&&capture.mp3_timing==0&&capture.pcm_mode!=Mp3Conversion::Off&&
+                !capture.pcm_rejected&&!capture.transcoded;
             const auto* disposition=denial.intrinsic_oversize?"recording exceeds the configured budget":
                 release?"memory still unavailable after retry":"waiting 30 seconds to retry";
             constexpr double MiB=1024*1024;
             char detail[384];snprintf(detail,sizeof(detail),
                 "publication memory: %s; %s | configured=%.2f MiB required=%.2f MiB (%zu bytes) "
                 "required_with_other_captures=%.2f MiB (%zu bytes) capture=%llu",
-                disposition,release?"unsaved recording released":"recording retained",
+                disposition,native_fallback?"conversion skipped; native recording retained":
+                    release?"unsaved recording released":"recording retained",
                 denial.limit/MiB,denial.intrinsic_peak/MiB,denial.intrinsic_peak,
                 denial.global_peak/MiB,denial.global_peak,static_cast<unsigned long long>(capture.capture_token));
             Log(release?LogKind::Failure:LogKind::Warning,detail);
             failed_output.publication_error.clear();
-            if(release) {
+            if(native_fallback) {
+                RejectPcmConversion(capture,"post-encode-memory-budget");
+                failed_output.construction_memory_denial.reset();
+                result=Publication::Replan;
+            } else if(release) {
                 failed_output.publication_result=Publication::Rejected;
                 result=capture.original_publication&&!job.unmatched?Publication::Replan:Publication::Rejected;
             } else ++failed_output.memory_retry_attempt;
@@ -2922,7 +3003,7 @@ static void BeginCaptureOwnership(Capture& capture,CaptureBuffers& buffers,
                                   uint32_t stream,double time,unsigned epoch,uint64_t sequence=0,
                                   uint64_t input_generation=0) {
     buffers.ForEachCapture([&](Capture& other) {
-        if(other.capture_context==context&&other.capture_epoch==epoch)
+        if(other.mp3_timing==1&&other.capture_context==context&&other.capture_epoch==epoch)
             RejectPcmConversion(other,"decoder-lifetime-replaced");
     });
     capture.pcm_encoder.reset();capture.pcm_mode=Mp3Conversion::Off;
@@ -2935,6 +3016,7 @@ static void BeginCaptureOwnership(Capture& capture,CaptureBuffers& buffers,
         if(preferences.mp3_enabled&&preferences.capture_epoch==epoch) {
             capture.pcm_mode=preferences.mp3_conversion;
             capture.pcm_settings=Mp3SettingsFor(capture.pcm_mode,preferences.mp3_encoder);
+            capture.mp3_timing=preferences.mp3_timing;
             capture.pcm_native_flac=codec==ownership::DecoderCodec::Flac;
         }
     }
@@ -3495,9 +3577,43 @@ static void RememberReadyMp3Boundary(const Slot& slot,CaptureBuffers& buffers) {
         std::memcpy(selected->mp3_ready_playback_id.data(),slot.bytes,slot.length);
     }
 }
+static void ReconcilePcmPlaybackBoundary(const Slot& slot,CaptureBuffers& buffers) {
+    if(slot.format||slot.length!=playback_identity::kInstanceBytes||!slot.input_length||
+       slot.input_generation<=slot.input_length||slot.requested!=slot.input_length)return;
+    Capture* selected=nullptr;unsigned candidates=0;
+    const auto eligible=[&](const Capture& capture) {
+        return capture.mp3_timing==1&&capture.capture_context==slot.context&&capture.capture_epoch==slot.epoch&&
+            capture.pcm_mode!=Mp3Conversion::Off&&!capture.pcm_rejected&&!capture.transcoded&&
+            !capture.mp3&&!capture.aac&&capture.pcm_generation==slot.input_length&&
+            capture.pcm_begin_sequence&&capture.pcm_begin_sequence<slot.sequence;
+    };
+    buffers.ForEachCapture([&](Capture& capture) {
+        if(eligible(capture)){selected=&capture;++candidates;}
+    });
+    bool clean=false;
+    {
+        QueueGuard guard(false);
+        for(auto& probe:decoder_inputs)if(probe.context==slot.context&&probe.epoch==slot.epoch) {
+            if(probe.generation==slot.input_generation&&
+               probe.clean_previous_pcm_generation==slot.input_length) {
+                clean=!probe.pcm_rejected&&!probe.prior_inflight&&probe.state!=DecoderInputState::Rejected;
+                if(clean&&candidates==1&&!selected->ambiguous&&!selected->fallback_ambiguous) {
+                    selected->pcm_generation=slot.input_generation;
+                    selected->pcm_confirmed_generation=0;
+                } else clean=false;
+                probe.clean_previous_pcm_generation=0;
+            }
+            break;
+        }
+    }
+    if(!clean)buffers.ForEachCapture([&](Capture& capture) {
+        if(eligible(capture))RejectPcmConversion(capture,"PCM-playback-handoff-unproven");
+    });
+}
 static void ProcessMp3Capture(const Slot& s,CaptureBuffers& buffers) {
     auto& active=buffers.active;auto found=active.find(s.context);
     if(s.kind==AudioEventKind::Mp3Boundary) {
+        ReconcilePcmPlaybackBoundary(s,buffers);
         if(found==active.end()){RememberReadyMp3Boundary(s,buffers);return;}
         if(!found->second->mp3||found->second->capture_epoch!=s.epoch)return;
         auto& capture=*found->second;
@@ -3742,7 +3858,7 @@ static void ProcessDecodedPcm(const Slot& slot,CaptureBuffers& buffers) {
         });
         return;
     }
-    if(!selected||selected->pcm_mode==Mp3Conversion::Off||selected->pcm_rejected)return;
+    if(!selected||selected->mp3_timing!=1||selected->pcm_mode==Mp3Conversion::Off||selected->pcm_rejected)return;
     auto& capture=*selected;
     if(PcmInputLost(capture)||capture.pcm_generation!=slot.input_generation) {
         RejectPcmConversion(capture,"PCM-queue-or-generation-loss");return;
@@ -3820,7 +3936,7 @@ static uint64_t ObserveRecordingMetadata(Media media,CaptureBuffers& buffers,Med
     PrepareUnidentifiedSuccessor(buffers,current,media);
     auto& record=buffers.history.Observe(media,time);
     buffers.ForEachCapture([&](Capture& capture) {
-        if(capture.pcm_mode==Mp3Conversion::Off||capture.pcm_rejected)return;
+        if(capture.mp3_timing!=1||capture.pcm_mode==Mp3Conversion::Off||capture.pcm_rejected)return;
         if(media.explicit_control||media.prior_control) {
             // The existing control protocol also covers some pause transitions.
             // Conservatively retain native audio until typed controls exist.
@@ -4278,6 +4394,7 @@ static std::string UnmatchedCorrelation(const Capture& capture,const CaptureBuff
     return text+"]}\n";
 }
 static bool PreparePcmPublication(Capture& candidate,bool unmatched) {
+    if(candidate.mp3_timing==0)return true;
     if(candidate.transcoded&&(unmatched||candidate.ambiguous||candidate.fallback_ambiguous||PcmInputLost(candidate)))
         RejectPcmConversion(candidate,"converted-recording-reconciliation");
     if(candidate.pcm_mode!=Mp3Conversion::Off&&!candidate.pcm_rejected&&!candidate.transcoded) {
@@ -4488,6 +4605,20 @@ static void ReportMediaUnavailable(const CaptureBuffers& buffers,bool unavailabl
     const auto message=std::string("playback verification unavailable while audio is being captured; ")+MediaRecoveryHint(diagnostic);
     Log(LogKind::Warning,message.c_str());
 }
+static void ReconcilePcmObservation(CaptureBuffers& buffers,const MediaDiagnostic& diagnostic,double last_ready,double now) {
+    const auto* reason=diagnostic.reason?diagnostic.reason:"unknown";
+    const bool lost=ActiveInterstitialReason(reason)||!std::strcmp(reason,"remote-playback")||
+        !std::strcmp(reason,"client-observation-loss")||!std::strcmp(reason,"client-observation-overflow");
+    buffers.ForEachCapture([&](Capture& capture) {
+        if(capture.mp3_timing!=1||capture.pcm_mode==Mp3Conversion::Off||capture.pcm_rejected)return;
+        // Decoder output may precede the first Ready after an idle period.
+        // Give each source its own bounded window; dropped control events
+        // still invalidate conversion immediately.
+        if(!lost&&now-std::max(last_ready,capture.born)<=3)return;
+        char detail[160];snprintf(detail,sizeof(detail),"playback-observation-timeout (%s)",reason);
+        RejectPcmConversion(capture,lost?reason:detail);
+    });
+}
 static DWORD WINAPI Worker(LPVOID) {
     DumpWorkerLifetime dump_lifetime;
     ownership::DecoderOwnershipTracker ownership_tracker;
@@ -4594,11 +4725,13 @@ static DWORD WINAPI Worker(LPVOID) {
             }
             DrainDecodedActivity(ownership_tracker,epoch);
             buffers.ForEachCapture([&](Capture& capture) {
-                if(capture.pcm_mode==Mp3Conversion::Off||capture.pcm_rejected)return;
+                if(capture.mp3_timing!=1||capture.pcm_mode==Mp3Conversion::Off||capture.pcm_rejected)return;
                 const auto binding=ownership_tracker.Binding(capture.capture_token);
-                if(PcmInputLost(capture)||capture.ambiguous||capture.fallback_ambiguous||
-                   binding.state==ownership::OwnershipState::Conflict||binding.state==ownership::OwnershipState::Invalidated)
-                    RejectPcmConversion(capture,"PCM-loss-or-ownership-conflict");
+                if(const auto* loss=PcmInputLossReason(capture))RejectPcmConversion(capture,loss);
+                else if(capture.ambiguous||capture.fallback_ambiguous)
+                    RejectPcmConversion(capture,"PCM-source-ambiguity");
+                else if(binding.state==ownership::OwnershipState::Conflict||binding.state==ownership::OwnershipState::Invalidated)
+                    RejectPcmConversion(capture,"PCM-ownership-conflict");
             });
             LogPlaybackIdentityMatch();
             // Start only the basic media observer. All COM/WinRT work stays on
@@ -4643,7 +4776,9 @@ static DWORD WINAPI Worker(LPVOID) {
                 ownership_listen_generation=recording_generation;
             } else if(observation==MediaRead::Transition) {
                 if(media.explicit_control||media.prior_control||media.explicit_skip)
-                    buffers.ForEachCapture([&](Capture& capture){RejectPcmConversion(capture,"controlled-transition");});
+                    buffers.ForEachCapture([&](Capture& capture){
+                        if(capture.mp3_timing==1)RejectPcmConversion(capture,"controlled-transition");
+                    });
                 // Buffering positions remain useful observations of timeline movement.
                 // This diagnostic baseline never controls capture or matching.
                 diagnostics.Observe(media,observed_at,media_sequence,"buffering");
@@ -4662,7 +4797,7 @@ static DWORD WINAPI Worker(LPVOID) {
                 if(next_token)ownership_playback_token=next_token;
                 media_unavailable=true;
             } else if(observation==MediaRead::Failed || Now()-last_media>3) {
-                buffers.ForEachCapture([&](Capture& capture){RejectPcmConversion(capture,"playback-observation-unavailable");});
+                ReconcilePcmObservation(buffers,media_diagnostic,last_media,Now());
                 if(!media_unavailable&&stream_dump::Enabled())stream_dump::Metadata(current.playback_instance,current.spotify_uri,Utf8(current.title),Utf8(current.artist),Utf8(current.album),current.duration,current.position,false,Now(),"unavailable");
                 if(ActiveInterstitialReason(media_diagnostic.reason))
                     MarkUnidentifiedInterstitial(buffers,media_diagnostic.reason);

@@ -185,5 +185,7 @@ bool Mp3Encoder::Finish(uint64_t expected_frames,std::vector<uint8_t>& output,st
 }
 uint64_t Mp3Encoder::Frames() const noexcept {return state_?state_->frames:0;}
 size_t Mp3Encoder::Capacity() const noexcept {return state_?encoder_workspace+sizeof(State)+state_->bytes.capacity():0;}
+size_t Mp3Encoder::OutputCapacity() const noexcept {return state_?state_->bytes.capacity():0;}
+size_t Mp3Encoder::OutputSize() const noexcept {return state_?state_->bytes.size():0;}
 size_t Mp3Encoder::InitialCapacity() noexcept {return encoder_workspace+sizeof(State)+packet_bytes;}
 }

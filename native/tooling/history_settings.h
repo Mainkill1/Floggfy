@@ -14,6 +14,7 @@ struct Settings {
     bool mp3_enabled=false,mp3_keep_original=false,mp3_separate_directory=false;
     Mp3Conversion mp3_conversion=Mp3Conversion::V0;
     Mp3EncodingSettings mp3_encoder;
+    unsigned mp3_timing=0; // 0=post-encode after matching, 1=pre-encode Spotify PCM.
     std::wstring mp3_directory=L"{SaveDir}\\MP3";
     bool read_spotify_disk_cache=true;
     bool fetch_missing_metadata=true;
@@ -72,6 +73,7 @@ bool SetFlac(bool enabled);
 // Profile selection preserves enablement; Off disables while retaining the profile.
 bool SetMp3Conversion(Mp3Conversion mode);
 bool SetMp3Enabled(bool enabled);
+bool SetMp3Timing(unsigned timing);
 bool SetMp3KeepOriginal(bool enabled);
 bool SetMp3SeparateDirectory(bool enabled);
 bool SetMp3Directory(const std::wstring& directory);
@@ -100,6 +102,7 @@ bool FlacEnabled();
 bool AACEnabled();
 // Effective mode; optional encoder absence never changes the persisted preference.
 Mp3Conversion Mp3ConversionMode() noexcept;
+bool Mp3RealtimeEnabled() noexcept;
 bool DownloadsEnabled();
 unsigned CaptureEpoch();
 unsigned CaptureSpeed();

@@ -11,6 +11,7 @@ windows_test_dir() {
 # The directory lookup fixture supplies its own existing_quality.cpp and song_destination.cpp.
 capture_sources=(
     native/media/mp3_encoder.cpp
+    native/media/media_transcode.cpp
     "${recording_sources[@]}" "${quality_sources[@]}" native/media/playback_quality_windows.cpp
     native/media/media_session.cpp native/media/library_layout.cpp native/media/file_publication.cpp
     native/media/metadata_update_core.cpp native/media/metadata_update_windows.cpp native/ui/recent_downloads.cpp

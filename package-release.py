@@ -33,6 +33,7 @@ notices = (
     ('libogg', vendor / 'libogg' / 'LICENSE.txt'),
     ('Chromium Embedded Framework', vendor / 'cef' / 'LICENSE.txt'),
     ('stb and stb_image_write', vendor / 'stb' / 'LICENSE.txt'),
+    ('dr_flac', vendor / 'dr_flac' / 'LICENSE'),
     ('minimp4', vendor / 'minimp4' / 'LICENSE'),
     ('libwebp license', vendor / 'libwebp' / 'COPYING'),
     ('libwebp patent grant', vendor / 'libwebp' / 'PATENTS'),

@@ -1,12 +1,12 @@
-# Experimental real-time MP3 conversion
+# Experimental MP3 conversion
 
 Place the optional `libmp3lame.dll` beside `Floggfy.dll` (or `version.dll`) and
 restart Spotify through the usual launcher. Floggfy loads only the encoder
 beside its own DLL. If it is missing or lacks required exports, MP3 Conversion
 is hidden and native-format saving remains available.
 
-The MP3 Conversion menu has an Enabled toggle, a Quality submenu and an Output
-submenu. Disabling conversion retains the selected quality and output settings.
+The MP3 Conversion menu has an Enabled toggle and Quality, Encoding and Output
+submenus. Disabling conversion retains the selected settings.
 
 ```ini
 [MP3]
@@ -20,6 +20,9 @@ SeparateDirectory=0
 OutputDirectory="{SaveDir}/MP3"
 
 [Media-Encoder]
+; 0 = post: convert the complete, matched source (default)
+; 1 = pre: encode PCM in real time, then validate and match before saving
+Timing=0
 ; Custom mode: 0 = VBR, 1 = CBR, 2 = ABR
 Mode=0
 ; CBR bitrate or ABR target, in kbps
@@ -38,8 +41,17 @@ HighpassHz=0
 
 V0 is LAME's highest quality-based VBR setting. Its bitrate varies with the
 audio; it is not a 320 kbps average target. CBR uses the selected bitrate for
-every MPEG audio frame. All options use the same LAME encoder and the PCM
-already decoded by Spotify, without another decode pass.
+every MPEG audio frame. All options use the same LAME encoder.
+
+**Encoding → Post (after matching)** is the default. Once the complete native
+recording is validated and matched, the save worker decodes small PCM blocks
+and encodes them with LAME. This adds a decode pass, requires no extra Spotify
+hook and avoids depending on playback PCM timing.
+
+**Encoding → Pre (real time)** reuses PCM from the existing decoder callback.
+The capture worker encodes the chunks as they arrive; it still requires a
+complete, matched source and exact frame counts before saving the MP3. It
+avoids a second decode pass and spreads encoding across playback.
 
 Select **Quality → Custom (INI)** (`[MP3] Quality=3`) to use the
 `[Media-Encoder]` settings. For example, `Mode=1` and `Bitrate=96` select
@@ -70,19 +82,25 @@ the music library. A directory outside the selected Save Location is an export
 destination: Recent Downloads and the current-song shortcut can reveal its
 files, while Saved/playlist indexing stays within the selected music library.
 
-This first implementation converts stereo FLAC/Ogg input at 44.1 or 48 kHz.
-Native MP3 and AAC retain their existing save paths. The decoder callback
-copies bounded PCM chunks; the capture worker runs LAME as chunks arrive.
-It retains no whole-song PCM buffer. Source validation, metadata, layout,
-identity checks and atomic file publication still use the existing pipeline.
+Both modes convert stereo FLAC/Ogg input at 44.1 or 48 kHz and retain no
+whole-song PCM buffer. Native MP3 and AAC retain their existing save paths.
+Source validation, metadata, layout, identity checks and atomic file publication
+use the existing pipeline.
 
 Conversion requires complete native source coverage and exactly matching PCM
-frame counts. Queue loss, unsupported input, ambiguity, observed playback
-controls or an unavailable playback observation use the enabled native-format
-save rules instead.
-Some pauses conservatively trigger that fallback because the current control
-protocol does not distinguish every pause from a seek. Encoder completion
-headers are finalized before metadata and publication.
+frame counts. Unsupported or unverifiable conversion follows the native-format
+save settings; Keep Original also permits the original to be saved.
+Pre mode falls back on PCM queue loss, ambiguous ownership or observed playback
+controls. Some pauses conservatively trigger fallback because the control
+protocol does not distinguish every pause from a seek. Initial buffering gets
+a bounded grace period, and proven playback-ID handoffs retain queued PCM.
+Encoder completion headers are finalized before metadata and publication.
+
+Playback speedup does not change the MP3's original duration: pre mode copies
+the complete PCM block before playback acceleration shortens it. Faster
+playback increases queue pressure; overflow falls back instead of publishing
+a partial MP3. Synthetic tests cover 1×, 2×, 4×, 8× and 10×. Live performance
+depends on the machine and still needs testing.
 
 New recordings include a readable `HISTORY_SOURCE_QUALITY` tag, such as
 `OGG - High - VBR` or `FLAC - Lossless - 44.1 kHz - 24-bit`. Converted MP3s
@@ -97,7 +115,9 @@ the completion, identity, duration and Saved-date tags used by Floggfy, plus
 the sample count needed to validate MP3s. Existing files and legacy tags are
 preserved; older MP3s are not rewritten to guess missing source information.
 
-Windows synthetic tests verify encoding and independent MP3 decoding. Spotify's
-actual PCM normalization/channel contract still needs live verification before
-treating this experimental path as a general release. The encoder is a separate
-replaceable component with its own source and license notices.
+Windows synthetic tests verify both modes, encoding, independent MP3 decoding,
+memory denial and cancellation. Spotify's actual PCM normalization/channel
+contract still needs live verification for pre mode. The encoder is a separate
+replaceable component with its own source and license notices. Post mode uses
+statically compiled dr_flac and stb_vorbis decoders, with their notices included
+in the release README.

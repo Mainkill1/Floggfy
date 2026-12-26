@@ -29,6 +29,8 @@ public:
     bool Finish(std::uint64_t expected_frames,std::vector<std::uint8_t>& output,std::string& error);
     std::uint64_t Frames() const noexcept;
     std::size_t Capacity() const noexcept;
+    std::size_t OutputCapacity() const noexcept;
+    std::size_t OutputSize() const noexcept;
     static std::size_t InitialCapacity() noexcept;
 };
 }

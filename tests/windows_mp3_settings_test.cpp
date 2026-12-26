@@ -13,9 +13,10 @@ int main() {
     const history::Settings defaults;
     assert(!defaults.mp3_enabled&&!defaults.mp3_keep_original&&!defaults.mp3_separate_directory);
     assert(defaults.mp3_conversion==Mp3Conversion::V0&&defaults.mp3_encoder.encoder_quality==2);
+    assert(defaults.mp3_timing==0&&!history::Mp3RealtimeEnabled());
     assert(defaults.mp3_directory==L"{SaveDir}\\MP3");
     const std::string embedded=history::default_ini;
-    for(const char* expected:{"[MP3]\r\n","[Media-Encoder]\r\n","Mode=0","Bitrate=192","VBRQuality=0","MinBitrate=0","MaxBitrate=0","LowpassHz=0","HighpassHz=0","Enabled=0","Quality=0","EncoderQuality=2","KeepOriginal=0","SeparateDirectory=0","OutputDirectory=\"{SaveDir}/MP3\""})
+    for(const char* expected:{"[MP3]\r\n","[Media-Encoder]\r\n","Timing=0","Mode=0","Bitrate=192","VBRQuality=0","MinBitrate=0","MaxBitrate=0","LowpassHz=0","HighpassHz=0","Enabled=0","Quality=0","EncoderQuality=2","KeepOriginal=0","SeparateDirectory=0","OutputDirectory=\"{SaveDir}/MP3\""})
         assert(embedded.find(expected)!=std::string::npos);
     wchar_t module[2048];assert(GetModuleFileNameW(nullptr,module,2048));
     const std::wstring directory=std::wstring(module).substr(0,std::wstring(module).find_last_of(L'\\'));
@@ -28,7 +29,7 @@ int main() {
         return L"[MP3]\r\nEnabled="+std::to_wstring(enabled)+L"\r\nQuality="+std::to_wstring(mode)+
             L"\r\nKeepOriginal="+std::to_wstring(keep)+
             L"\r\nSeparateDirectory="+std::to_wstring(separate)+L"\r\nOutputDirectory="+folder+
-            L"\r\n[Media-Encoder]\r\nMode=0\r\nBitrate=192\r\nVBRQuality=0\r\nEncoderQuality="+std::to_wstring(quality)+
+            L"\r\n[Media-Encoder]\r\nTiming=0\r\nMode=0\r\nBitrate=192\r\nVBRQuality=0\r\nEncoderQuality="+std::to_wstring(quality)+
             L"\r\nMinBitrate=0\r\nMaxBitrate=0\r\nLowpassHz=0\r\nHighpassHz=0\r\n";
     };
     for(unsigned mode=0;mode<4;++mode)for(unsigned quality=0;quality<10;++quality) {
@@ -44,6 +45,23 @@ int main() {
         assert(parsed.mp3_enabled==bool(flags&1)&&parsed.mp3_keep_original==bool(flags&2)&&parsed.mp3_separate_directory==bool(flags&4));
         assert(parsed.mp3_directory==L"C:/Music 音楽/MP3");
     }
+    for(unsigned timing=0;timing<2;++timing) {
+        auto text=canonical(0,2);
+        history::settings_file::Set(text,L"Timing",std::to_wstring(timing),L"[Media-Encoder]");
+        write(text);history::Settings parsed;
+        assert(!history::ReadMp3Options(parsed,Snapshot(path))&&parsed.mp3_timing==timing);
+    }
+    for(const wchar_t* timing:{L"",L"2",L"-1",L"01",L" 1",L"1 ",L"true",L"1; comment",L"1\r\nTiming=1"}) {
+        auto text=canonical(0,2);
+        history::settings_file::Set(text,L"Timing",timing,L"[Media-Encoder]");
+        write(text);history::Settings parsed;
+        assert(history::ReadMp3Options(parsed,Snapshot(path))&&parsed.mp3_timing==0);
+    }
+    {
+        auto text=canonical(0,2);history::settings_file::Erase(text,L"Timing",L"[Media-Encoder]");
+        write(text);history::Settings parsed;parsed.mp3_timing=1;
+        assert(history::ReadMp3Options(parsed,Snapshot(path))&&parsed.mp3_timing==0);
+    }
     // Old release-candidate INIs migrate their implicit enable flag and retain the profile.
     for(unsigned mode=0;mode<5;++mode) {
         write(L"[MP3]\r\nConversion="+std::to_wstring(mode)+L"\r\nEncoderQuality=9\r\n");
@@ -51,6 +69,7 @@ int main() {
         assert(history::ReadMp3Options(parsed,Snapshot(path)));
         assert(parsed.mp3_enabled==(mode!=0)&&parsed.mp3_conversion==(mode==3?Mp3Conversion::Cbr256:mode==4?Mp3Conversion::Cbr320:Mp3Conversion::V0));
         assert(parsed.mp3_encoder.encoder_quality==9&&!parsed.mp3_keep_original&&!parsed.mp3_separate_directory);
+        assert(parsed.mp3_timing==0);
     }
     for(unsigned enabled=0;enabled<2;++enabled)for(unsigned mode=0;mode<5;++mode) {
         write(L"[MP3]\r\nEnabled="+std::to_wstring(enabled)+L"\r\nConversion="+std::to_wstring(mode)+L"\r\n");
@@ -172,8 +191,10 @@ int main() {
     assert(!history::settings_file::Find(Snapshot(path).text,L"Conversion",L"[MP3]").present);
     assert(!history::settings_file::Find(Snapshot(path).text,L"EncoderQuality",L"[MP3]").present);
     assert(GetPrivateProfileIntW(L"Media-Encoder",L"EncoderQuality",99,path.c_str())==9);
+    assert(GetPrivateProfileIntW(L"Media-Encoder",L"Timing",99,path.c_str())==0);
     history::mp3_encoder_available.store(true);
     assert(history::Mp3ConversionMode()==Mp3Conversion::Cbr320);
+    assert(!history::Mp3RealtimeEnabled());
     auto changed=[&](auto update) {
         const auto before=history::GetSettings();assert(update());const auto after=history::GetSettings();
         assert(after.capture_epoch==before.capture_epoch+1&&after.artifact_revision==before.artifact_revision+1);
@@ -185,8 +206,16 @@ int main() {
         assert(history::Mp3ConversionMode()==profiles[mode]&&history::GetSettings().mp3_conversion==profiles[mode]);
         assert(GetPrivateProfileIntW(L"MP3",L"Quality",99,path.c_str())==mode);
     }
+    changed([&]{return history::SetMp3Timing(1);});
+    assert(history::Mp3RealtimeEnabled()&&history::Mp3ConversionMode()==Mp3Conversion::Custom);
+    assert(GetPrivateProfileIntW(L"Media-Encoder",L"Timing",99,path.c_str())==1);
+    changed([&]{return history::SetMp3Timing(0);});
+    assert(!history::Mp3RealtimeEnabled()&&history::Mp3ConversionMode()==Mp3Conversion::Custom);
+    assert(GetPrivateProfileIntW(L"Media-Encoder",L"Timing",99,path.c_str())==0);
     changed([&]{return history::SetMp3Enabled(false);});
     assert(history::Mp3ConversionMode()==Mp3Conversion::Off&&history::GetSettings().mp3_conversion==Mp3Conversion::Custom);
+    changed([&]{return history::SetMp3Timing(1);});
+    assert(!history::Mp3RealtimeEnabled());
     changed([&]{return history::SetMp3Conversion(Mp3Conversion::V0);});
     changed([&]{return history::SetMp3KeepOriginal(true);});
     changed([&]{return history::SetMp3SeparateDirectory(true);});
@@ -200,13 +229,14 @@ int main() {
     const Snapshot persisted(path);history::Settings reread;
     assert(!history::ReadMp3Options(reread,persisted));
     assert(reread.mp3_directory==disabled.mp3_directory&&!reread.mp3_enabled&&reread.mp3_keep_original&&reread.mp3_separate_directory);
+    assert(reread.mp3_timing==1);
     assert(history::settings_file::Find(persisted.text,L"OutputDirectory",L"[MP3]").raw_value==L"\""+disabled.mp3_directory+L"\"");
     assert(persisted.text.find(L"; retain this comment")!=std::wstring::npos&&persisted.text.find(L"UnknownOption=keep")!=std::wstring::npos);
     const auto unchanged=history::GetSettings();
-    assert(history::SetMp3Enabled(false)&&history::SetMp3Conversion(Mp3Conversion::Off)&&history::SetMp3KeepOriginal(true));
+    assert(history::SetMp3Enabled(false)&&history::SetMp3Conversion(Mp3Conversion::Off)&&history::SetMp3KeepOriginal(true)&&history::SetMp3Timing(1));
     assert(history::CaptureEpoch()==unchanged.capture_epoch&&history::GetSettings().artifact_revision==unchanged.artifact_revision);
     assert(history::GetSettings().mp3_conversion==unchanged.mp3_conversion);
-    assert(!history::SetMp3Conversion(Mp3Conversion(1))&&!history::SetMp3Conversion(Mp3Conversion(6))&&!history::SetMp3Directory(L"")&&!history::SetMp3Directory(L"relative"));
+    assert(!history::SetMp3Conversion(Mp3Conversion(1))&&!history::SetMp3Conversion(Mp3Conversion(6))&&!history::SetMp3Directory(L"")&&!history::SetMp3Directory(L"relative")&&!history::SetMp3Timing(2));
     assert(history::FlushSettings(5000));
     // INI-only encoder edits survive unrelated menu writes and are validated as a complete set.
     auto edited=Snapshot(path).text;
@@ -214,10 +244,12 @@ int main() {
         {L"Mode",L"2"},{L"Bitrate",L"145"},{L"VBRQuality",L"5"},{L"EncoderQuality",L"0"},
         {L"MinBitrate",L"96"},{L"MaxBitrate",L"256"},{L"LowpassHz",L"18000"},{L"HighpassHz",L"100"}})
         history::settings_file::Set(edited,setting.first,setting.second,L"[Media-Encoder]");
+    history::settings_file::Set(edited,L"Timing",L"0",L"[Media-Encoder]");
     assert(history::settings_file::Write(path,edited));
     changed([&]{return history::SetMp3Enabled(true);});
     history::Settings edited_settings;
     assert(!history::ReadMp3Options(edited_settings,Snapshot(path)));
+    assert(edited_settings.mp3_timing==1&&history::Mp3RealtimeEnabled()); // Menu-owned Timing uses the current preference.
     const auto& encoder=edited_settings.mp3_encoder;
     assert(encoder.mode==history::Mp3RateControl::Abr&&encoder.bitrate==145&&encoder.vbr_quality==5&&encoder.encoder_quality==0);
     assert(encoder.min_bitrate==96&&encoder.max_bitrate==256&&encoder.lowpass_hz==18000&&encoder.highpass_hz==100);
@@ -234,6 +266,6 @@ int main() {
     assert(normalized.mp3_encoder.bitrate==145&&normalized.mp3_encoder.vbr_quality==5);
     history::mp3_encoder_available.store(false);
     changed([&]{return history::SetMp3Enabled(true);});
-    assert(history::GetSettings().mp3_enabled&&history::Mp3ConversionMode()==Mp3Conversion::Off);
+    assert(history::GetSettings().mp3_enabled&&history::Mp3ConversionMode()==Mp3Conversion::Off&&!history::Mp3RealtimeEnabled());
     assert(GetPrivateProfileIntW(L"MP3",L"Enabled",99,path.c_str())==1);
 }

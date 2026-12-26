@@ -24,6 +24,7 @@ cp "$floggfy_test_root/cache-fixtures/separate-album.ldb" "$floggfy_test_root/ca
 mkdir -p build/windows-tests
 x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -c native/vendor/minimp4/minimp4.c -o build/windows-tests/minimp4.o
 x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -c native/media/vorbis_headers_stb.c -o build/windows-tests/vorbis-headers-stb.o
+x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -c native/media/flac_decode_dr.c -o build/windows-tests/flac-decode.o
 python3 tools/embed_assets.py
 build_windows_minhook build/windows-tests
 x86_64-w64-mingw32-gcc -std=c11 -O2 -I native/vendor/libogg/include -c native/vendor/libogg/src/framing.c -o build/windows-tests/history-ogg.o
@@ -71,7 +72,7 @@ x86_64-w64-mingw32-g++ "${common[@]}" -I native/vendor/libogg/include tests/wind
 "$floggfy_test_root/windows-menu-quality-test.exe" --never-pause-hidden
 "$floggfy_test_root/windows-menu-quality-test.exe"
 
-x86_64-w64-mingw32-g++ "${common[@]}" -DFLOGGFY_PUBLICATION_TEST -I native/vendor/libogg/include tests/windows_quality_observer_test.cpp "${capture_sources[@]}" build/windows-tests/ogg-framing.o build/windows-tests/minimp4.o build/windows-tests/vorbis-headers-stb.o native/media/existing_quality.cpp native/ui/song_destination.cpp native/tooling/history_settings.cpp build/windows-tests/minhook-*.o -lole32 -luuid -lshell32 -lruntimeobject -o "$floggfy_test_root/windows-quality-observer-test.exe"
+x86_64-w64-mingw32-g++ "${common[@]}" -DFLOGGFY_PUBLICATION_TEST -I native/vendor/libogg/include tests/windows_quality_observer_test.cpp "${capture_sources[@]}" build/windows-tests/ogg-framing.o build/windows-tests/minimp4.o build/windows-tests/vorbis-headers-stb.o build/windows-tests/flac-decode.o native/media/existing_quality.cpp native/ui/song_destination.cpp native/tooling/history_settings.cpp build/windows-tests/minhook-*.o -lole32 -luuid -lshell32 -lruntimeobject -o "$floggfy_test_root/windows-quality-observer-test.exe"
 "$floggfy_test_root/windows-quality-observer-test.exe"
 
 # Synthetic host preloads System32 VERSION.dll before its entry point.
@@ -213,4 +214,8 @@ bash tests/runners/test-stream-dumps.sh
 
 # Media-session recovery/diagnostics must not regress when publication changes.
 bash tests/runners/test-media-observer.sh
+bash tests/runners/test-mp3-settings.sh
+if [[ -f build/lame/libmp3lame.dll ]]; then
+    bash tests/runners/test-media-transcode.sh
+fi
 bash tests/runners/test-diagnostics.sh

@@ -12,6 +12,7 @@ std::atomic<bool> fail_retry_node{false};
 std::atomic<unsigned> retry_node_failures{0};
 std::atomic<uint64_t> save_fixture_tick{0}, save_fixture_retry_deadline{0};
 std::atomic<unsigned> save_fixture_retry_count{0};
+std::atomic<bool> save_fixture_hold_retry{false};
 ULONGLONG FixtureGetTickCount64() {
     const auto tick=save_fixture_tick.load();
     return tick?tick:GetTickCount64();
@@ -25,6 +26,7 @@ public:
         if(fail_retry_node.exchange(false)) {++retry_node_failures;throw std::bad_alloc();}
         schedule_.Push(std::move(job),deadline);
         if(save_fixture_tick.load()) {
+            if(save_fixture_hold_retry.exchange(false))save_fixture_tick=deadline-1;
             save_fixture_retry_deadline=deadline;
             ++save_fixture_retry_count;
         }
@@ -936,7 +938,7 @@ void HookBoundaries() {
     unsupported->lossless=true;unsupported->flac.rate=96000;unsupported->flac.channels=2;
     unsupported->capture_context=owner;unsupported->capture_epoch=epoch;
     unsupported->pcm_generation=fresh_generation;unsupported->pcm_begin_sequence=1;
-    unsupported->pcm_mode=Mp3Conversion::V0;
+    unsupported->pcm_mode=Mp3Conversion::V0;unsupported->mp3_timing=1;
     auto* unsupported_capture=unsupported.get();pcm_buffers.active.emplace(owner,std::move(unsupported));
     slot={};slot.kind=AudioEventKind::DecodedPcm;slot.context=owner;slot.epoch=epoch;
     slot.input_generation=fresh_generation;slot.sequence=10;slot.requested=9;slot.length=2*sizeof(float);slot.format=1;
@@ -2661,6 +2663,152 @@ public:
         return QueueNamed(CompleteFlacCapture(101,102),title);
     }
 };
+void PcmPlaybackGenerationHandoff() {
+    assert(InitializeMp3Encoder(GetModuleHandleW(nullptr)));
+    const auto previous_mode=InterlockedExchange(&history::mp3_conversion_value,LONG(Mp3Conversion::V0));
+    const auto previous_limit=memory_limit;
+    const auto previous_timing=InterlockedExchange(&history::mp3_timing_value,1);
+    for(const bool flac:{true,false})for(unsigned scenario=0;scenario<8;++scenario) {
+        SaveWorkerFixture fixture(32);memory_limit=32*fixture.MiB;
+        history::settings.mp3_enabled=true;history::settings.mp3_conversion=Mp3Conversion::V0;
+        history::settings.mp3_encoder={};history::settings.mp3_timing=1;
+        ResetDecoderInputs();ResetCaptureQueueLosses();head=tail=count=0;
+        queue=new Slot[capacity];event=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(event);
+        const uintptr_t owner=0xa100;const unsigned epoch=0;
+        const std::array<unsigned char,16> old_id{1},new_id{2},later_id{3};
+        QueuePlaybackBoundary(owner,epoch,old_id,99);
+        const auto old_generation=DecoderInputGeneration(owner,epoch);
+        const auto source=flac?recording_fixture::fixture():recording_fixture::ogg();
+        const size_t frames=flac?16:44100,first=frames/2;
+        std::vector<float> samples(frames*2,0);
+        QueueEncoded(owner,source.data(),source.size(),100,epoch,old_generation,samples.data(),first*2,true);
+        if(scenario==1)assert(DecoderInputGeneration(owner,epoch,true)==old_generation); // Prior callback overlaps the ID change.
+        if(scenario==2)QueueEncoded(owner,nullptr,0,100.01,epoch,old_generation,nullptr,max_decoded_callback_floats+2,true);
+        if(scenario==3) {
+            const unsigned char byte=0;
+            QueueEncoded(owner,&byte,max_decoded_callback_bytes+1,100.01,epoch,old_generation);
+        }
+        QueuePlaybackBoundary(owner,epoch,new_id,100.1);
+        auto generation=DecoderInputGeneration(owner,epoch);assert(generation!=old_generation);
+        Capture proof;proof.capture_context=owner;proof.capture_epoch=epoch;proof.pcm_generation=old_generation;
+        proof.pcm_generation=0;assert(PcmInputLost(proof));proof.pcm_generation=old_generation;
+        if(!scenario)assert(!PcmInputLost(proof)&&"clean old PCM stays admissible until the ordered boundary is drained");
+        if(scenario==1||scenario==2||scenario==3)assert(PcmInputLost(proof));
+        if(scenario==6) {
+            QueuePlaybackBoundary(owner,epoch,later_id,100.15);generation=DecoderInputGeneration(owner,epoch);
+            assert(PcmInputLost(proof)&&"one alias cannot authorize two undrained handoffs");
+        }
+        if(scenario==7) {
+            QueueEncoded(owner,nullptr,0,100.16,epoch,generation,nullptr,max_decoded_callback_floats+2,true);
+            assert(PcmInputLost(proof)&&"new-generation loss remains sticky for an otherwise clean old alias");
+        }
+        if(scenario==4)QueueEncoded(owner,source.data(),source.size(),100.2,epoch,generation,
+                                   samples.data()+first*2,(frames-first)*2,true);
+        else QueueEncoded(owner,nullptr,0,100.2,epoch,generation,samples.data()+first*2,(frames-first)*2,true);
+        CaptureBuffers buffers;PlaybackQualityTracker quality;Slot slot{};Capture* retained=nullptr;
+        diagnostic_lines.clear();
+        while(Pop(slot)) {
+            if(slot.kind==AudioEventKind::Mp3Boundary&&scenario==5) {
+                assert(buffers.ready.size()==1);
+                auto competing=flac?CompleteFlacCapture(100,100.05):CompleteOggCapture(100,100.05);
+                competing->capture_context=owner;competing->capture_epoch=epoch;
+                competing->mp3_timing=1;
+                competing->pcm_mode=Mp3Conversion::V0;competing->pcm_generation=old_generation;
+                competing->pcm_begin_sequence=buffers.ready.front()->pcm_begin_sequence;
+                buffers.ready.push_back(std::move(competing));
+            }
+            ProcessCaptureEvent(slot,buffers,quality,false,true,epoch);
+            if(!retained&&!buffers.ready.empty())retained=buffers.ready.front().get();
+            if(slot.kind==AudioEventKind::Mp3Boundary&&scenario==5)
+                for(const auto& capture:buffers.ready)assert(capture->pcm_rejected);
+        }
+        assert(retained&&retained->data.size()==source.size()&&CachedFinalValidation(*retained)==FinalCaptureValidation::Valid);
+        for(size_t at=0;at<source.size();++at)assert(retained->data[at]==source[at]);
+        auto media=RecordingMedia(flac?"handoff-flac":"handoff-ogg",double(frames)/44100);
+        Media current;const auto metadata=ObserveRecordingMetadata(media,buffers,current,101);
+        retained->association=buffers.history.Find(metadata)->metadata;retained->exact_identity=true;
+        if(!scenario) {
+            assert(!retained->pcm_rejected&&retained->pcm_generation==generation&&retained->pcm_encoder&&
+                   retained->pcm_encoder->Frames()==frames&&retained->pcm_callback_complete&&
+                   retained->pcm_confirmed_generation==metadata);
+            assert(PreparePcmPublication(*retained,false)&&retained->transcoded&&retained->mp3&&
+                   retained->mp3_info.DeclaredComplete()&&retained->pcm_source_samples==frames);
+        } else {
+            assert(PreparePcmPublication(*retained,false)&&retained->pcm_rejected&&!retained->transcoded&&
+                   !retained->mp3&&retained->lossless==flac&&
+                   "loss, overlap, replacement, rejected state and competing captures retain the native source");
+        }
+        ReleaseCaptureBuffers(buffers);ResetDecoderInputs();ResetCaptureQueueLosses();
+        CloseHandle(event);event=nullptr;delete[] queue;queue=nullptr;
+    }
+    memory_limit=previous_limit;InterlockedExchange(&history::mp3_conversion_value,previous_mode);
+    InterlockedExchange(&history::mp3_timing_value,previous_timing);
+    puts("PASS: ordered clean Ogg/FLAC PCM handoffs survive prefetch ID changes; overlap, old/new loss, rejected state, new BOS, competing captures and repeated pending handoffs retain native audio");
+}
+void PcmRealtimeSpeedups() {
+    assert(InitializeMp3Encoder(GetModuleHandleW(nullptr)));
+    const auto prior_decode=original_decoded_process;
+    const auto prior_mode=InterlockedExchange(&history::mp3_conversion_value,LONG(Mp3Conversion::V0));
+    const auto prior_timing=InterlockedExchange(&history::mp3_timing_value,1);
+    const auto prior_speed=InterlockedExchange(&history::capture_speed_value,1);
+    const auto prior_epoch=InterlockedExchange(&history::capture_epoch,0);
+    const auto prior_limit=memory_limit;
+    original_decoded_process=[](void*,void* result,decoded_output::Span* decoded,decoded_output::Span* encoded,bool)->void* {
+        decoded->data=static_cast<float*>(decoded->data)+decoded->size;decoded->size=0;
+        encoded->data=static_cast<unsigned char*>(encoded->data)+encoded->size;encoded->size=0;
+        SetLastError(2468);return result;
+    };
+    for(const bool flac:{true,false})for(const unsigned speed:{1u,2u,4u,8u,10u})for(const bool overflow:{false,true}) {
+        SaveWorkerFixture fixture(32);memory_limit=32*fixture.MiB;
+        history::settings.mp3_enabled=true;history::settings.mp3_conversion=Mp3Conversion::V0;
+        history::settings.mp3_timing=1;history::settings.mp3_encoder={};
+        InterlockedExchange(&history::capture_speed_value,LONG(speed));decoded_accelerator.Reset();
+        ResetDecoderInputs();ResetCaptureQueueLosses();ResetDecodedActivityQueue();head=tail=count=0;
+        queue=new Slot[capacity];event=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(event);
+        constexpr uintptr_t owner=0xb100;
+        const auto source=flac?recording_fixture::fixture():recording_fixture::ogg();
+        const size_t frames=flac?16:44100;
+        std::vector<float> pcm(frames*2);
+        for(size_t at=0;at<pcm.size();++at)pcm[at]=float(int(at%31)-15)/128;
+        if(overflow) {
+            const auto generation=DecoderInputGeneration(owner,0);
+            for(unsigned at=0;at<pcm_capacity;++at)
+                QueueEncoded(owner,nullptr,0,Now(),0,generation,pcm.data(),2,true);
+        }
+        const auto source_begin=producer_sequence+1;
+        decoded_output::Span decoded{pcm.data(),pcm.size()},encoded{const_cast<uint8_t*>(source.data()),source.size()};
+        auto* result=reinterpret_cast<void*>(0xfeed);
+        assert(DecodedSinkHook(reinterpret_cast<void*>(owner),result,&decoded,&encoded,true)==result&&GetLastError()==2468);
+        const auto kept=frames/speed*2;
+        assert(decoded.data==pcm.data()+kept&&decoded.size==pcm.size()-kept&&encoded.size==0);
+        CaptureBuffers buffers;PlaybackQualityTracker quality;Slot slot{};size_t copied=0;
+        while(Pop(slot)) {
+            if(slot.kind==AudioEventKind::DecodedPcm&&slot.sequence>=source_begin) {
+                assert(!overflow&&slot.returned==copied&&slot.length<=pcm.size()*sizeof(float)-copied);
+                assert(!std::memcmp(slot.bytes,reinterpret_cast<const unsigned char*>(pcm.data())+copied,slot.length));
+                copied+=slot.length;
+            }
+            ProcessCaptureEvent(slot,buffers,quality,false,true,0);
+        }
+        assert(copied==(overflow?0:pcm.size()*sizeof(float))&&buffers.ready.size()==1);
+        auto& capture=*buffers.ready.front();
+        assert(capture.data.size()==source.size()&&CachedFinalValidation(capture)==FinalCaptureValidation::Valid);
+        auto media=RecordingMedia("pre-speed",double(frames)/44100);Media current;
+        const auto generation=ObserveRecordingMetadata(media,buffers,current,Now()+.5);
+        capture.association=buffers.history.Find(generation)->metadata;capture.exact_identity=true;
+        assert(PreparePcmPublication(capture,false));
+        if(overflow)assert(capture.pcm_rejected&&!capture.transcoded&&capture.lossless==flac&&
+            capture.data.size()==source.size()&&"PCM pressure must retain the complete native source at every capture speed");
+        else assert(capture.transcoded&&capture.mp3_info.DeclaredComplete()&&capture.pcm_source_samples==frames&&
+            "LAME receives every original PCM frame, independently of accelerated playback span reduction");
+        ReleaseCaptureBuffers(buffers);ResetDecoderInputs();ResetCaptureQueueLosses();ResetDecodedActivityQueue();
+        CloseHandle(event);event=nullptr;delete[] queue;queue=nullptr;
+    }
+    original_decoded_process=prior_decode;memory_limit=prior_limit;decoded_accelerator.Reset();
+    InterlockedExchange(&history::mp3_conversion_value,prior_mode);InterlockedExchange(&history::mp3_timing_value,prior_timing);
+    InterlockedExchange(&history::capture_speed_value,prior_speed);InterlockedExchange(&history::capture_epoch,prior_epoch);
+    puts("PASS: pre-encode captures full PCM before 1x/2x/4x/8x/10x playback reduction and retains native audio on bounded PCM-queue pressure");
+}
 void RealPcmConversionPublication() {
     assert(InitializeMp3Encoder(GetModuleHandleW(nullptr))&&"put the optional LAME DLL beside this fixture executable");
     const auto previous_mode=InterlockedExchange(&history::mp3_conversion_value,LONG(Mp3Conversion::V0));
@@ -2679,7 +2827,7 @@ void RealPcmConversionPublication() {
         history::settings.mp3_separate_directory=location!=0;
         const auto external=fixture.root.wstring()+L"-external";
         history::settings.mp3_directory=location==2?external:L"{SaveDir}\\MP3";
-        history::settings.mp3_encoder={};history::settings.metadata=true;
+        history::settings.mp3_encoder={};history::settings.mp3_timing=1;history::settings.metadata=true;
         if(tuning==1)history::settings.mp3_encoder.vbr_quality=5;
         if(tuning==2) {
             history::settings.mp3_encoder.mode=Mp3RateControl::Cbr;
@@ -2711,6 +2859,10 @@ void RealPcmConversionPublication() {
         assert(buffers.ready.size()==1&&buffers.ready[0]->pcm_encoder&&
                buffers.ready[0]->pcm_encoder->Frames()==frames&&
                CachedFinalValidation(*buffers.ready[0])==FinalCaptureValidation::Valid);
+        MediaDiagnostic buffering;buffering.reason="client-buffering";
+        ReconcilePcmObservation(buffers,buffering,50,100.426);
+        assert(!buffers.ready[0]->pcm_rejected&&buffers.ready[0]->pcm_encoder&&
+            "startup buffering must retain the pre-encode session until the first Ready snapshot");
         auto media=RecordingMedia(flac?"converted-flac":"converted-ogg",double(frames)/44100);
         media.track=3;
         Media current;const auto metadata=ObserveRecordingMetadata(media,buffers,current,101);
@@ -2898,6 +3050,200 @@ void RealPcmConversionPublication() {
     }
     memory_limit=previous_limit;InterlockedExchange(&history::mp3_conversion_value,previous_mode);
     std::puts("PASS: real LAME publishes original/MP3 outputs across shared, nested and external roots with independent retry and commit recovery");
+}
+void RealPostConversionPublication() {
+    assert(InitializeMp3Encoder(GetModuleHandleW(nullptr))&&"put the optional LAME DLL beside this fixture executable");
+    const auto previous_mode=InterlockedExchange(&history::mp3_conversion_value,LONG(Mp3Conversion::V0));
+    const auto previous_timing=InterlockedExchange(&history::mp3_timing_value,0);
+    const auto previous_limit=memory_limit;
+    for(const bool flac:{true,false})for(const bool keep_original:{false,true})for(const unsigned location:{0u,1u,2u})
+    for(const unsigned scenario:{0u,1u,2u,3u,4u,5u,6u,7u,8u,9u}) {
+        if(scenario&&(flac!=(scenario!=6)||keep_original!=(scenario!=5&&scenario!=7&&scenario!=9)||location!=(scenario>=4?0u:1u)))continue;
+        SaveWorkerFixture fixture(32);memory_limit=32*fixture.MiB;
+        history::settings.mp3_enabled=true;history::settings.mp3_timing=0;
+        history::settings.mp3_conversion=Mp3Conversion::V0;history::settings.mp3_encoder={};
+        history::settings.mp3_keep_original=keep_original;
+        history::settings.mp3_separate_directory=location!=0;
+        const auto external=fixture.root.wstring()+L"-external";
+        history::settings.mp3_directory=location==2?external:L"{SaveDir}\\MP3";
+        history::settings.metadata=true;history::settings.podcasts=false;
+        history::settings.ogg=history::settings.flac=location!=2&&scenario!=5&&scenario!=8;
+        publication_notices.clear();capture_publication_notices=true;
+        ResetDecoderInputs();ResetCaptureQueueLosses();ResetDecodedActivityQueue();head=tail=count=0;
+        queue=new Slot[capacity];event=CreateEventW(nullptr,FALSE,FALSE,nullptr);assert(event);
+        const uintptr_t owner=0xc100;
+        if(scenario==1) {
+            const std::array<unsigned char,16> first_id{1};QueuePlaybackBoundary(owner,0,first_id,99);
+        }
+        const auto generation=DecoderInputGeneration(owner,0);
+        const bool unsupported=scenario==4||scenario==5||scenario==8;
+        const unsigned rate=unsupported?32000:44100;
+        const uint64_t frames=flac?16:44100;
+        auto source=flac?recording_fixture::fixture(rate,16):recording_fixture::ogg();
+        if(scenario==6)for(size_t at=0,index=0;at<source.size();++index) {
+            const size_t header=27+source[at+26];size_t body=0;
+            for(size_t lace=27;lace<header;++lace)body+=source[at+lace];
+            if(index>=3) {
+                std::fill(source.begin()+at+header,source.begin()+at+header+body,uint8_t(255));
+                ogg_page page{source.data()+at,long(header),source.data()+at+header,long(body)};
+                ogg_page_checksum_set(&page); // Valid pages, invalid Vorbis audio packets.
+            }
+            at+=header+body;
+        }
+        // No decoded PCM is supplied: post mode captures only the native source.
+        QueueEncoded(owner,source.data(),source.size(),100,0,generation);
+        CaptureBuffers buffers;PlaybackQualityTracker quality;Slot slot{};
+        while(Pop(slot))ProcessCaptureEvent(slot,buffers,quality,false,true,0);
+        assert(buffers.ready.size()==1&&!buffers.ready[0]->pcm_encoder&&!buffers.ready[0]->transcoded&&
+               CachedFinalValidation(*buffers.ready[0])==FinalCaptureValidation::Valid);
+        assert(!buffers.ready[0]->association&&!std::filesystem::exists(fixture.root)&&publication_notices.empty());
+        ScheduleStreamPublications(buffers,0,100.1);SaveJob unmatched;
+        assert(!saves.Pop(unmatched)&&buffers.ready.size()==1&&!buffers.ready[0]->pcm_encoder&&
+               !buffers.ready[0]->transcoded&&"a complete but unmatched source must not begin post encoding");
+        auto media=RecordingMedia(flac?"post-flac":"post-ogg",double(frames)/rate);media.track=3;
+        Media current;const auto metadata=ObserveRecordingMetadata(media,buffers,current,101);
+        auto& recording=*buffers.ready[0];recording.association=buffers.history.Find(metadata)->metadata;
+        recording.exact_identity=true;
+        if(scenario==1) {
+            // A completed, identity-bound source survives playback-only changes.
+            auto paused=media;paused.playing=false;paused.explicit_control=true;
+            ObserveRecordingMetadata(paused,buffers,current,102);
+            auto gap=media;gap.title.clear();ObserveRecordingMetadata(gap,buffers,current,103);
+            const std::array<unsigned char,16> next_id{2};QueuePlaybackBoundary(owner,0,next_id,104);
+            assert(DecoderInputGeneration(owner,0)!=generation);
+            while(Pop(slot))ProcessCaptureEvent(slot,buffers,quality,false,true,0);
+            assert(recording.association&&recording.association->generation==metadata&&
+                   recording.association->media.spotify_uri==media.spotify_uri&&
+                   CachedFinalValidation(recording)==FinalCaptureValidation::Valid);
+        }
+        assert(!recording.pcm_encoder&&!recording.transcoded&&recording.data.size()==source.size());
+        {
+            CaptureBudgetScope budget(buffers);
+            assert(QueueRecording(buffers.ready[0],0,false)&&
+                "matched post-encode recordings must queue without any PCM callbacks");
+            buffers.ready.clear();
+        }
+        SaveJob job;assert(saves.Pop(job));
+        assert(!job.capture->transcoded&&!job.capture->pcm_encoder&&job.capture->data.size()==source.size());
+        const auto native_path=OutputPath(fixture.root.wstring(),CatalogFor(media),flac?L".flac":L".ogg",false);
+        const auto path=OutputPath(ResolveMp3OutputRoot(GetSettings()),CatalogFor(media),L".mp3",false);
+        const auto source_retained=[&] {
+            if(job.capture->data.size()==source.size())return job.capture->data.Flatten()==source;
+            const PublicationState& native=job.capture->original_publication?*job.capture->original_publication:*job.capture;
+            return native.publication_source==source;
+        };
+        const auto cleanup=[&] {
+            if(job.capture) {
+                const auto charged=job.capture->publication_reserved?job.capture->publication_reserved:job.reserved;
+                job.capture.reset();publishing_reserved.fetch_sub(charged);
+            }
+            ReleaseCaptureBuffers(buffers);ResetDecoderInputs();ResetCaptureQueueLosses();ResetDecodedActivityQueue();
+            CloseHandle(event);event=nullptr;delete[] queue;queue=nullptr;
+            capture_publication_notices=false;std::filesystem::remove_all(external);
+            save_fixture_hold_retry=false;
+        };
+        if(scenario==3) {
+            history::settings.mp3_enabled=false;++history::settings.capture_epoch;
+            assert(PublishOutputs(*job.capture,job.heard,0)==Publication::Cancelled);
+            assert(!job.capture->transcoded&&source_retained()&&
+                   !std::filesystem::exists(native_path)&&!std::filesystem::exists(path)&&publication_notices.empty());
+            cleanup();continue;
+        }
+        if(unsupported||scenario==6) {
+            const auto result=PublishOutputs(*job.capture,job.heard,0);
+            assert(result==(scenario==5?Publication::Cancelled:Publication::Saved)&&
+                   "unsupported or invalid post conversion must terminate using the native-format permission");
+            assert(!job.capture->transcoded&&source_retained()&&!std::filesystem::exists(path));
+            assert(std::filesystem::exists(native_path)==(scenario!=5));
+            if(scenario!=5) {
+                RecordingFile native;assert(ReadRecording(native_path,native)&&native.complete&&native.owned);
+            }
+            cleanup();continue;
+        }
+        if(scenario==9) {
+            history::settings.max_buffered_mib=2; // Force an intrinsic LAME admission denial, then relieve pressure before native retry.
+            const auto saved=recording_counters.saved.load();
+            save_fixture_hold_retry=true;assert(saves.Push(std::move(job)));
+            fixture.Start();assert(fixture.WaitFor([]{return save_fixture_retry_count.load()==1;}));
+            assert(save_fixture_tick==999&&publishing_reserved&&Contains("conversion skipped; native recording retained"));
+            {history::ExclusiveSrw settings_guard(history::lock);history::settings.max_buffered_mib=32;}
+            const auto fresh_path=fixture.QueueNamed(CompleteFlacCapture(101,102),L"Post worker progress");
+            fixture.AdvanceTo(1000);assert(fixture.WaitFor([]{return !publishing_reserved;}));fixture.Stop();
+            RecordingFile native,fresh;
+            const bool native_saved=ReadRecording(native_path,native)&&native.complete&&native.owned;
+            if(!native_saved||std::filesystem::exists(path)) {
+                std::fprintf(stderr,"post worker budget=%u saved=%llu retries=%u deadline=%llu reserved=%zu native=%s mp3=%s fresh=%s\n",
+                    history::settings.max_buffered_mib,static_cast<unsigned long long>(recording_counters.saved.load()),
+                    save_fixture_retry_count.load(),static_cast<unsigned long long>(save_fixture_retry_deadline.load()),
+                    publishing_reserved.load(),Utf8(native_path).c_str(),Utf8(path).c_str(),fresh_path.u8string().c_str());
+                for(const auto& line:diagnostic_lines)std::fprintf(stderr,"%s\n",line.c_str());
+            }
+            assert(native_saved&&!std::filesystem::exists(path));
+            assert(ReadRecording(fresh_path.wstring(),fresh)&&fresh.complete&&fresh.owned&&recording_counters.saved.load()==saved+2);
+            assert(save_fixture_retry_count==1&&save_fixture_retry_deadline==1000&&
+                   Contains("conversion skipped; native recording retained")&&publication_notices.size()==2);
+            for(const auto& notice:publication_notices)assert(notice.root==fixture.root.wstring()&&
+                std::filesystem::path(notice.path).extension()==L".flac");
+            cleanup();continue;
+        }
+        if(scenario==7) {
+            history::settings.max_buffered_mib=1;
+            assert(PublishOutputs(*job.capture,job.heard,0)==Publication::Blocked);
+            assert(!job.capture->transcoded&&source_retained()&&
+                   !std::filesystem::exists(native_path)&&!std::filesystem::exists(path));
+            history::settings.max_buffered_mib=32;
+        }
+        if(scenario==2) {
+            std::filesystem::create_directories(fixture.root);
+            {std::ofstream blocker{fixture.root/L"MP3",std::ios::binary};assert(blocker);blocker<<"blocked";}
+            assert(PublishOutputs(*job.capture,job.heard,0)==Publication::RetryIO);
+            assert(job.capture->transcoded&&job.capture->original_publication&&
+                   job.capture->original_publication->publication_result==Publication::Saved);
+            assert(std::filesystem::exists(native_path)&&!std::filesystem::exists(path)&&publication_notices.size()==1);
+            const auto native_written=std::filesystem::last_write_time(native_path);
+            const auto* encoded=job.capture->publication_source.data();const auto encoded_size=job.capture->publication_source.size();
+            std::filesystem::remove(fixture.root/L"MP3");
+            assert(PublishOutputs(*job.capture,job.heard,0)==Publication::Saved);
+            assert(job.capture->publication_source.data()==encoded&&job.capture->publication_source.size()==encoded_size&&
+                   std::filesystem::last_write_time(native_path)==native_written&&"retry must reuse encoded bytes and the committed original");
+        } else assert(PublishOutputs(*job.capture,job.heard,0)==Publication::Saved);
+        assert(job.capture->transcoded&&std::filesystem::exists(native_path)==keep_original);
+        RecordingFile published;assert(ReadRecording(path,published)&&published.complete&&published.owned&&published.quality.codec==Codec::Mp3);
+        const auto field=[&](const char* key) {
+            for(const auto& item:published.tags.fields)if(item.first==key)return item.second;
+            return std::string{};
+        };
+        assert(field("SPOTIFY_URI")==media.spotify_uri&&
+               field("HISTORY_SOURCE_QUALITY")== (flac?"FLAC - Lossless - 44.1 kHz - 16-bit":"OGG - VBR")&&
+               field("HISTORY_ENCODER")=="LAME VBR V0");
+        Mp3Info inspected;std::string error;
+        assert(InspectMp3Source(job.capture->publication_source.data(),job.capture->publication_source.size(),inspected,error)&&
+               inspected.DeclaredComplete()&&inspected.rate==rate&&inspected.channels==2);
+        const auto& encoded=job.capture->publication_source;const size_t xing=inspected.audio_offset+36;
+        assert(xing+8<=encoded.size()&&(!std::memcmp(encoded.data()+xing,"Xing",4)||!std::memcmp(encoded.data()+xing,"Info",4)));
+        const auto flags=binary::ReadBig32(encoded.data()+xing+4);
+        const size_t lame=xing+8+((flags&1)?4:0)+((flags&2)?4:0)+((flags&4)?100:0)+((flags&8)?4:0);
+        assert(lame+24<=encoded.size()&&!std::memcmp(encoded.data()+lame,"LAME",4));
+        const auto delay=(unsigned(encoded[lame+21])<<4)|(encoded[lame+22]>>4);
+        const auto padding=((unsigned(encoded[lame+22])&15)<<8)|encoded[lame+23];
+        assert(job.capture->pcm_source_samples==frames&&inspected.samples==frames+1152+delay+padding&&
+               field("HISTORY_SAMPLES")==std::to_string(inspected.samples));
+        assert(publication_notices.size()==(keep_original?2u:1u));
+        if(keep_original) {
+            RecordingFile native;assert(ReadRecording(native_path,native)&&native.complete&&native.owned&&
+                native.quality.codec==(flac?Codec::Flac:Codec::Vorbis));
+            assert(std::find(native.tags.fields.begin(),native.tags.fields.end(),
+                std::make_pair(std::string("SPOTIFY_URI"),media.spotify_uri))!=native.tags.fields.end());
+            assert(std::none_of(native.tags.fields.begin(),native.tags.fields.end(),
+                [](const auto& tag){return tag.first=="HISTORY_ENCODER";}));
+            assert(publication_notices.front().path==native_path&&publication_notices.back().path==path);
+        }
+        for(const auto& notice:publication_notices)assert(notice.root==fixture.root.wstring()&&notice.uri==media.spotify_uri);
+        cleanup();
+    }
+    memory_limit=previous_limit;InterlockedExchange(&history::mp3_conversion_value,previous_mode);
+    InterlockedExchange(&history::mp3_timing_value,previous_timing);
+    std::puts("PASS: matched post encoding uses retained native sources without PCM callbacks, preserves both outputs and reuses retry state");
 }
 void AssertSavedFlac(const std::filesystem::path& path,bool tagged) {
     RecordingFile saved;
@@ -3137,6 +3483,8 @@ void EnrichTags(const Media&,Tags&){}
 int wmain(int argc,wchar_t** argv) {
     InterlockedExchange(&history::log_level_value,4);
     if(argc==2&&!wcscmp(argv[1],L"--mp3-conversion")){RealPcmConversionPublication();return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--mp3-post")){RealPostConversionPublication();return 0;}
+    if(argc==2&&!wcscmp(argv[1],L"--mp3-handoff")){PcmPlaybackGenerationHandoff();PcmRealtimeSpeedups();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--flac-source-completion")){FlacInputCompletesWithoutDecodedCallbacks();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--flac-repeat-recovery")){FlacRepeatedInputCompletesWithoutDecodedCallbacks();return 0;}
     if(argc==2&&!wcscmp(argv[1],L"--flac-source-loss")){CompletedSourceQueueLossCannotRelabel();return 0;}
