@@ -27,6 +27,8 @@ the conversion menu is hidden. `[MP3] Enabled=0` disables conversion;
 `Quality=0` selects V0, `1` selects CBR 256, `2` selects CBR 320 and `3` uses
 the custom `[Media-Encoder]` settings. That section supports V0–V9, CBR/ABR
 bitrates, bitrate limits and frequency filters; the INI explains each setting.
+New recordings store their original source quality; converted MP3s also name
+the LAME preset with explicit VBR, ABR or CBR labeling.
 
 This test build converts supported stereo FLAC/Ogg at 44.1 or 48 kHz. Interrupted
 or unverifiable conversion follows the native-format save settings. LAME's

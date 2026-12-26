@@ -169,7 +169,6 @@ void AlbumFields(const Message &album, std::map<std::string, std::string> &out) 
   Put(out, "ALBUMARTIST", Join(Artists(album, 3)));
   auto label = Text(album, 5);
   Put(out, "LABEL", label);
-  Put(out, "ORGANIZATION", label);
   Message date;
   if (Proto(Data(album, 6), date)) {
     auto y = Signed(date, 1), m = Signed(date, 2), d = Signed(date, 3);

@@ -84,6 +84,19 @@ Some pauses conservatively trigger that fallback because the current control
 protocol does not distinguish every pause from a seek. Encoder completion
 headers are finalized before metadata and publication.
 
+New recordings include a readable `HISTORY_SOURCE_QUALITY` tag, such as
+`OGG - High - VBR` or `FLAC - Lossless - 44.1 kHz - 24-bit`. Converted MP3s
+retain that original source description and add `HISTORY_ENCODER`, for example
+`LAME VBR V0`, `LAME CBR 320 kbps`, or `LAME ABR 160 kbps target (variable)`.
+Custom encoder bounds and filters are included when selected. VBR descriptions
+do not report the inactive bitrate target, and lossy files do not claim a
+source bit depth. Unrecognized quality tiers remain unspecified.
+
+Capture byte/page counts and timing stay in diagnostic logs. New files keep
+the completion, identity, duration and Saved-date tags used by Floggfy, plus
+the sample count needed to validate MP3s. Existing files and legacy tags are
+preserved; older MP3s are not rewritten to guess missing source information.
+
 Windows synthetic tests verify encoding and independent MP3 decoding. Spotify's
 actual PCM normalization/channel contract still needs live verification before
 treating this experimental path as a general release. The encoder is a separate

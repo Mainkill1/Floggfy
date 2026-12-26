@@ -2835,6 +2835,11 @@ void RealPcmConversionPublication() {
                 native.quality.codec==(flac?Codec::Flac:Codec::Vorbis));
             assert(std::find(native.tags.fields.begin(),native.tags.fields.end(),
                 std::make_pair(std::string("HISTORY_TRANSCODED"),std::string("0")))!=native.tags.fields.end());
+            assert(std::find(native.tags.fields.begin(),native.tags.fields.end(),
+                std::make_pair(std::string("HISTORY_SOURCE_QUALITY"),
+                    flac?std::string("FLAC - Lossless - 44.1 kHz - 16-bit"):std::string("OGG - VBR")))!=native.tags.fields.end());
+            for(const auto& tag:native.tags.fields)
+                assert(tag.first!="HISTORY_ENCODER"&&tag.first!="HISTORY_SAMPLES");
         }
         std::vector<RecentDownload> recent;assert(ReadRecentDownloads(recent));
         assert(std::count_if(recent.begin(),recent.end(),[&](const auto& saved){return saved.path==path;})==1);
@@ -2847,12 +2852,15 @@ void RealPcmConversionPublication() {
         assert(field("SPOTIFY_URI",media.spotify_uri)&&field("TITLE","Recording")&&
                field("HISTORY_CAPTURE","LAME encoded PCM")&&field("HISTORY_TRANSCODED","1")&&
                field("HISTORY_SAMPLES",std::to_string(expected_samples))&&
-               field("HISTORY_PCM_INPUT_SAMPLES",std::to_string(frames))&&
-               field("HISTORY_MP3_CONVERSION",std::to_string(unsigned(mode)))&&
-               field("HISTORY_MP3_ENCODER_QUALITY","2")&&
-               field("HISTORY_MP3_RATE_CONTROL",std::to_string(unsigned(encoding.mode)))&&
-               field("HISTORY_MP3_VBR_QUALITY",std::to_string(encoding.vbr_quality))&&
-               field("HISTORY_MP3_TARGET_BITRATE",std::to_string(encoding.bitrate)));
+               field("HISTORY_SOURCE_QUALITY",flac?"FLAC - Lossless - 44.1 kHz - 16-bit":"OGG - VBR")&&
+               field("HISTORY_ENCODER",tuning==1?"LAME VBR V5":tuning==2?"LAME CBR 96 kbps":
+                   tuning==3?"LAME ABR 160 kbps target (variable)":"LAME VBR V0"));
+        for(const char* removed:{"HISTORY_SAMPLE_RATE","HISTORY_BITS_PER_SAMPLE","HISTORY_NOMINAL_BITRATE",
+            "HISTORY_SOURCE_PAGES","HISTORY_SOURCE_BYTES","HISTORY_CAPTURE_SECONDS","HISTORY_PCM_INPUT_SAMPLES",
+            "HISTORY_MP3_CONVERSION","HISTORY_MP3_ENCODER_QUALITY","HISTORY_MP3_RATE_CONTROL",
+            "HISTORY_MP3_VBR_QUALITY","HISTORY_MP3_TARGET_BITRATE"})
+            assert(std::none_of(published.tags.fields.begin(),published.tags.fields.end(),
+                [&](const auto& tag){return tag.first==removed;}));
         if(!keep_original&&location==1) {
             auto output_settings=GetSettings();
             output_settings.root=ResolveMp3OutputRoot(output_settings);output_settings.music_folder=false;

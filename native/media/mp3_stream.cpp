@@ -2,6 +2,7 @@
 #include "mp3_header.h"
 #include "compressed_buffer.h"
 #include "recording_limits.h"
+#include "../tooling/text_encoding.h"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -52,11 +53,18 @@ bool Text(const std::uint8_t* bytes,std::size_t size,std::string& out) {
 }
 constexpr struct {const char* id;const char* field;} text_frames[]={
     {"TIT2","TITLE"},{"TPE1","ARTIST"},{"TALB","ALBUM"},{"TPE2","ALBUMARTIST"},
-    {"TRCK","TRACKNUMBER"},{"TCON","GENRE"},{"TDRC","DATE"}
+    {"TRCK","TRACKNUMBER"},{"TPOS","DISCNUMBER"},{"TCON","GENRE"},{"TDRC","DATE"},
+    {"TSRC","ISRC"},{"TPUB","PUBLISHER"},{"TCOM","COMPOSER"},{"TCOP","COPYRIGHT"},
+    {"TLAN","LANGUAGE"},{"TPE4","REMIXER"},{"TPE3","CONDUCTOR"},{"TSSE","ENCODER"}
 };
 const char* FieldForFrame(const char* id) noexcept {
     for(const auto& frame:text_frames)if(!std::memcmp(id,frame.id,4))return frame.field;
     return nullptr;
+}
+bool OriginalTextFrame(const char* id) noexcept {
+    for(const auto* original:{"TIT2","TPE1","TALB","TPE2","TRCK","TCON","TDRC"})
+        if(!std::memcmp(id,original,4))return true;
+    return false;
 }
 const char* FrameForField(const std::string& name) noexcept {
     if(name=="YEAR")return "TDRC";
@@ -67,15 +75,41 @@ void Frame(std::vector<std::uint8_t>& tag,const char* id,const std::vector<std::
     tag.insert(tag.end(),id,id+4);Syncsafe(tag,payload.size());tag.push_back(0);tag.push_back(0);
     tag.insert(tag.end(),payload.begin(),payload.end());
 }
-void TextFrame(std::vector<std::uint8_t>& frames,const std::string& key,const std::string& value) {
-    const char* id=FrameForField(key);
+bool TextFrame(std::vector<std::uint8_t>& frames,const std::string& key,const std::string& value,bool custom=false) {
+    const char* id=custom?nullptr:FrameForField(key);
     std::vector<std::uint8_t> payload{3};
-    if(!id) {
+    if(!custom&&(key=="LYRICS"||key=="COMMENT")) {
+        if(!text_encoding::ValidUtf8(value,text_encoding::Ascii::NoNull))return false;
+        // ID3v2.4: UTF-8, unknown language, empty terminated description.
+        id=key=="LYRICS"?"USLT":"COMM";payload.insert(payload.end(),{'X','X','X',0});
+    } else if(!id) {
         payload.insert(payload.end(),key.begin(),key.end());payload.push_back(0);
         id="TXXX";
     }
     payload.insert(payload.end(),value.begin(),value.end());
-    Frame(frames,id,payload);
+    Frame(frames,id,payload);return true;
+}
+bool DescribedText(const std::uint8_t* bytes,std::size_t size,std::string& out) {
+    if(size<5||bytes[0]!=3)return false;
+    for(unsigned i=1;i<4;++i)
+        if(!((bytes[i]>='a'&&bytes[i]<='z')||(bytes[i]>='A'&&bytes[i]<='Z')))return false;
+    const auto* split=static_cast<const std::uint8_t*>(std::memchr(bytes+4,0,size-4));
+    if(!split)return false;
+    const std::string_view description(reinterpret_cast<const char*>(bytes+4),std::size_t(split-bytes-4));
+    const std::string_view text(reinterpret_cast<const char*>(split+1),std::size_t(bytes+size-split-1));
+    if(!text_encoding::ValidUtf8(description,text_encoding::Ascii::NoNull)||
+       !text_encoding::ValidUtf8(text,text_encoding::Ascii::NoNull))return false;
+    out.assign(text);return true;
+}
+bool Digits(std::string_view value) {
+    return !value.empty()&&std::all_of(value.begin(),value.end(),[](char c){return c>='0'&&c<='9';});
+}
+std::string NumberTotal(const std::string* number,const std::string* total) {
+    if(!number||!total||!Digits(*total))return {};
+    if(Digits(*number))return *number+"/"+*total;
+    const auto slash=number->find('/');
+    if(slash!=number->npos&&Digits(std::string_view(*number).substr(0,slash))&&number->substr(slash+1)==*total)return *number;
+    return {};
 }
 enum class Mp3Scan {Invalid,Incomplete,Complete,Boundary};
 template<class Bytes>
@@ -227,19 +261,35 @@ bool MakeOwnedMp3(const std::uint8_t* source,std::size_t size,const Tags& tags,
     if(tags.fields.size()>65536||tags.cover.size()>4u*1024u*1024u)return Fail(error,"MP3 metadata exceeds limit");
     try {
         std::vector<std::uint8_t> frames;
-        const std::string* date=nullptr;
-        const std::string* year=nullptr;
-        for(const auto& item:tags.fields) {
-            if(item.first=="DATE"&&!item.second.empty()&&!date)date=&item.second;
-            if(item.first=="YEAR"&&!item.second.empty()&&!year)year=&item.second;
-        }
-        if(!date)date=year;
+        const auto first=[&](const char* key,bool populated=true) -> const std::string* {
+            for(const auto& item:tags.fields)if(item.first==key&&(!populated||!item.second.empty()))return &item.second;
+            return nullptr;
+        };
+        const auto* date=first("DATE");if(!date)date=first("YEAR");
+        const auto* lyrics=first("LYRICS");if(!lyrics)lyrics=first("UNSYNCEDLYRICS");
+        if(!lyrics)lyrics=first("LYRICS",false);
+        if(!lyrics)lyrics=first("UNSYNCEDLYRICS",false);
+        const auto* track=first("TRACKNUMBER"),*track_total=first("TRACKTOTAL");
+        const auto* disc=first("DISCNUMBER"),*disc_total=first("DISCTOTAL");
+        const auto track_value=NumberTotal(track,track_total),disc_value=NumberTotal(disc,disc_total);
         for(const auto& item:tags.fields) {
             if(item.first.empty()||item.first.size()>4096||item.second.size()>65536)
                 return Fail(error,"MP3 metadata exceeds limit");
             // DATE already contains the year; serialize one TDRC even when both are supplied.
             if((item.first=="DATE"||item.first=="YEAR") && &item.second!=date)continue;
-            TextFrame(frames,item.first,item.second);
+            if((item.first=="TRACKTOTAL"&& &item.second==track_total&&!track_value.empty())||
+               (item.first=="DISCTOTAL"&& &item.second==disc_total&&!disc_value.empty()))continue;
+            if(item.first=="LYRICS"||item.first=="UNSYNCEDLYRICS") {
+                if(&item.second==lyrics) {
+                    if(!TextFrame(frames,"LYRICS",item.second))return Fail(error,"invalid MP3 lyrics text");
+                } else if(!item.second.empty()&&item.second!=*lyrics) {
+                    if(!TextFrame(frames,item.first,item.second,true))return Fail(error,"invalid MP3 lyrics text");
+                }
+            } else {
+                const auto& value=&item.second==track&&!track_value.empty()?track_value:
+                    &item.second==disc&&!disc_value.empty()?disc_value:item.second;
+                if(!TextFrame(frames,item.first,value))return Fail(error,"invalid MP3 comment text");
+            }
             if(frames.size()>kTagLimit)return Fail(error,"MP3 metadata exceeds limit");
         }
         if(!tags.cover.empty()) {
@@ -264,7 +314,7 @@ bool AddMp3TextFrame(const std::vector<std::uint8_t>& source,const std::string& 
     if(source.size()<10 || source.size()>kFileLimit || std::memcmp(source.data(),"ID3\x04\x00\x00",6) ||
        !ReadId3Syncsafe(source.data()+6,tag_size) || tag_size>source.size()-10)return false;
     std::vector<std::uint8_t> frame;
-    TextFrame(frame,key,value);
+    if(!TextFrame(frame,key,value))return false;
     if(frame.size()>kTagLimit || tag_size>kTagLimit-frame.size() || frame.size()>kFileLimit-source.size())return false;
     output.assign(source.begin(),source.begin()+6);
     Syncsafe(output,tag_size+frame.size());
@@ -297,8 +347,25 @@ Mp3InspectionResult InspectOwnedMp3Result(const std::uint8_t* bytes,std::size_t 
                 return Fail(error,"invalid ID3 frame size");
             const char* id=reinterpret_cast<const char*>(bytes+at);const auto* data=bytes+at+10;
             if(const auto* name=FieldForFrame(id)) {
+                if(!OriginalTextFrame(id)&&(bytes[at+9]||(length&&data[0]<3))) {
+                    at+=10+length;continue; // Newly recognized legacy encodings remain opaque.
+                }
                 std::string value;if(!Text(data,length,value))return Fail(error,"unsupported ID3 text");
-                tags.fields.push_back({name,std::move(value)});
+                const auto slash=value.find('/');
+                if((!std::memcmp(id,"TRCK",4)||!std::memcmp(id,"TPOS",4))&&slash!=value.npos&&
+                   Digits(std::string_view(value).substr(0,slash))&&Digits(std::string_view(value).substr(slash+1))) {
+                    tags.fields.push_back({name,value.substr(0,slash)});
+                    tags.fields.push_back({!std::memcmp(id,"TRCK",4)?"TRACKTOTAL":"DISCTOTAL",value.substr(slash+1)});
+                } else tags.fields.push_back({name,std::move(value)});
+            } else if(!std::memcmp(id,"USLT",4)||!std::memcmp(id,"COMM",4)) {
+                if(bytes[at+9]) {at+=10+length;continue;} // Unsupported formats remain opaque.
+                if(!length||data[0]>3)return Fail(error,"unsupported ID3 described text");
+                // Other valid encodings remain opaque, as before this reader
+                // learned the UTF-8 frames emitted by new captures.
+                if(data[0]==3) {
+                    std::string value;if(!DescribedText(data,length,value))return Fail(error,"invalid ID3 described text");
+                    tags.fields.push_back({!std::memcmp(id,"USLT",4)?"LYRICS":"COMMENT",std::move(value)});
+                }
             } else if(!std::memcmp(id,"TXXX",4)) {
                 if(!length||data[0]!=3)return Fail(error,"unsupported ID3 custom text");
                 const auto* split=static_cast<const std::uint8_t*>(std::memchr(data+1,0,length-1));

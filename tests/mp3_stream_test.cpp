@@ -1,4 +1,6 @@
 #include "../native/media/mp3_stream.h"
+#include "../native/media/mp3_header.h"
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -65,7 +67,129 @@ static size_t frame_count(const std::vector<uint8_t>& bytes,size_t audio_offset,
     }
     return count;
 }
+static std::vector<uint8_t> frame_payload(const std::vector<uint8_t>& bytes,size_t audio_offset,const char* id) {
+    for(size_t at=10;at+10<=audio_offset;) {
+        size_t size=0;check(ReadId3Syncsafe(bytes.data()+at+4,size)&&size<=audio_offset-at-10,"bounded raw ID3 payload");
+        if(!memcmp(bytes.data()+at,id,4))return {bytes.begin()+at+10,bytes.begin()+at+10+size};
+        at+=10+size;
+    }
+    return {};
+}
+static std::vector<uint8_t> described_payload(const std::string& text) {
+    std::vector<uint8_t> payload{3,'X','X','X',0};payload.insert(payload.end(),text.begin(),text.end());return payload;
+}
+static std::vector<uint8_t> with_raw_frame(const char* id,const std::vector<uint8_t>& payload,uint8_t format_flags=0) {
+    const auto audio=frame(0xfb,0x90,417);
+    Tags tags;tags.fields={{"HISTORY_COMPLETE_LISTEN","1"},{"HISTORY_CAPTURE","native compressed MP3 input"},{"HISTORY_SAMPLES","1152"}};
+    std::vector<uint8_t> bytes;std::string error;
+    check(MakeOwnedMp3(audio.data(),audio.size(),tags,bytes,error),"raw frame owned fixture");
+    std::vector<uint8_t> raw(10);memcpy(raw.data(),id,4);syncsafe(raw.data()+4,payload.size());raw[9]=format_flags;append(raw,payload);
+    size_t size=0;check(ReadId3Syncsafe(bytes.data()+6,size),"raw frame initial tag size");
+    bytes.insert(bytes.begin()+10,raw.begin(),raw.end());syncsafe(bytes.data()+6,size+raw.size());return bytes;
+}
+static void described_frame_validation() {
+    for(const auto* id:{"USLT","COMM"})for(const auto& payload:std::vector<std::vector<uint8_t>>{
+        {},{3,'e','n','g'},{3,'e','n','g','x'},{3,'e','0','g',0,'x'},
+        {3,'e','n','g',0,0xc0,0x80},{3,'e','n','g',0xed,0xa0,0x80,0,'x'},
+        {3,'e','n','g',0,'a',0,'b'},{4,'e','n','g',0,'x'}}) {
+        const auto bytes=with_raw_frame(id,payload);Mp3Info info;Tags tags;std::string error;
+        check(InspectOwnedMp3Result(bytes.data(),bytes.size(),info,tags,error)==Mp3InspectionResult::Invalid&&!error.empty(),
+              "malformed UTF-8 language/descriptor/text framing is rejected");
+    }
+    for(const auto* key:{"LYRICS","COMMENT"})for(const auto& value:{std::string("a\0b",3),std::string("\xc0\x80")}) {
+        const auto bytes=source();Tags tags;tags.fields={{key,value}};std::vector<uint8_t> owned;std::string error;
+        check(!MakeOwnedMp3(bytes.data(),bytes.size(),tags,owned,error)&&owned.empty()&&!error.empty(),
+              "new described frames never emit invalid UTF-8 or embedded NUL text");
+    }
+    // These encodings were previously opaque. New recognition must not disable
+    // an older owned recording or make Saved-date insertion rewrite its bytes.
+    for(const auto* id:{"USLT","COMM","TPOS","TSRC","TPUB","TCOM","TCOP","TLAN","TPE4","TPE3","TSSE"})
+        for(unsigned encoding:{0u,1u,2u}) {
+            const bool described=!strcmp(id,"USLT")||!strcmp(id,"COMM");
+            std::vector<uint8_t> payload{uint8_t(encoding)};
+            if(described)payload.insert(payload.end(),{'e','n','g'});
+            if(encoding==1)payload.insert(payload.end(),{0xff,0xfe});
+            if(described) {
+                payload.push_back(0);if(encoding)payload.push_back(0);
+                if(encoding==1)payload.insert(payload.end(),{0xff,0xfe});
+            }
+            if(encoding==2)payload.push_back(0);
+            payload.push_back(!strcmp(id,"TPOS")?'2':'x');if(encoding==1)payload.push_back(0);
+            const auto bytes=with_raw_frame(id,payload);Mp3Info before,after;Tags tags;std::string error;
+            check(InspectOwnedMp3Result(bytes.data(),bytes.size(),before,tags,error)==Mp3InspectionResult::Valid,
+                  "newly recognized Latin1/UTF16 frames retain prior opaque compatibility");
+            std::vector<uint8_t> updated;
+            check(AddMp3TextFrame(bytes,"HISTORY_SAVED_UTC","2026-12-25T12:00:00Z",updated)&&
+                InspectOwnedMp3Result(updated.data(),updated.size(),after,tags,error)==Mp3InspectionResult::Valid&&
+                field(tags,"HISTORY_SAVED_UTC")=="2026-12-25T12:00:00Z","Saved-date backfill accepts legacy opaque encodings");
+            check(std::equal(bytes.begin()+10,bytes.end(),updated.begin()+10+updated.size()-bytes.size())&&
+                before.audio_size==after.audio_size,"Saved-date insertion preserves every original frame and audio byte");
+        }
+    for(const auto* key:{"LYRICS","UNSYNCEDLYRICS","COMMENT","DISCNUMBER"}) {
+        std::vector<uint8_t> payload{3};payload.insert(payload.end(),key,key+strlen(key));payload.push_back(0);
+        payload.insert(payload.end(),{'l','e','g','a','c','y'});
+        const auto bytes=with_raw_frame("TXXX",payload);Mp3Info info;Tags tags;std::string error;
+        check(InspectOwnedMp3Result(bytes.data(),bytes.size(),info,tags,error)==Mp3InspectionResult::Valid&&field(tags,key)=="legacy",
+              "legacy custom text field names retain their original reader semantics");
+    }
+    for(const auto* id:{"USLT","COMM","TPUB","TPOS"}) {
+        std::vector<uint8_t> payload{7,3}; // Group ID precedes the encoded frame body.
+        if(!strcmp(id,"USLT")||!strcmp(id,"COMM"))payload.insert(payload.end(),{'e','n','g',0});
+        payload.push_back('x');
+        const auto bytes=with_raw_frame(id,payload,0x40);Mp3Info info;Tags tags;std::string error;
+        check(InspectOwnedMp3Result(bytes.data(),bytes.size(),info,tags,error)==Mp3InspectionResult::Valid,
+              "newly recognized grouped frames retain prior opaque compatibility");
+        std::vector<uint8_t> updated;
+        check(AddMp3TextFrame(bytes,"HISTORY_SAVED_UTC","2026-12-25T12:00:00Z",updated)&&
+            InspectOwnedMp3Result(updated.data(),updated.size(),info,tags,error)==Mp3InspectionResult::Valid&&
+            std::equal(bytes.begin()+10,bytes.end(),updated.begin()+10+updated.size()-bytes.size()),
+            "Saved-date insertion preserves grouped frame headers, group IDs and audio exactly");
+    }
+}
+static void standard_metadata() {
+    const auto bytes=source();
+    const std::string words="Synthetic transcript\nUTF-8: \xe9\x9f\xb3\xe6\xa5\xbd";
+    Tags tags;tags.fields={{"LYRICS",words},{"UNSYNCEDLYRICS",words},{"COMMENT","Synthetic comment\n\xc3\xa9"},
+        {"TRACKNUMBER","4"},{"TRACKTOTAL","12"},{"DISCNUMBER","2"},{"DISCTOTAL","3"},
+        {"ISRC","TEST00000001"},{"PUBLISHER","Fixture publisher"},{"COMPOSER","Fixture composer"},
+        {"COPYRIGHT","2026 Fixture"},{"LANGUAGE","eng"},{"REMIXER","Fixture remixer"},
+        {"CONDUCTOR","Fixture conductor"},{"ENCODER","Synthetic fixture encoder"},
+        {"HISTORY_CAPTURE","native compressed MP3 input"},{"DATE","2026-12-25"},{"YEAR","2026"}};
+    std::vector<uint8_t> owned;std::string error;Mp3Info info;Tags inspected;
+    check(MakeOwnedMp3(bytes.data(),bytes.size(),tags,owned,error)&&
+        InspectOwnedMp3Result(owned.data(),owned.size(),info,inspected,error)==Mp3InspectionResult::Valid,"standard metadata round trip");
+    check(frame_count(owned,info.audio_offset,"USLT")==1&&
+        frame_payload(owned,info.audio_offset,"USLT")==described_payload(words),"one UTF-8 USLT with language and empty terminated descriptor");
+    check(frame_payload(owned,info.audio_offset,"COMM")==described_payload(field(tags,"COMMENT")),"COMM has language and empty terminated descriptor");
+    for(const auto& mapping:std::vector<std::pair<const char*,const char*>>{
+        {"DISCNUMBER","TPOS"},{"ISRC","TSRC"},{"PUBLISHER","TPUB"},{"COMPOSER","TCOM"},
+        {"COPYRIGHT","TCOP"},{"LANGUAGE","TLAN"},{"REMIXER","TPE4"},{"CONDUCTOR","TPE3"},{"ENCODER","TSSE"}}) {
+        auto expected=field(tags,mapping.first);if(!strcmp(mapping.first,"DISCNUMBER"))expected="2/3";
+        std::vector<uint8_t> payload{3};payload.insert(payload.end(),expected.begin(),expected.end());
+        check(frame_count(owned,info.audio_offset,mapping.second)==1&&frame_payload(owned,info.audio_offset,mapping.second)==payload,
+              "standard field uses its assigned ID3 text frame");
+        check(field(inspected,mapping.first)==field(tags,mapping.first),"standard field reader round trip");
+    }
+    check(frame_payload(owned,info.audio_offset,"TRCK")==std::vector<uint8_t>({3,'4','/','1','2'})&&
+        field(inspected,"TRACKNUMBER")=="4"&&field(inspected,"TRACKTOTAL")=="12"&&field(inspected,"DISCTOTAL")=="3",
+        "track and disc totals use standard number/total composites");
+    check(frame_count(owned,info.audio_offset,"TXXX")==1&&frame_count(owned,info.audio_offset,"TDRC")==1&&
+        field(inspected,"HISTORY_CAPTURE")==field(tags,"HISTORY_CAPTURE")&&field(inspected,"LYRICS")==words&&
+        field(inspected,"COMMENT")==field(tags,"COMMENT"),"technical custom fields remain TXXX without duplicate lyrics or dates");
+    check(info.audio_size==bytes.size()-53&&!memcmp(owned.data()+info.audio_offset,bytes.data()+53,info.audio_size),"standard metadata leaves every audio byte unchanged");
+    tags.fields={{"LYRICS",words},{"UNSYNCEDLYRICS","Distinct original text"}};
+    check(MakeOwnedMp3(bytes.data(),bytes.size(),tags,owned,error)&&
+        InspectOwnedMp3Result(owned.data(),owned.size(),info,inspected,error)==Mp3InspectionResult::Valid&&
+        frame_count(owned,info.audio_offset,"USLT")==1&&field(inspected,"LYRICS")==words&&
+        field(inspected,"UNSYNCEDLYRICS")=="Distinct original text","different genuine lyric aliases retain both values without duplicate USLT identities");
+    tags.fields={{"UNSYNCEDLYRICS",words}};
+    check(MakeOwnedMp3(bytes.data(),bytes.size(),tags,owned,error)&&
+        InspectOwnedMp3Result(owned.data(),owned.size(),info,inspected,error)==Mp3InspectionResult::Valid&&
+        frame_count(owned,info.audio_offset,"USLT")==1&&field(inspected,"LYRICS")==words,"unsynced alias alone uses standard USLT");
+}
 int main() {
+    standard_metadata();
+    described_frame_validation();
     {
         const auto bytes=source();
         const std::vector<std::vector<std::pair<std::string,std::string>>> dates{

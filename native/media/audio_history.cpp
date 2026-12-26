@@ -34,6 +34,7 @@
 #include "metadata_update_core.h"
 #include "media_session.h"
 #include "recording_metadata.h"
+#include "recording_provenance.h"
 #include "retired_match_evidence.h"
 #include "../tooling/retry_schedule.h"
 #include "../tooling/windows_handle.h"
@@ -856,6 +857,7 @@ struct Capture : PublicationState {
     // Keep the native bytes until publication, including after encoder failure.
     Mp3Conversion pcm_mode=Mp3Conversion::Off;
     Mp3EncodingSettings pcm_settings;
+    Quality pcm_source_quality;
     std::unique_ptr<Mp3Encoder> pcm_encoder;
     bool pcm_rejected=false,pcm_callback_complete=false,pcm_native_flac=false;
     uint64_t pcm_begin_sequence=0,pcm_end_sequence=0,pcm_generation=0,pcm_confirmed_generation=0;
@@ -1287,12 +1289,12 @@ static void TraceCaptureDisposition(const Capture& capture,const char* event,con
     }
     if(!DebugLoggingEnabled()&&!stream_dump::Enabled())return;
     char line[1600];snprintf(line,sizeof(line),
-        "capture_disposition capture=%llu epoch=%u event=%s reason=%s bytes=%llu buffer_bytes=%zu frames_or_pages=%llu source_samples=%llu declared_flac_samples=%llu source_duration_ms=%.6f source_covered_duration_ms=%.6f final_validation=%d validation_reason=%s metadata=%llu exact_identity=%d reader_ambiguous=%d fallback_ambiguous=%d retention_start=%llu decoded_flac_samples=%llu decoded_flac_frames=%u compressed_flac_complete=%d reader_reason=%s flac_reader_reason=%s flac_reader_offset=%zu flac_duplicate_frames=%llu flac_interrupted_bytes=%llu reader_detail=\"%s\"",
+        "capture_disposition capture=%llu epoch=%u event=%s reason=%s bytes=%llu buffer_bytes=%zu frames_or_pages=%llu source_samples=%llu declared_flac_samples=%llu source_duration_ms=%.6f source_covered_duration_ms=%.6f capture_seconds=%.3f final_validation=%d validation_reason=%s metadata=%llu exact_identity=%d reader_ambiguous=%d fallback_ambiguous=%d retention_start=%llu decoded_flac_samples=%llu decoded_flac_frames=%u compressed_flac_complete=%d reader_reason=%s flac_reader_reason=%s flac_reader_offset=%zu flac_duplicate_frames=%llu flac_interrupted_bytes=%llu reader_detail=\"%s\"",
         static_cast<unsigned long long>(capture.capture_token),capture.capture_epoch,event,reason,
         static_cast<unsigned long long>(capture.bytes),capture.data.size(),
         static_cast<unsigned long long>(capture.SourceUnits()),static_cast<unsigned long long>(capture.Samples()),
         static_cast<unsigned long long>(capture.lossless?capture.flac.total_samples:0),
-        DeclaredCaptureDuration(capture)*1000,capture.Duration()*1000,capture.final_validation,
+        DeclaredCaptureDuration(capture)*1000,capture.Duration()*1000,std::max(0.0,capture.finished-capture.born),capture.final_validation,
         capture.final_validation<0?"not-evaluated":capture.validation_reason,
         static_cast<unsigned long long>(capture.association?capture.association->generation:0),
         capture.exact_identity,capture.ambiguous,capture.fallback_ambiguous,
@@ -1741,23 +1743,11 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
       {"TRACKNUMBER",std::to_string(heard.media.track)},
       {"HISTORY_COMPLETE_STREAM","1"},{"HISTORY_TRANSCODED",c.transcoded?"1":"0"},
       {"HISTORY_PLAYBACK_SOURCE",heard.media.source==MediaSource::Spotify?"spotify":"windows"},
-      {"HISTORY_SAMPLES",std::to_string(c.Samples())},
-      {"HISTORY_SAMPLE_RATE",std::to_string(quality.rate)},
-      {"HISTORY_BITS_PER_SAMPLE",std::to_string(quality.bits)},
-      {"HISTORY_NOMINAL_BITRATE",std::to_string(quality.bitrate)},
+      {"HISTORY_SOURCE_QUALITY",SourceQualityDescription(c.transcoded?c.pcm_source_quality:quality)},
       {"HISTORY_MEDIA_DURATION",std::to_string(heard.media.duration)},
-      {"HISTORY_SOURCE_PAGES",std::to_string(c.SourceUnits())},
-      {"HISTORY_SOURCE_BYTES",std::to_string(c.bytes)},
-      {"HISTORY_CAPTURE_SECONDS",std::to_string(c.finished-c.born)},
       {"HISTORY_SAVED_UTC",Utf8(stamp)},{"HISTORY_CAPTURE",c.Source()}};
-    if(c.transcoded) {
-        tags.fields.push_back({"HISTORY_PCM_INPUT_SAMPLES",std::to_string(c.pcm_source_samples)});
-        tags.fields.push_back({"HISTORY_MP3_CONVERSION",std::to_string(unsigned(c.pcm_mode))});
-        tags.fields.push_back({"HISTORY_MP3_ENCODER_QUALITY",std::to_string(c.pcm_settings.encoder_quality)});
-        tags.fields.push_back({"HISTORY_MP3_RATE_CONTROL",std::to_string(unsigned(c.pcm_settings.mode))});
-        tags.fields.push_back({"HISTORY_MP3_VBR_QUALITY",std::to_string(c.pcm_settings.vbr_quality)});
-        tags.fields.push_back({"HISTORY_MP3_TARGET_BITRATE",std::to_string(c.pcm_settings.bitrate)});
-    }
+    if(c.mp3)tags.fields.push_back({"HISTORY_SAMPLES",std::to_string(c.Samples())});
+    if(c.transcoded)tags.fields.push_back({"HISTORY_ENCODER",Mp3EncoderDescription(c.pcm_settings)});
     if(!heard.media.genre.empty())tags.fields.push_back({"GENRE",Utf8(heard.media.genre)});
     EnrichTags(heard.media,tags);
     // Use the same RAM-only canonical catalog as Song probing. Enrichment may
@@ -4316,6 +4306,7 @@ static bool PreparePcmPublication(Capture& candidate,bool unmatched) {
                     RejectPcmConversion(candidate,error.empty()?"encoded-MP3-validation":error.c_str());
                 } else {
                     candidate.pcm_encoder.reset();
+                    candidate.pcm_source_quality=candidate.Encoding();
                     candidate.original_publication.emplace(std::move(static_cast<PublicationState&>(candidate)));
                     static_cast<PublicationState&>(candidate)=PublicationState{};
                     candidate.publication_source=std::move(encoded);
