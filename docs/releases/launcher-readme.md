@@ -21,16 +21,17 @@ needed.
 
 Keep `libmp3lame.dll` beside `Floggfy.dll` after extracting the launcher ZIP. Select
 **MP3 Conversion → Enabled** before playing a track from the beginning.
-**Quality** offers LAME V0 (recommended) and CBR 256/320 kbps. **Output** selects
+**Quality** offers VBR V0 (Best), V1, V2, ABR 256, CBR 320/256 and Custom INI. **Output** selects
 the MP3 folder and whether to keep the original format too. **Encoding** offers
-Post (after matching, default) and Pre (real time). Post converts the complete,
+Pre (real time, default) and Post (after matching). Post converts the complete,
 matched recording; Pre uses playback PCM and saves after validation and matching.
 Both preserve the original duration during playback speedup. Without the encoder,
 the conversion menu is hidden. `[MP3] Enabled=0` disables conversion;
-`Quality=0` selects V0, `1` selects CBR 256, `2` selects CBR 320 and `3` uses
-the custom `[Media-Encoder]` settings. That section supports V0–V9, CBR/ABR
+`Quality=0` selects V0, `1` selects CBR 256, `2` selects CBR 320, `3` uses
+Custom INI, `4` selects V1, `5` selects V2 and `6` selects ABR 256.
+The custom `[Media-Encoder]` settings support V0–V9, CBR/ABR
 bitrates, bitrate limits and frequency filters. Its `Timing=0` selects Post and
-`Timing=1` selects Pre; the INI explains each setting.
+`Timing=1` selects Pre (default); the INI explains each setting.
 New recordings store their original source quality; converted MP3s also name
 the LAME preset with explicit VBR, ABR or CBR labeling.
 

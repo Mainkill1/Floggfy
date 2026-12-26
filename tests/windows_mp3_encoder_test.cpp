@@ -14,7 +14,7 @@ static std::vector<unsigned char> Encode(Mp3Conversion mode,unsigned rate,size_t
     uint32_t seed=8123;
     for(size_t i=0;i<frames;++i) {
         seed=seed*1664525+1013904223;
-        // Alternate low and high complexity so V0 must adapt actual audio frames.
+        // Alternate low and high complexity so VBR/ABR must adapt audio frames.
         pcm[i*2]=i>=frames/3&&i<frames*2/3?
             float(int(seed>>8)-8388608)/16777216.f:float(std::sin(i*0.037)*0.25);
         pcm[i*2+1]=float(std::sin(i*0.017)*0.2);
@@ -72,6 +72,28 @@ static std::vector<unsigned char> Encode(Mp3Conversion mode,unsigned rate,size_t
         assert(bitrate_mask&&(bitrate_mask&(bitrate_mask-1)));
     return output;
 }
+static void BuiltinProfiles() {
+    constexpr struct {Mp3Conversion mode;Mp3RateControl control;unsigned value;} expected[]={
+        {Mp3Conversion::V0,Mp3RateControl::Vbr,0},{Mp3Conversion::V1,Mp3RateControl::Vbr,1},
+        {Mp3Conversion::V2,Mp3RateControl::Vbr,2},{Mp3Conversion::Abr256,Mp3RateControl::Abr,256},
+        {Mp3Conversion::Cbr320,Mp3RateControl::Cbr,320},{Mp3Conversion::Cbr256,Mp3RateControl::Cbr,256}
+    };
+    for(unsigned rate:{44100u,48000u}) {
+        std::vector<unsigned char> previous_vbr;
+        for(const auto& preset:expected) {
+            Mp3EncodingSettings settings;settings.mode=preset.control;
+            if(preset.control==Mp3RateControl::Vbr)settings.vbr_quality=preset.value;
+            else settings.bitrate=preset.value;
+            assert(Mp3SettingsFor(preset.mode,{})==settings);
+            const auto streamed=Encode(preset.mode,rate,137);
+            assert(streamed==Encode(preset.mode,rate,96000));
+            assert(streamed==Encode(Mp3Conversion::Custom,rate,137,settings));
+            if(preset.control==Mp3RateControl::Vbr) {
+                assert(previous_vbr.empty()||streamed!=previous_vbr);previous_vbr=streamed;
+            }
+        }
+    }
+}
 static void CustomSettings() {
     Mp3EncodingSettings settings;
     settings.mode=Mp3RateControl::Cbr;
@@ -97,14 +119,17 @@ static void CustomSettings() {
     settings.mode=Mp3RateControl::Abr;
     Encode(Mp3Conversion::Custom,44100,137,settings);
     // Every built-in profile discards custom controls except encoder effort.
-    for(auto mode:{Mp3Conversion::V0,Mp3Conversion::Cbr256,Mp3Conversion::Cbr320}) {
-        assert(Encode(mode,48000,137,settings)==Encode(mode,48000,137));
-    }
+    settings.encoder_quality=7;settings.bitrate=145;settings.vbr_quality=8;
+    Mp3EncodingSettings effort;effort.encoder_quality=settings.encoder_quality;
     assert(Mp3SettingsFor(Mp3Conversion::Custom,settings)==settings);
-    for(auto mode:{Mp3Conversion::V0,Mp3Conversion::Cbr256,Mp3Conversion::Cbr320}) {
-        const auto profile=Mp3SettingsFor(mode,settings);
+    for(const auto& preset:kMp3Profiles) {
+        if(preset.mode==Mp3Conversion::Custom)continue;
+        assert(Encode(preset.mode,48000,137,settings)==Encode(preset.mode,48000,137,effort));
+        const auto profile=Mp3SettingsFor(preset.mode,settings);
         assert(profile.encoder_quality==settings.encoder_quality&&!profile.min_bitrate&&!profile.max_bitrate&&
-               !profile.lowpass_hz&&!profile.highpass_hz&&profile.vbr_quality==0);
+               !profile.lowpass_hz&&!profile.highpass_hz&&profile.mode==preset.control&&
+               profile.vbr_quality==(preset.control==Mp3RateControl::Vbr?preset.value:0)&&
+               profile.bitrate==(preset.control==Mp3RateControl::Vbr?192:preset.value));
     }
     Mp3Encoder encoder;std::string error;
     auto invalid=[&](Mp3EncodingSettings value) {
@@ -138,15 +163,13 @@ int main(int argc,char** argv) {
         std::puts("PASS: missing/incompatible optional LAME leaves conversion unavailable");return 0;
     }
     assert(available);
-    for(auto mode:{Mp3Conversion::V0,Mp3Conversion::Cbr256,Mp3Conversion::Cbr320})for(unsigned rate:{44100u,48000u}) {
-        const auto streamed=Encode(mode,rate,137);
-        assert(streamed==Encode(mode,rate,96000));
-    }
+    BuiltinProfiles();
     CustomSettings();
     Mp3Encoder encoder;std::string error;float bad[]={std::numeric_limits<float>::quiet_NaN(),0};
     assert(!encoder.Begin(Mp3Conversion::Cbr320,96000,2,error));
     assert(!encoder.Begin(Mp3Conversion::Off,48000,2,error));
     assert(!encoder.Begin(Mp3Conversion(1),48000,2,error));
+    assert(!encoder.Begin(Mp3Conversion(std::numeric_limits<unsigned>::max()),48000,2,error));
     assert(encoder.Begin(Mp3Conversion::Cbr320,48000,0,error));
     assert(encoder.Begin(Mp3Conversion::Cbr320,48000,9,error));
     assert(!encoder.Begin(Mp3Conversion::Cbr320,48000,10,error));
@@ -155,5 +178,5 @@ int main(int argc,char** argv) {
     assert(!encoder.Push(bad,1,1024,error));
     float silence[8192]{};
     assert(!encoder.Push(silence,8192,0,error));
-    std::puts("PASS: built-in and custom VBR/CBR/ABR, MPEG-1 bitrate bounds and filters, preserved sample rates, exact gapless duration and chunk equivalence, invalid settings, PCM validation and memory limits");
+    std::puts("PASS: V0/V1/V2, ABR256, CBR320/256 and isolated Custom settings; real rate-control tags, bitrate bounds, filters, preserved sample rates, exact gapless duration and chunk equivalence, invalid settings, PCM validation and memory limits");
 }

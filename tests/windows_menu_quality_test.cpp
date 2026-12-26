@@ -523,46 +523,49 @@ int main(int argc,char** argv) {
     assert(Index(&available.child->api,mp3_root_id)==Index(&available.child->api,formats_root_id)+1);
     assert(mp3.entries.size()==4&&mp3.refs==1&&mp3.entries[0].id==mp3_enabled_id&&mp3.entries[0].checked);
     assert(mp3.entries[1].label==L"Quality"&&mp3.entries[2].label==L"Encoding"&&mp3.entries[3].label==L"Output");
-    assert(quality.entries.size()==4&&quality.refs==1&&output.entries.size()==4&&output.refs==1);
-    assert(encoding.entries.size()==2&&encoding.refs==1&&encoding.entries[0].label==L"Post-encode (after match)"&&
-        encoding.entries[1].label==L"Pre-encode (real-time)"&&encoding.entries[0].checked&&!encoding.entries[1].checked);
+    assert(quality.entries.size()==std::size(history::kMp3Profiles)&&quality.refs==1&&output.entries.size()==4&&output.refs==1);
+    assert(encoding.entries.size()==2&&encoding.refs==1&&encoding.entries[0].label==L"Pre-encode (real-time)"&&
+        encoding.entries[1].label==L"Post-encode (after match)"&&encoding.entries[0].checked&&!encoding.entries[1].checked);
+    const wchar_t* expected_profiles[]={L"VBR V0 (Best)",L"VBR V1",L"VBR V2",L"ABR 256 kbps",
+        L"CBR 320 kbps",L"CBR 256 kbps",L"Custom (INI)"};
+    assert(quality.entries.size()==std::size(expected_profiles));
     for(unsigned i=0;i<quality.entries.size();++i) {
-      assert(quality.entries[i].label==mp3_labels[i]&&quality.entries[i].enabled);
-      assert(quality.entries[i].checked==(i==2));
-      assert(quality.entries[i].label.find(L"ABR")==std::wstring::npos);
+      assert(quality.entries[i].label==expected_profiles[i]&&quality.entries[i].enabled);
+      assert(quality.entries[i].id==first_mp3_id+int(i));
+      assert(quality.entries[i].id>=cef_menu::kUserCommandFirst&&quality.entries[i].id<=cef_menu::kUserCommandLast);
+      assert(quality.entries[i].checked==(history::kMp3Profiles[i].mode==Mp3Conversion::Cbr320));
     }
-    assert(quality.entries[0].label==L"V0 (Recommended)"&&quality.entries[3].label==L"Custom (INI)");
     assert(output.entries[0].checked&&!output.entries[1].checked&&!output.entries[3].checked);
     const auto native=history::GetSettings();
-    for(unsigned selected=0;selected<std::size(mp3_profiles);++selected) {
+    for(unsigned selected=0;selected<std::size(history::kMp3Profiles);++selected) {
       const auto before=history::GetSettings();
       Retain(&quality.api.base);Execute(&wrapped.api,&quality.api,first_mp3_id+int(selected),0);
       const auto after=history::GetSettings();
-      assert(after.mp3_conversion==mp3_profiles[selected]&&history::Mp3ConversionMode()==mp3_profiles[selected]);
+      assert(after.mp3_conversion==history::kMp3Profiles[selected].mode&&history::Mp3ConversionMode()==history::kMp3Profiles[selected].mode);
       assert(after.capture_epoch==before.capture_epoch+1&&after.artifact_revision==before.artifact_revision+1);
       assert(after.ogg==native.ogg&&after.flac==native.flac&&after.aac==native.aac&&after.podcasts==native.podcasts);
       assert(quality.refs==1);
-      for(unsigned i=0;i<std::size(mp3_profiles);++i)assert(quality.entries[i].checked==(i==selected));
-      assert(history::FlushSettings(5000)&&GetPrivateProfileIntW(L"MP3",L"Quality",99,ini.c_str())==selected);
+      for(unsigned i=0;i<std::size(history::kMp3Profiles);++i)assert(quality.entries[i].checked==(i==selected));
+      assert(history::FlushSettings(5000)&&GetPrivateProfileIntW(L"MP3",L"Quality",99,ini.c_str())==history::kMp3Profiles[selected].ini);
     }
     const auto before_timing=history::GetSettings();
-    Retain(&encoding.api.base);Execute(&wrapped.api,&encoding.api,mp3_pre_encode_id,0);
-    assert(history::GetSettings().mp3_timing==1&&history::Mp3RealtimeEnabled()&&!encoding.entries[0].checked&&encoding.entries[1].checked);
     Retain(&encoding.api.base);Execute(&wrapped.api,&encoding.api,mp3_post_encode_id,0);
-    assert(history::GetSettings().mp3_timing==0&&!history::Mp3RealtimeEnabled()&&encoding.entries[0].checked&&!encoding.entries[1].checked);
+    assert(history::GetSettings().mp3_timing==0&&!history::Mp3RealtimeEnabled()&&!encoding.entries[0].checked&&encoding.entries[1].checked);
+    Retain(&encoding.api.base);Execute(&wrapped.api,&encoding.api,mp3_pre_encode_id,0);
+    assert(history::GetSettings().mp3_timing==1&&history::Mp3RealtimeEnabled()&&encoding.entries[0].checked&&!encoding.entries[1].checked);
     assert(history::GetSettings().capture_epoch==before_timing.capture_epoch+2&&history::GetSettings().artifact_revision==before_timing.artifact_revision+2);
     assert(history::GetSettings().mp3_conversion==Mp3Conversion::Custom&&history::FlushSettings(5000));
-    assert(GetPrivateProfileIntW(L"Media-Encoder",L"Timing",99,ini.c_str())==0);
-    assert(history::SetMp3Timing(1));
+    assert(GetPrivateProfileIntW(L"Media-Encoder",L"Timing",99,ini.c_str())==1);
+    assert(history::SetMp3Timing(0));
     Retain(&encoding.api.base);WillShow(&wrapped.api,&encoding.api);
     assert(!encoding.entries[0].checked&&encoding.entries[1].checked&&encoding.refs==1);
-    assert(history::SetMp3Timing(0));
+    assert(history::SetMp3Timing(1));
     Retain(&mp3.api.base);Execute(&wrapped.api,&mp3.api,mp3_enabled_id,0);
     assert(!history::GetSettings().mp3_enabled&&!mp3.entries[0].checked&&history::Mp3ConversionMode()==Mp3Conversion::Off);
     assert(history::GetSettings().mp3_conversion==Mp3Conversion::Custom);
     assert(history::SetMp3Conversion(Mp3Conversion::V0));
     Retain(&quality.api.base);WillShow(&wrapped.api,&quality.api);
-    for(unsigned i=0;i<std::size(mp3_profiles);++i)assert(quality.entries[i].checked==(i==0));
+    for(unsigned i=0;i<std::size(history::kMp3Profiles);++i)assert(quality.entries[i].checked==(i==0));
     Retain(&mp3.api.base);Execute(&wrapped.api,&mp3.api,mp3_enabled_id,0);
     Retain(&encoding.api.base);Execute(&wrapped.api,&encoding.api,mp3_pre_encode_id,0);
     assert(history::GetSettings().mp3_enabled&&mp3.entries[0].checked&&history::Mp3ConversionMode()==Mp3Conversion::V0);
@@ -593,7 +596,7 @@ int main(int argc,char** argv) {
     assert(history::GetSettings().generation==generation&&history::GetSettings().mp3_conversion==Mp3Conversion::V0&&mp3_location_picker_calls==1);
     assert(history::GetSettings().mp3_timing==1&&!history::Mp3RealtimeEnabled());
     assert(mp3.refs==1&&quality.refs==1&&encoding.refs==1&&output.refs==1);
-    assert(history::SetMp3Enabled(false)&&history::SetMp3SeparateDirectory(false)&&history::SetMp3Timing(0)&&history::FlushSettings(5000));
+    assert(history::SetMp3Enabled(false)&&history::SetMp3SeparateDirectory(false)&&history::SetMp3Timing(1)&&history::FlushSettings(5000));
   }
   const auto messages_before_heading=message_calls,folders_before_heading=folder_opens;
   Retain(&child.api.base);Execute(&wrapped.api,&child.api,project_id,0);

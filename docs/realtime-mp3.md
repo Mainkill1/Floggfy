@@ -11,7 +11,8 @@ submenus. Disabling conversion retains the selected settings.
 ```ini
 [MP3]
 Enabled=0
-; 0 = LAME V0 (recommended), 1 = CBR 256, 2 = CBR 320, 3 = Custom (INI)
+; 0 = VBR V0 (Best), 1 = CBR 256, 2 = CBR 320, 3 = Custom (INI)
+; 4 = VBR V1, 5 = VBR V2, 6 = ABR 256
 Quality=0
 ; Save the captured original format as well as its MP3 conversion.
 KeepOriginal=0
@@ -20,9 +21,9 @@ SeparateDirectory=0
 OutputDirectory="{SaveDir}/MP3"
 
 [Media-Encoder]
-; 0 = post: convert the complete, matched source (default)
-; 1 = pre: encode PCM in real time, then validate and match before saving
-Timing=0
+; 0 = post: convert the complete, matched source
+; 1 = pre: encode PCM in real time, then validate and match before saving (default)
+Timing=1
 ; Custom mode: 0 = VBR, 1 = CBR, 2 = ABR
 Mode=0
 ; CBR bitrate or ABR target, in kbps
@@ -43,15 +44,19 @@ V0 is LAME's highest quality-based VBR setting. Its bitrate varies with the
 audio; it is not a 320 kbps average target. CBR uses the selected bitrate for
 every MPEG audio frame. All options use the same LAME encoder.
 
-**Encoding → Post (after matching)** is the default. Once the complete native
-recording is validated and matched, the save worker decodes small PCM blocks
-and encodes them with LAME. This adds a decode pass, requires no extra Spotify
-hook and avoids depending on playback PCM timing.
-
-**Encoding → Pre (real time)** reuses PCM from the existing decoder callback.
+**Encoding → Pre (real time)** is the default and reuses PCM from the existing decoder callback.
 The capture worker encodes the chunks as they arrive; it still requires a
 complete, matched source and exact frame counts before saving the MP3. It
 avoids a second decode pass and spreads encoding across playback.
+
+**Encoding → Post (after matching)** converts the complete native recording
+once it is validated and matched. The save worker decodes small PCM blocks and
+encodes them with LAME. This adds a decode pass, requires no extra Spotify hook
+and avoids depending on playback PCM timing. Explicit timing choices are preserved.
+
+The Quality menu offers VBR V0 (Best), VBR V1, VBR V2, ABR 256 kbps,
+CBR 320 kbps, CBR 256 kbps and Custom (INI), in that order. Existing INI
+quality numbers keep their meanings; the three new presets use 4, 5 and 6.
 
 Select **Quality → Custom (INI)** (`[MP3] Quality=3`) to use the
 `[Media-Encoder]` settings. For example, `Mode=1` and `Bitrate=96` select

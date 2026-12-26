@@ -14,7 +14,7 @@ struct Settings {
     bool mp3_enabled=false,mp3_keep_original=false,mp3_separate_directory=false;
     Mp3Conversion mp3_conversion=Mp3Conversion::V0;
     Mp3EncodingSettings mp3_encoder;
-    unsigned mp3_timing=0; // 0=post-encode after matching, 1=pre-encode Spotify PCM.
+    unsigned mp3_timing=1; // 0=post-encode after matching, 1=pre-encode Spotify PCM.
     std::wstring mp3_directory=L"{SaveDir}\\MP3";
     bool read_spotify_disk_cache=true;
     bool fetch_missing_metadata=true;

@@ -93,8 +93,10 @@ bool ValidSettings(const Mp3EncodingSettings& settings) {
 Mp3EncodingSettings Mp3SettingsFor(Mp3Conversion mode,const Mp3EncodingSettings& settings) noexcept {
     if(mode==Mp3Conversion::Custom)return settings;
     Mp3EncodingSettings profile;profile.encoder_quality=settings.encoder_quality;
-    if(mode==Mp3Conversion::Cbr256||mode==Mp3Conversion::Cbr320) {
-        profile.mode=Mp3RateControl::Cbr;profile.bitrate=mode==Mp3Conversion::Cbr256?256:320;
+    if(const auto* preset=FindMp3Profile(mode)) {
+        profile.mode=preset->control;
+        if(preset->control==Mp3RateControl::Vbr)profile.vbr_quality=preset->value;
+        else profile.bitrate=preset->value;
     }
     return profile;
 }
@@ -126,8 +128,7 @@ bool Mp3Encoder::Begin(Mp3Conversion mode,unsigned rate,const Mp3EncodingSetting
     state_.reset();error.clear();
     if(!Mp3EncoderAvailable())return Error(error,"LAME DLL unavailable");
     const auto settings=Mp3SettingsFor(mode,requested);
-    if((mode!=Mp3Conversion::V0&&mode!=Mp3Conversion::Cbr256&&mode!=Mp3Conversion::Cbr320&&mode!=Mp3Conversion::Custom)||
-       !ValidSettings(settings)||(rate!=44100&&rate!=48000))
+    if(!FindMp3Profile(mode)||!ValidSettings(settings)||(rate!=44100&&rate!=48000))
         return Error(error,"Unsupported MP3 conversion settings");
     try {
         auto next=std::make_unique<State>();next->handle=api.init();

@@ -28,7 +28,7 @@ static bool IsMusic(std::wstring root) {
 static volatile LONG downloads_enabled=1,ogg_enabled=1,flac_enabled=1,aac_enabled=0,capture_epoch=0,capture_speed_value=-1,capture_acceleration_available=0,log_level_value=1,networking_enabled=0,connect_logging_enabled=0,hook_diagnostics_enabled=0;
 static volatile LONG log_max_mib_value=5;
 static volatile LONG mp3_conversion_value=LONG(Mp3Conversion::Off);
-static volatile LONG mp3_timing_value=0;
+static volatile LONG mp3_timing_value=1;
 static HANDLE settings_signal=nullptr,persist_done=nullptr;
 // A failed attempt is observable without acknowledging bytes never committed.
 static volatile LONG persisted_generation=-1,failed_generation=-1;
@@ -176,16 +176,16 @@ static bool ReadMp3Options(Settings& target,const settings_file::Snapshot& file)
         pending|=file.readable;
     } else {
         unsigned selected=0;
-        pending|=file.ReadChoice(quality,selected,0,{0,1,2,3});
-        target.mp3_conversion=selected==1?Mp3Conversion::Cbr256:selected==2?Mp3Conversion::Cbr320:
-            selected==3?Mp3Conversion::Custom:Mp3Conversion::V0;
+        pending|=file.ReadChoice(quality,selected,0,{0,1,2,3,4,5,6});
+        const auto* profile=FindMp3Profile(selected);
+        target.mp3_conversion=profile?profile->mode:Mp3Conversion::V0;
     }
     if(!enabled.present&&!quality.present)target.mp3_enabled=legacy_enabled;
     else pending|=file.ReadChoice(enabled,target.mp3_enabled,0,{0,1});
     pending|=file.readable&&settings_file::Find(file.text,L"Conversion",L"[MP3]").present;
     const bool encoder_pending=ReadMediaEncoderOptionsText(target.mp3_encoder,file.text);
     pending|=file.readable&&encoder_pending;
-    pending|=file.ReadChoice(settings_file::Find(file.text,L"Timing",L"[Media-Encoder]"),target.mp3_timing,0,{0,1});
+    pending|=file.ReadChoice(settings_file::Find(file.text,L"Timing",L"[Media-Encoder]"),target.mp3_timing,1,{0,1});
     pending|=file.ReadChoice(settings_file::Find(file.text,L"KeepOriginal",L"[MP3]"),target.mp3_keep_original,0,{0,1});
     pending|=file.ReadChoice(settings_file::Find(file.text,L"SeparateDirectory",L"[MP3]"),target.mp3_separate_directory,0,{0,1});
     const auto directory=settings_file::Find(file.text,L"OutputDirectory",L"[MP3]");
@@ -486,9 +486,8 @@ static DWORD WINAPI PersistSettings(LPVOID) {
                     settings_file::Set(text,option.key,snapshot.*(option.member)?L"1":L"0",L"[Fallbacks]");
                 settings_file::Set(text,L"WindowsPlaybackFallback",snapshot.windows_playback_fallback?L"1":L"0",L"[Fallbacks]");
                 settings_file::Set(text,L"CaptureSpeed",std::to_wstring(snapshot.capture_speed));
-                const unsigned mp3_quality=snapshot.mp3_conversion==Mp3Conversion::Cbr256?1:snapshot.mp3_conversion==Mp3Conversion::Cbr320?2:
-                    snapshot.mp3_conversion==Mp3Conversion::Custom?3:0;
-                settings_file::Set(text,L"Quality",std::to_wstring(mp3_quality),L"[MP3]");
+                const auto* mp3_profile=FindMp3Profile(snapshot.mp3_conversion);
+                settings_file::Set(text,L"Quality",std::to_wstring(mp3_profile?mp3_profile->ini:0),L"[MP3]");
                 settings_file::Erase(text,L"Conversion",L"[MP3]");
                 settings_file::Set(text,L"Enabled",snapshot.mp3_enabled?L"1":L"0",L"[MP3]");
                 settings_file::Set(text,L"KeepOriginal",snapshot.mp3_keep_original?L"1":L"0",L"[MP3]");
@@ -744,7 +743,7 @@ bool SetMp3Timing(unsigned timing) {
     });
 }
 bool SetMp3Conversion(Mp3Conversion mode) {
-    if(mode!=Mp3Conversion::Off&&mode!=Mp3Conversion::V0&&mode!=Mp3Conversion::Cbr256&&mode!=Mp3Conversion::Cbr320&&mode!=Mp3Conversion::Custom)return false;
+    if(mode!=Mp3Conversion::Off&&!FindMp3Profile(mode))return false;
     if(mode==Mp3Conversion::Off)return SetMp3Enabled(false);
     return ChangeSettings([&] {
         if(settings.mp3_conversion!=mode) {

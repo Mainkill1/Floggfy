@@ -204,6 +204,8 @@ int main() {
             bool attenuated=false;
         };
         std::vector<Case> cases{{"V0",history::Mp3Conversion::V0,{}},
+            {"V1",history::Mp3Conversion::V1,{}},{"V2",history::Mp3Conversion::V2,{}},
+            {"ABR 256",history::Mp3Conversion::Abr256,{}},
             {"CBR 256",history::Mp3Conversion::Cbr256,{}},{"CBR 320",history::Mp3Conversion::Cbr320,{}}};
         history::Mp3EncodingSettings settings;settings.mode=history::Mp3RateControl::Cbr;
         settings.bitrate=96;cases.push_back({"custom CBR 96",history::Mp3Conversion::Custom,settings});
