@@ -772,12 +772,14 @@ static Load* GetLoad(Client* self){
 }
 static Client* ObserveClient(Client* client){
  privacy::ObserveClient(client);
- if(!client||client->base.size!=sizeof(Client)){
+ // CEF 158 appends get_input_handler; the existing callback prefix is unchanged.
+ if(!client||client->base.size<sizeof(Client)){
   if(client) {
    if(!display_getter.enabled.load())hooks::compatibility::Publish(hooks::compatibility::Hook::DisplayGetter,hooks::compatibility::Status::Unsupported);
    if(!load_getter.enabled.load())hooks::compatibility::Publish(hooks::compatibility::Hook::LoadGetter,hooks::compatibility::Status::Unsupported);
   }
-  LogEvent(LogKind::Warning,"warning","metadata client ABI unsupported; collector not attached");return client;
+  LogEvent(LogKind::Warning,"warning","metadata client ABI unsupported; collector not attached; bytes="+
+   std::to_string(client?client->base.size:0)+" required="+std::to_string(sizeof(Client)));return client;
  }
  const bool display=display_getter.Install(client->methods[4],reinterpret_cast<void*>(GetDisplay),"display getter");
  const bool load=load_getter.Install(client->methods[14],reinterpret_cast<void*>(GetLoad),"load getter");

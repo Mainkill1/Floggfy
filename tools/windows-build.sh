@@ -12,6 +12,7 @@ build_windows_audio_objects() {
     shift
     x86_64-w64-mingw32-gcc -std=c11 -O2 "$@" -c native/vendor/minimp4/minimp4.c -o "$object_dir/minimp4.o"
     x86_64-w64-mingw32-gcc -std=c11 -O2 "$@" -c native/media/vorbis_headers_stb.c -o "$object_dir/vorbis.o"
+    x86_64-w64-mingw32-gcc -std=c11 -O2 "$@" -c native/media/flac_decode_dr.c -o "$object_dir/flac-decode.o"
     x86_64-w64-mingw32-gcc -std=c11 -O2 -I native/vendor/libogg/include -c native/vendor/libogg/src/framing.c -o "$object_dir/ogg.o"
 }
 

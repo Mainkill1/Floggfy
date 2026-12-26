@@ -4,6 +4,7 @@
 #include "../tooling/windows_path.h"
 #include "../tooling/srw_guard.h"
 #include "../media/existing_quality.h"
+#include "../media/mp3_output.h"
 #include "../media/recording_formats.h"
 #include <windows.h>
 #include <atomic>
@@ -29,7 +30,7 @@ struct DestinationRequest {
     unsigned generation=0;
     bool track_numbers=false,music_folder=false;
     Catalog catalog;
-    std::wstring root;
+    std::wstring root,converted_path;
     std::array<std::wstring,kRecordingFormats.size()> paths;
     std::array<std::wstring,kRecordingFormats.size()*kDuplicatePathsPerFormat> duplicate_paths;
 };
@@ -41,6 +42,10 @@ static void PopulateDestinationPaths(DestinationRequest& request) {
         for(size_t j=0;j<kDuplicatePathsPerFormat;++j)
             request.duplicate_paths[i*kDuplicatePathsPerFormat+j]=j<duplicates.size()?std::move(duplicates[j]):std::wstring{};
     }
+    request.converted_path.clear();
+    const auto settings=GetSettings();
+    if(settings.root==request.root && settings.generation==request.generation && settings.mp3_separate_directory)
+        request.converted_path=OutputPath(ResolveMp3OutputRoot(settings),request.catalog,L".mp3",false,request.track_numbers);
 }
 SRWLOCK destination_lock=SRWLOCK_INIT;
 INIT_ONCE destination_once=INIT_ONCE_STATIC_INIT;
@@ -75,7 +80,7 @@ static bool SameInputs(const DestinationRequest& request,std::uint64_t identity,
 }
 static bool SameRequest(const DestinationRequest& a,const DestinationRequest& b) {
     return a.identity==b.identity && a.generation==b.generation && a.track_numbers==b.track_numbers &&
-        a.paths==b.paths && a.duplicate_paths==b.duplicate_paths && SameCatalog(a.catalog,b.catalog);
+        a.paths==b.paths && a.duplicate_paths==b.duplicate_paths && a.converted_path==b.converted_path && SameCatalog(a.catalog,b.catalog);
 }
 static std::uint64_t IntentKey(std::uint64_t identity,const std::wstring& root,const Catalog& catalog,
                                bool music_folder,unsigned generation,bool track_numbers) {
@@ -185,11 +190,21 @@ static std::wstring ProbeSavedSong(const DestinationRequest& request,Verificatio
         if(CurrentRequest(request)) {cache.unavailable=request;cache.unavailable_updated=GetTickCount64();}
         return {};
     };
+    auto converted=[&]() -> std::wstring {
+        if(!request.converted_path.empty() && CurrentRequest(request)) {
+            RecordingDirectory converted_directory;
+            if(ListRecordingDirectory(request.converted_path,converted_directory,&request.catalog)) {
+                const auto file=ProbeRecordingPaths(std::array<std::wstring,1>{request.converted_path},request,converted_directory,cache);
+                if(!file.empty())return file;
+            }
+        }
+        return unavailable();
+    };
     // Discovery only: one short-lived listing serves every format/alias. A
     // verified cache hit above needs just its live signature, never a listing.
     RecordingDirectory directory;
     if(!CurrentRequest(request))return {};
-    if(!ListRecordingDirectory(request.paths.front(),directory,&request.catalog))return unavailable();
+    if(!ListRecordingDirectory(request.paths.front(),directory,&request.catalog))return converted();
     if(!CurrentRequest(request))return {};
     auto file=ProbeRecordingPaths(request.paths,request,directory,cache);
     if(!file.empty())return file;
@@ -198,14 +213,14 @@ static std::wstring ProbeSavedSong(const DestinationRequest& request,Verificatio
     for(const auto& base:request.paths) {
         if(!CurrentRequest(request))return {};
         const auto resolved=ResolveRecordingDestination(base,request.catalog,request.track_numbers,&directory);
-        if(resolved.state==RecordingDestinationState::Blocked)return unavailable();
+        if(resolved.state==RecordingDestinationState::Blocked)return converted();
     }
     RecordingDirectory duplicate_directory;
     const auto& first_duplicate=request.duplicate_paths.front();
-    if(first_duplicate.empty() || !ListRecordingDirectory(first_duplicate,duplicate_directory,&request.catalog))return unavailable();
+    if(first_duplicate.empty() || !ListRecordingDirectory(first_duplicate,duplicate_directory,&request.catalog))return converted();
     file=ProbeRecordingPaths(request.duplicate_paths,request,duplicate_directory,cache);
     if(!file.empty())return file;
-    return unavailable();
+    return converted();
 }
 static DWORD WINAPI DestinationWorker(void*) {
     VerificationCache cache;

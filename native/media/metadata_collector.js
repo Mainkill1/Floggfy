@@ -466,7 +466,7 @@
   // current item's explicit album artist wins over older cached album lists.
   if(albumCredits.length&&(currentItem||!data.ALBUMARTIST))data.ALBUMARTIST=[...new Set(albumCredits)].join('; ');
   const label=text(own(m,'album_label')||own(m,'label')||own(source,'label')||own(album,'label'));
-  if(label&&label.length<=4096){data.LABEL=label;data.ORGANIZATION=label;}
+  if(label&&label.length<=4096)data.LABEL=label;
   const genres=list(own(m,'genre')||own(m,'genres')||own(source,'genres')||own(album,'genres')||own(album,'genre'));
   if(genres)data.GENRE=genres;
   for(const [tag,key] of [['TRACKNUMBER','number'],['TRACKNUMBER','album_track_number'],['DISCNUMBER','disc_number'],['DISCNUMBER','album_disc_number'],['DISCTOTAL','album_disc_count'],['TRACKTOTAL','album_track_count'],['ISRC','isrc'],['PUBLISHER','publisher'],['LANGUAGE','language'],['COPYRIGHT','copyright']]){
@@ -601,7 +601,6 @@
    for(const record of records)cached(data,record);
    merge(data,item,true); // Current playback snapshot wins over older cached data.
    if(options().lyrics===false)delete data.LYRICS;
-   if(!track&&data.artist&&!data.PUBLISHER)data.PUBLISHER=data.artist;
    snapshots.set(uri,data);if(snapshots.size>64)snapshots.delete(snapshots.keys().next().value);
    emitMetadata(data);
   }catch{debugPrevious=undefined;unavailableTimeline('player-exception');/* Missing caches leave ordinary tags intact. */}

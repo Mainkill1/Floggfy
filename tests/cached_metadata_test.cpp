@@ -25,6 +25,7 @@ int main(int argc, char **argv) {
     assert(m.fields.at("LABEL") == "Example Records" &&
            m.fields.at("COPYRIGHT") == "2024 Example Publishing");
     assert(!m.fields.count("PUBLISHER")); // A record label is not an explicit publishing credit.
+    assert(!m.fields.count("ORGANIZATION"));
     RichMetadata live;
     live.uri = uri;
     live.title = "Song";
@@ -32,9 +33,12 @@ int main(int argc, char **argv) {
     live.artist = "Lead";
     live.duration = 200;
     live.fields["ARTIST"] = "Lead";
+    live.fields["ORGANIZATION"] = "Genuine Organization";
+    live.fields["PUBLISHER"] = "Actual Publisher";
     assert(MergeCachedMetadata(m, live) && live.fields.at("ARTIST") == "Lead; Guest" &&
            live.artist == "Lead" && live.album_uri==m.album_uri &&
            live.fields.at("SPOTIFY_ALBUM_URI")==m.album_uri);
+    assert(live.fields.at("ORGANIZATION")=="Genuine Organization"&&live.fields.at("PUBLISHER")=="Actual Publisher");
     auto stale = m;
     stale.fields["ARTIST"] = "Lead; Old Guest; Other";
     live.fields["ARTIST"] = "Lead; Current Guest";
@@ -70,6 +74,7 @@ int main(int argc, char **argv) {
   std::map<std::string, std::string> complete;
   assert(DecodeCachedAlbum(records.albums, album_uri, complete));
   assert(complete.at("DATE") == "2024-05-06" && complete.at("LABEL") == "Example Records");
+  assert(!complete.count("ORGANIZATION"));
 
   CachedMetadataRecords full;
   for (unsigned i = 0; i < 31; ++i) {

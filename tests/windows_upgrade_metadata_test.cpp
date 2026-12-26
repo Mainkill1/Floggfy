@@ -77,11 +77,13 @@ int main() {
     Tags old;
     old.fields={{"TITLE","Saved title"},{"ARTIST","Artist"},{"ALBUM","Album"},{"SPOTIFY_URI",catalog.spotify_uri},
         {"LYRICS","[00:00.000]Saved synced words"},{"COMMENT","user note"},{"CUSTOM","one"},{"CUSTOM","two"},
-        {"YEAR","1999"},{"HISTORY_COMPLETE_LISTEN","1"},{"HISTORY_CAPTURE","native compressed FLAC input"},{"HISTORY_BITS_PER_SAMPLE","16"}};
+        {"YEAR","1999"},{"HISTORY_SOURCE_QUALITY","FLAC - Lossless - 44.1 kHz - 16-bit"},
+        {"HISTORY_COMPLETE_LISTEN","1"},{"HISTORY_CAPTURE","native compressed FLAC input"},{"HISTORY_BITS_PER_SAMPLE","16"}};
     old.cover=artwork_fixture::jpeg();old.mime="image/jpeg";
     Tags incoming;
     incoming.fields={{"TITLE","Client title"},{"ARTIST","Artist"},{"ALBUM","Album"},{"SPOTIFY_URI",catalog.spotify_uri},
         {"LYRICS","plain incoming words"},{"DATE","2001-02-03"},{"GENRE","Rock"},
+        {"HISTORY_SOURCE_QUALITY","FLAC - Lossless - 44.1 kHz - 24-bit"},
         {"HISTORY_COMPLETE_LISTEN","1"},{"HISTORY_CAPTURE","native compressed FLAC input"},{"HISTORY_BITS_PER_SAMPLE","24"}};
     const Quality better{Codec::Flac,44100,2,24,0};
     // Missing, invalid and smaller fallback artwork must all preserve the old
@@ -103,6 +105,7 @@ int main() {
         assert(Value(inspected.tags,"DATE").empty() && Value(inspected.tags,"GENRE")=="Rock");
         assert(Value(inspected.tags,"FLOGGFY_ARTWORK_SOURCE").empty());
         assert(Value(inspected.tags,"HISTORY_BITS_PER_SAMPLE")=="24");
+        assert(Value(inspected.tags,"HISTORY_SOURCE_QUALITY")=="FLAC - Lossless - 44.1 kHz - 24-bit");
         unsigned custom=0;for(const auto& field:inspected.tags.fields)if(field.first=="CUSTOM")++custom;
         assert(custom==2 && GetFileAttributesW((path+L".previous").c_str())==INVALID_FILE_ATTRIBUTES);
     }
@@ -132,6 +135,8 @@ int main() {
     auto old_vorbis=old,next_vorbis=incoming;
     for(auto* tags:{&old_vorbis,&next_vorbis})for(auto& field:tags->fields)
         if(field.first=="HISTORY_CAPTURE")field.second="native compressed Ogg pages";
+    for(auto& field:old_vorbis.fields)if(field.first=="HISTORY_SOURCE_QUALITY")field.second="OGG - Normal - VBR";
+    for(auto& field:next_vorbis.fields)if(field.first=="HISTORY_SOURCE_QUALITY")field.second="OGG - High - VBR";
     assert(TagOgg(recording_fixture::ogg(),old_vorbis,old_ogg,error));
     assert(TagOgg(recording_fixture::ogg(),next_vorbis,new_ogg,error));
     RecordingFile old_snapshot,incoming_snapshot;
@@ -140,10 +145,17 @@ int main() {
     assert(PreserveUpgradeMetadata(old_ogg,old_snapshot,new_ogg,incoming_snapshot,catalog,merged_ogg,error));
     assert(InspectRecording(merged_ogg.data(),merged_ogg.size(),inspected) && inspected.complete);
     assert(inspected.tags.cover==old.cover && Value(inspected.tags,"LYRICS")==Value(old,"LYRICS"));
+    assert(Value(inspected.tags,"HISTORY_SOURCE_QUALITY")=="OGG - High - VBR");
     assert(Value(inspected.tags,"DATE").empty() && Value(inspected.tags,"COMMENT")=="user note");
     const auto before_packets=Packets(new_ogg),after_packets=Packets(merged_ogg);
     assert(before_packets.size()==after_packets.size());
     for(size_t i=0;i<before_packets.size();++i)if(i!=1)assert(before_packets[i]==after_packets[i]);
+    const auto lossless=Tagged(24,incoming);
+    RecordingFile lossless_snapshot;assert(InspectRecording(lossless.data(),lossless.size(),lossless_snapshot));
+    std::vector<uint8_t> upgraded;
+    assert(PreserveUpgradeMetadata(old_ogg,old_snapshot,lossless,lossless_snapshot,catalog,upgraded,error));
+    assert(InspectRecording(upgraded.data(),upgraded.size(),inspected)&&Audio(upgraded)==Audio(lossless));
+    assert(Value(inspected.tags,"HISTORY_SOURCE_QUALITY")=="FLAC - Lossless - 44.1 kHz - 24-bit");
     // Identity mismatch cannot borrow or overwrite another recording's metadata.
     auto wrong=catalog;wrong.spotify_uri="spotify:track:other";
     const auto retained=Read(path);

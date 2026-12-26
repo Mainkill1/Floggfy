@@ -84,6 +84,15 @@ std::vector<uint8_t> Audio(const Catalog& c,unsigned bits=16,bool ogg=false) {
     assert(ogg?TagOgg(recording_fixture::ogg(),tags,bytes,error):TagFlac(recording_fixture::fixture(44100,bits),tags,bytes,error));
     return bytes;
 }
+std::vector<uint8_t> Mp3Audio(const Catalog& c) {
+    Tags tags;tags.fields={{"TITLE",Utf8(c.title)},{"ARTIST","Artist"},{"ALBUM","Album"},
+        {"SPOTIFY_URI",c.spotify_uri},{"HISTORY_MEDIA_DURATION",std::to_string(c.duration)},
+        {"TRACKNUMBER",std::to_string(c.track)},{"DISCNUMBER",std::to_string(c.disc)},
+        {"HISTORY_COMPLETE_LISTEN","1"},{"HISTORY_CAPTURE","native compressed MP3 input"},{"HISTORY_SAMPLES","4608"}};
+    std::vector<uint8_t> source(417*4,0),bytes;std::string error;
+    for(size_t at=0;at<source.size();at+=417){source[at]=0xff;source[at+1]=0xfb;source[at+2]=0x90;}
+    assert(MakeOwnedMp3(source.data(),source.size(),tags,bytes,error));return bytes;
+}
 void Lookups(const std::wstring& root) {
     const auto c=Song(L"Lookup"),other=Song(L"Other");
     const auto base=OutputPath(root,c,L".flac"),suffix=base.substr(0,base.size()-5)+RecordingSuffix(c)+L".flac";
@@ -266,6 +275,72 @@ void MenuLookup(const std::wstring& root) {
     next.serial--;ResetCounts();assert(ProbeSavedSong(next,cache).empty()&&listings==0&&signature_checks==0);
     CloseHandle(destination_event);destination_event=nullptr;
     destination_enabled=false;
+}
+void ConvertedMenuLookup(const std::wstring& root) {
+    const auto prior=GetSettings();
+    const auto primary_root=root+L"\\Missing primary",converted_root=root+L"-Separate MP3";
+    auto catalog=Song(L"Separate MP3 menu");catalog.duration=4608.0/44100;
+    {ExclusiveSrw guard(history::lock);
+     history::settings.root=primary_root;history::settings.generation=71;
+     history::settings.mp3_separate_directory=true;history::settings.mp3_directory=converted_root;
+     history::settings.mp3_enabled=false;}
+    DestinationRequest request;request.root=primary_root;request.catalog=catalog;
+    request.generation=71;request.serial=91;request.music_folder=true;
+    PopulateDestinationPaths(request);
+    const auto converted=OutputPath(converted_root,catalog,L".mp3",false,false);
+    assert(request.converted_path==converted);
+    auto changed=request;changed.converted_path+=L".different";
+    assert(!SameRequest(request,changed));
+    destination_enabled=true;request_serial=91;
+    Write(converted,Mp3Audio(catalog));
+    RecordingFile saved;assert(ReadRecording(converted,saved)&&saved.owned&&saved.complete&&MatchesRecording(saved,catalog));
+    assert(GetFileAttributesW(WindowsPath(primary_root).c_str())==INVALID_FILE_ATTRIBUTES);
+    VerificationCache cache;ResetCounts();
+    assert(ProbeSavedSong(request,cache)==converted&&listings==3&&recording_opens==1&&attribute_checks==0);
+    assert(GetFileAttributesW(WindowsPath(primary_root).c_str())==INVALID_FILE_ATTRIBUTES);
+    ResetCounts();
+    for(unsigned i=0;i<3;++i)assert(ProbeSavedSong(request,cache)==converted);
+    assert(listings==0&&recording_opens==0&&signature_checks==3);
+    // An identical title in the secondary folder still requires the exact UID.
+    assert(DeleteFileW(WindowsPath(converted).c_str()));
+    auto other=catalog;other.spotify_uri="spotify:track:ZZZZZZZZZZZZZZZZZZZZZZ";
+    Write(converted,Mp3Audio(other));
+    VerificationCache wrong_identity;ResetCounts();
+    assert(ProbeSavedSong(request,wrong_identity).empty()&&listings==3&&recording_opens==1);
+    ResetCounts();
+    for(unsigned i=0;i<3;++i)assert(ProbeSavedSong(request,wrong_identity).empty());
+    assert(listings==0&&recording_opens==0&&signature_checks==0);
+    assert(DeleteFileW(WindowsPath(converted).c_str()));Write(converted,Mp3Audio(catalog));
+    // A different save root/generation or disabled separate-folder setting must
+    // not add a directory probe, even if a matching secondary file exists.
+    for(unsigned mismatch=0;mismatch<3;++mismatch) {
+        {ExclusiveSrw guard(history::lock);
+         history::settings.root=mismatch==0?root:primary_root;
+         history::settings.generation=mismatch==1?72:71;
+         history::settings.mp3_separate_directory=mismatch!=2;}
+        auto unmatched=request;PopulateDestinationPaths(unmatched);
+        assert(unmatched.converted_path.empty());
+        VerificationCache missing;ResetCounts();
+        assert(ProbeSavedSong(unmatched,missing).empty()&&listings==2&&recording_opens==0);
+    }
+    {ExclusiveSrw guard(history::lock);
+     history::settings.root=primary_root;history::settings.generation=71;history::settings.mp3_separate_directory=true;}
+    // Primary recordings retain precedence and do not list the secondary folder.
+    const auto primary=OutputPath(primary_root,catalog,L".flac",true,false);
+    Write(primary,Audio(catalog));VerificationCache preferred;ResetCounts();
+    assert(ProbeSavedSong(request,preferred)==primary&&listings==1&&recording_opens==1);
+    assert(DeleteFileW(WindowsPath(primary).c_str()));
+    const auto slash=converted.find_last_of(L'\\');
+    const auto legacy=converted.substr(0,slash+1)+L"03 - "+converted.substr(slash+1);
+    assert(MoveFileW(WindowsPath(converted).c_str(),WindowsPath(legacy).c_str()));
+    VerificationCache alias;ResetCounts();
+    assert(ProbeSavedSong(request,alias)==legacy&&listings==3&&recording_opens==1);
+    assert(DeleteFileW(WindowsPath(legacy).c_str()));ResetCounts();
+    assert(ProbeSavedSong(request,alias).empty()&&listings==3&&recording_opens==0);
+    ResetCounts();assert(ProbeSavedSong(request,alias).empty()&&listings==0&&signature_checks==0);
+    destination_enabled=false;
+    {ExclusiveSrw guard(history::lock);history::settings=prior;}
+    puts("PASS: Song finds verified separate-folder MP3s and aliases without a primary folder; primary recordings win, wrong IDs fail, and settings/cache guards retain bounded probes");
 }
 void PreferredPublication(const std::wstring& root) {
     const auto c=Song(L"Preferred publication");
@@ -720,11 +795,11 @@ int wmain(int argc,wchar_t** argv) {
         return 0;
     }
     if(argc==2&&std::wstring(argv[1])==L"--song-cache") {
-        MenuLookup(root);StableArtistFolder(root);
+        MenuLookup(root);ConvertedMenuLookup(root);StableArtistFolder(root);
         puts("PASS: verified Song cache avoids directory listings; misses back off; refresh bypasses cooldown; enriched artist tags retain stable folder lookup, prefix conversion and equal-quality reuse");
         return 0;
     }
-    Lookups(root);Conversion(root);SavedDateReplay(root);MenuLookup(root);PreferredPublication(root);NativePodcastPublication(root);StableArtistFolder(root);UnresolvedDuplicates(root);
+    Lookups(root);Conversion(root);SavedDateReplay(root);MenuLookup(root);ConvertedMenuLookup(root);PreferredPublication(root);NativePodcastPublication(root);StableArtistFolder(root);UnresolvedDuplicates(root);
     puts("PASS: one directory listing per lookup across formats; only listed recordings inspected; collision/best-quality reuse, casefold, recovery, blocked/partial/bounded enumeration, conversion and menu cache");
     return 0;
 }

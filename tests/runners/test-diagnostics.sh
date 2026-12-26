@@ -58,6 +58,12 @@ x86_64-w64-mingw32-g++ "${common[@]}" -I native/vendor/libogg/include tests/wind
     "${capture_sources[@]}" native/media/existing_quality.cpp native/ui/song_destination.cpp native/media/rich_metadata.cpp \
     "$floggfy_diag_build"/*.o -lole32 -luuid -lshell32 -lruntimeobject -o "$floggfy_diag_root/playback/test.exe"
 "$floggfy_diag_root/playback/test.exe"
+if [[ -f build/lame/libmp3lame.dll ]]; then
+    cp build/lame/libmp3lame.dll "$floggfy_diag_root/playback/libmp3lame.dll"
+    for scenario in mp3-conversion mp3-handoff mp3-post; do
+        "$floggfy_diag_root/playback/test.exe" "--$scenario"
+    done
+fi
 node tests/collector_native_boundary_test.js --pending-prior-control |
     "$floggfy_diag_root/playback/test.exe" --pending-prior-control-stdin
 for component in debug connect networking playback; do node "tests/collector_${component}_test.js"; done

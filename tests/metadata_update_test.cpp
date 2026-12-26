@@ -351,14 +351,14 @@ void Mp3ConsolidationKeepsUniqueText() {
         assert(FillRecordingMetadata(winner,loser,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
         assert(FillRecordingMetadata(winner,retained,loser,candidate,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
     }
-    // Standard lyrics frames and ID3v1 are accepted but absent from parsed Tags.
-    // A text-only comparison must not authorize deleting them either.
+    // Parsed standard lyrics and opaque ID3v1 both remain protected when copies
+    // differ; a text-only comparison must not authorize deleting either.
     const std::vector<uint8_t> lyrics={'U','S','L','T',0,0,0,11,0,0,3,'e','n','g',0,'l','y','r','i','c','s'};
     loser=winner;loser.insert(loser.begin()+10,lyrics.begin(),lyrics.end());
     Mp3Info info;assert(InspectMp3Source(winner.data(),winner.size(),info,error));
     const auto tag_size=info.audio_offset-10+lyrics.size();
     for(unsigned i=0;i<4;++i)loser[6+i]=uint8_t((tag_size>>(7*(3-i)))&127);
-    assert(Value(Inspect(loser).tags,"LYRICS").empty());
+    assert(Value(Inspect(loser).tags,"LYRICS")=="lyrics");
     assert(FillRecordingMetadata(winner,loser,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
     assert(FillRecordingMetadata(flac,loser,catalog,output,error)==MetadataUpdate::Invalid && output.empty());
     loser=winner;std::vector<uint8_t> legacy(128);legacy[0]='T';legacy[1]='A';legacy[2]='G';

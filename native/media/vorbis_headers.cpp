@@ -43,6 +43,9 @@ bool HeaderPages(const std::vector<uint8_t>& identification,const std::vector<ui
            packet(comments,sizeof(comments),1) && packet(setup.data(),setup.size(),2);
 }
 }
+std::mutex& VorbisDecoderMutex() noexcept {
+    static std::mutex mutex;return mutex;
+}
 VorbisHeadersResult ValidateVorbisHeaders(const std::vector<uint8_t>& identification,
                                          const std::vector<uint8_t>& setup) noexcept {
     if(setup.size()>setup_limit)return VorbisHeadersResult::Unsupported;
@@ -56,13 +59,12 @@ VorbisHeadersResult ValidateVorbisHeaders(const std::vector<uint8_t>& identifica
         std::vector<uint8_t> pages;
         if(!HeaderPages(identification,setup,pages))return VorbisHeadersResult::ResourceFailure;
         // Upstream initializes a shared CRC table during header opening.
-        static std::mutex parser_lock;
         for(size_t bytes=initial_arena;bytes<=kVorbisArenaLimit;bytes*=2) {
             if(!RecordingReadMemoryScope::AdmitCurrent(pages.capacity()+bytes))return VorbisHeadersResult::ResourceFailure;
             std::vector<uint64_t> arena(bytes/sizeof(uint64_t));
             stb_vorbis_alloc allocation{reinterpret_cast<char*>(arena.data()),int(bytes)};
             int consumed=0,error=0;
-            std::lock_guard<std::mutex> guard(parser_lock);
+            std::lock_guard<std::mutex> guard(VorbisDecoderMutex());
             auto* decoder=stb_vorbis_open_pushdata(pages.data(),int(pages.size()),&consumed,&error,&allocation);
             if(!decoder) {
                 if(error==VORBIS_outofmem)continue;

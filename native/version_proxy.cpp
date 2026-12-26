@@ -433,6 +433,7 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     }
 
     history::InitSettings(proxy_module);
+    history::InitializeMp3Encoder(proxy_module);
     const auto startup_settings=privacy::EffectiveOptions(history::GetSettings());
     using hooks::compatibility::Hook;
     using hooks::compatibility::Status;

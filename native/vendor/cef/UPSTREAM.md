@@ -47,6 +47,17 @@ https://github.com/chromiumembedded/cef/blob/8219561/include/cef_task.h and
 https://github.com/chromiumembedded/cef/blob/cf671c072925b27823a61181152f4f288e8e4306/include/cef_task.h .
 The UI queue has at most one outstanding task, with transferred CEF ownership.
 
+CEF 158 revision 8900448 appends `GetInputHandler` to `CefClient` (API 15800),
+growing the x64 C client from 192 to 200 bytes. The metadata bridge accepts
+larger clients with the existing public prefix; display/load getter slots 4/14
+and all other metadata interfaces retain their audited order and signatures:
+
+- https://github.com/chromiumembedded/cef/blob/8900448/include/cef_client.h
+- https://github.com/chromiumembedded/cef/blob/8900448/include/cef_display_handler.h
+- https://github.com/chromiumembedded/cef/blob/8900448/include/cef_load_handler.h
+- https://github.com/chromiumembedded/cef/blob/8900448/include/cef_browser.h
+- https://github.com/chromiumembedded/cef/blob/8900448/include/cef_frame.h
+
 Telemetry interception additionally audits CEF's 6778 generated C API/glue:
 
 - https://github.com/chromiumembedded/cef/blob/6778/include/capi/cef_request_capi.h

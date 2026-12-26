@@ -77,6 +77,12 @@ constexpr int playlist_name_id=28448,playlist_total_id=28447,playlist_local_id=2
 constexpr std::wstring_view playlist_prefixes[]={L"Playlist: ",L"Tracks: ",L"On Disk: ",L"Unavailable: "};
 constexpr int playlist_root_id=28454,playlist_missing_root_id=28453;
 constexpr int first_playlist_missing_id=28450,last_playlist_missing_id=28452,playlist_unavailable_id=28449;
+constexpr int mp3_root_id=28442,first_mp3_id=28300,last_mp3_id=first_mp3_id+int(std::size(history::kMp3Profiles))-1;
+constexpr int mp3_enabled_id=28436,mp3_quality_root_id=28435,mp3_output_root_id=28433;
+constexpr int mp3_encoding_root_id=28434,mp3_post_encode_id=28432,mp3_pre_encode_id=28431;
+constexpr int mp3_same_folder_id=28428,mp3_separate_folder_id=28427,mp3_directory_id=28426,mp3_keep_original_id=28425;
+static_assert(first_mp3_id>=cef_menu::kUserCommandFirst&&last_mp3_id<mp3_keep_original_id,
+              "MP3 profile commands must stay inside the unused CEF user-command range");
 constexpr wchar_t root_label[]=L"To Disk";
 constexpr wchar_t recent_label[]=L"Latest Downloads";
 constexpr wchar_t project_label[]=L"Floggfy - " FLOGGFY_VERSION_W;
@@ -248,6 +254,18 @@ static void RefreshMarkedMenu(Menu* menu,bool enabled) {
     MenuMethods::SetChecked(menu,marked_rebuild_id,history::MarkedRebuildRunning());
     MenuMethods::SetEnabled(menu,marked_rebuild_id,enabled);
 }
+static void RefreshMp3Checks(Menu* menu) {
+    const auto state=history::GetSettings();
+    for(int id=first_mp3_id;id<=last_mp3_id;++id)
+        if(MenuMethods::IndexOf(menu,id)>=0)
+            MenuMethods::SetChecked(menu,id,state.mp3_conversion==history::kMp3Profiles[id-first_mp3_id].mode);
+    if(MenuMethods::IndexOf(menu,mp3_enabled_id)>=0)MenuMethods::SetChecked(menu,mp3_enabled_id,state.mp3_enabled);
+    if(MenuMethods::IndexOf(menu,mp3_post_encode_id)>=0)MenuMethods::SetChecked(menu,mp3_post_encode_id,state.mp3_timing==0);
+    if(MenuMethods::IndexOf(menu,mp3_pre_encode_id)>=0)MenuMethods::SetChecked(menu,mp3_pre_encode_id,state.mp3_timing==1);
+    if(MenuMethods::IndexOf(menu,mp3_same_folder_id)>=0)MenuMethods::SetChecked(menu,mp3_same_folder_id,!state.mp3_separate_directory);
+    if(MenuMethods::IndexOf(menu,mp3_separate_folder_id)>=0)MenuMethods::SetChecked(menu,mp3_separate_folder_id,state.mp3_separate_directory);
+    if(MenuMethods::IndexOf(menu,mp3_keep_original_id)>=0)MenuMethods::SetChecked(menu,mp3_keep_original_id,state.mp3_keep_original);
+}
 static bool ShowCaptureSpeed(const history::Settings& state) noexcept {
     return state.capture_speed>=0;
 }
@@ -317,6 +335,32 @@ static void Populate(Menu* menu) {
         UpdatePlaylist(playlist);
     }
     add_toggle_submenu(formats_root_id,L"Allowed Formats",format_items);
+    if(history::Mp3EncoderAvailable()) {
+        if(auto* mp3=submenu(child,mp3_root_id,L"MP3 Conversion")) {
+            MenuReference mp3_reference(mp3);
+            AddCheckItem(mp3,mp3_enabled_id,L"Enabled",state.mp3_enabled);
+            if(auto* quality=submenu(mp3,mp3_quality_root_id,L"Quality")) {
+                MenuReference quality_reference(quality);
+                for(unsigned i=0;i<std::size(history::kMp3Profiles);++i) {
+                    const auto& profile=history::kMp3Profiles[i];
+                    AddCheckItem(quality,first_mp3_id+int(i),profile.label,state.mp3_conversion==profile.mode);
+                }
+            }
+            if(auto* encoding=submenu(mp3,mp3_encoding_root_id,L"Encoding")) {
+                MenuReference encoding_reference(encoding);
+                AddCheckItem(encoding,mp3_pre_encode_id,L"Pre-encode (real-time)",state.mp3_timing==1);
+                AddCheckItem(encoding,mp3_post_encode_id,L"Post-encode (after match)",state.mp3_timing==0);
+            }
+            if(auto* output=submenu(mp3,mp3_output_root_id,L"Output")) {
+                MenuReference output_reference(output);
+                AddCheckItem(output,mp3_same_folder_id,L"Same Music Folder",!state.mp3_separate_directory);
+                AddCheckItem(output,mp3_separate_folder_id,L"Separate Folder",state.mp3_separate_directory);
+                const auto choose=Text(L"Choose MP3 Folder");
+                MenuMethods::AddItem(output,mp3_directory_id,&choose);
+                AddCheckItem(output,mp3_keep_original_id,L"Keep Original Files",state.mp3_keep_original);
+            }
+        }
+    }
     if(auto* misc=submenu(child,misc_root_id,L"Misc")) {
         MenuReference misc_reference(misc);
         const auto location_text=Text(L"Save Location");
@@ -567,9 +611,30 @@ static void Execute(Delegate* self,Menu* menu,int command,int flags) try {
         if(index<recent.size())RevealSavedFile(recent[index].path,false);
         return;
     }
-    if(command==recent_id || command==speed_root_id || command==formats_root_id ||
+    if(command==recent_id || command==speed_root_id || command==formats_root_id || command==mp3_root_id ||
+       command==mp3_quality_root_id || command==mp3_encoding_root_id || command==mp3_output_root_id ||
        command==fallbacks_root_id || command==misc_root_id || command==playlist_root_id || command==playlist_missing_root_id ||
        (command>song_id && command<=last_quality_id))return;
+    if((command>=first_mp3_id && command<=last_mp3_id)||
+       command==mp3_enabled_id||command==mp3_post_encode_id||command==mp3_pre_encode_id||command==mp3_same_folder_id||command==mp3_separate_folder_id||
+       command==mp3_directory_id||command==mp3_keep_original_id) {
+        if(!history::Mp3EncoderAvailable())return;
+        if(command==mp3_directory_id){history::PickMp3Directory(GetActiveWindow());return;}
+        const auto state=history::GetSettings();
+        bool ok=false;
+        if(command>=first_mp3_id&&command<=last_mp3_id)
+            ok=history::SetMp3Conversion(history::kMp3Profiles[command-first_mp3_id].mode);
+        else if(command==mp3_enabled_id)ok=history::SetMp3Enabled(!state.mp3_enabled);
+        else if(command==mp3_post_encode_id||command==mp3_pre_encode_id)ok=history::SetMp3Timing(command==mp3_pre_encode_id?1:0);
+        else if(command==mp3_keep_original_id)ok=history::SetMp3KeepOriginal(!state.mp3_keep_original);
+        else ok=history::SetMp3SeparateDirectory(command==mp3_separate_folder_id);
+        RefreshMp3Checks(menu);
+        char line[160];
+        snprintf(line,sizeof(line),"MP3 setting command=%d accepted=%d active=%u",command,ok,unsigned(history::Mp3ConversionMode()));
+        history::LogEvent(ok?history::LogKind::Activity:history::LogKind::Failure,ok?"settings":"failed",line);
+        if(!ok)MessageBoxW(GetActiveWindow(),L"The MP3 conversion setting could not be saved.",L"To Disk",MB_OK|MB_ICONERROR);
+        return;
+    }
     if(command>=first_speed_id && command<=last_speed_id) {
         const auto speed=speeds[command-first_speed_id];
         if(!history::CaptureSpeedAvailable(speed)) {
@@ -641,6 +706,7 @@ static void WillShow(Delegate* self,Menu* menu) try {
     MenuReference reference(menu);
     auto* wrapped=Self(self);
     RefreshSpeedMenu(menu);
+    RefreshMp3Checks(menu);
     if(MenuMethods::IndexOf(menu,first_playlist_missing_id)>=0) {
         const auto state=history::GetSettings();
         for(int id=first_playlist_missing_id;id<=last_playlist_missing_id;++id)

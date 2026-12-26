@@ -16,6 +16,7 @@ inline constexpr std::array<RecordingFormat,4> kRecordingFormats{{
 }};
 
 inline bool MatchesRecordingCapture(Codec codec,std::string_view capture) {
+    if(codec==Codec::Mp3&&capture=="LAME encoded PCM")return true;
     for(const auto& format:kRecordingFormats)
         if(format.codec==codec)return format.capture==capture;
     return false;

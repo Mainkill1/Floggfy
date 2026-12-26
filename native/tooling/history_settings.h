@@ -5,11 +5,17 @@
 #include <cstddef>
 #include "../media/recording_limits.h"
 #include "../media/library_layout.h"
+#include "../media/mp3_encoder.h"
 #include "../ui/playlist_options.h"
 namespace history {
 inline constexpr unsigned kDefaultMatcherDurationMs=5;
 struct Settings {
     bool downloads=true,ogg=true,flac=true,aac=false,podcasts=true,menu=true,music_folder=false;
+    bool mp3_enabled=false,mp3_keep_original=false,mp3_separate_directory=false;
+    Mp3Conversion mp3_conversion=Mp3Conversion::V0;
+    Mp3EncodingSettings mp3_encoder;
+    unsigned mp3_timing=1; // 0=post-encode after matching, 1=pre-encode Spotify PCM.
+    std::wstring mp3_directory=L"{SaveDir}\\MP3";
     bool read_spotify_disk_cache=true;
     bool fetch_missing_metadata=true;
     bool fetch_missing_artwork=true;
@@ -64,6 +70,13 @@ bool SetDownloads(bool enabled);
 bool SetOgg(bool enabled);
 bool SetAAC(bool enabled);
 bool SetFlac(bool enabled);
+// Profile selection preserves enablement; Off disables while retaining the profile.
+bool SetMp3Conversion(Mp3Conversion mode);
+bool SetMp3Enabled(bool enabled);
+bool SetMp3Timing(unsigned timing);
+bool SetMp3KeepOriginal(bool enabled);
+bool SetMp3SeparateDirectory(bool enabled);
+bool SetMp3Directory(const std::wstring& directory);
 bool SetPodcasts(bool enabled);
 unsigned EnrichmentEnableRevision();
 bool SetReadSpotifyDiskCache(bool enabled);
@@ -87,6 +100,9 @@ bool SetSaveLocation(const std::wstring& root);
 bool OggEnabled();
 bool FlacEnabled();
 bool AACEnabled();
+// Effective mode; optional encoder absence never changes the persisted preference.
+Mp3Conversion Mp3ConversionMode() noexcept;
+bool Mp3RealtimeEnabled() noexcept;
 bool DownloadsEnabled();
 unsigned CaptureEpoch();
 unsigned CaptureSpeed();
@@ -95,6 +111,7 @@ bool SetCaptureSpeed(unsigned speed);
 bool CaptureAccelerationAvailable();
 void SetCaptureAccelerationAvailable(bool available);
 void PickSaveLocation(HWND owner);
+void PickMp3Directory(HWND owner);
 bool LoggingEnabled();
 unsigned LogLevel();
 std::size_t LogMaxBytes() noexcept;
