@@ -42,6 +42,7 @@
 #include "aac_stream.h"
 #include "mp3_header.h"
 #include "mp3_stream.h"
+#include "mp3_encoder.h"
 #include "../tooling/spotify_hook_discovery.h"
 #include "decoded_output_speed.h"
 #include "decoder_ownership.h"
@@ -92,7 +93,7 @@ enum class AudioEventKind : unsigned { OggPage=0,FlacBegin=1,FlacBytes=2,
     // Retained for archived callback replay; installed hooks emit encoded bytes.
     FlacFrame=3,FlacError=4,FlacEnd=5,
 #endif
-    AacBegin=6,AacBytes=7,Mp3Begin=8,Mp3Bytes=9,Mp3Boundary=10,EncodedBytes=11 };
+    AacBegin=6,AacBytes=7,Mp3Begin=8,Mp3Bytes=9,Mp3Boundary=10,EncodedBytes=11,DecodedPcm=12 };
 enum class FlacErrorSource : unsigned { None,ReadCallback,FrameCallback,DecoderCallback };
 struct Slot { uintptr_t context; unsigned length; double time; AudioEventKind kind;unsigned epoch; uint64_t input_length;
     uint64_t sequence,input_generation;
@@ -109,6 +110,11 @@ constexpr size_t max_decoded_callback_floats=1024*1024;
 constexpr unsigned capacity=256;
 Slot* queue;
 unsigned head=0,tail=0,count=0;
+// PCM has its own fixed admission budget. These BSS pages are touched only
+// when conversion is enabled; encoder pressure cannot occupy native slots.
+constexpr unsigned pcm_capacity=128;
+std::array<Slot,pcm_capacity> pcm_queue;
+unsigned pcm_head=0,pcm_tail=0,pcm_count=0;
 SRWLOCK queue_lock=SRWLOCK_INIT;
 HANDLE event;
 volatile LONG dropped=0;
@@ -143,6 +149,7 @@ struct DecoderInputSlot {
     uintptr_t context=0;unsigned epoch=0;DecoderInputState state=DecoderInputState::Empty;
     uint64_t generation=0;std::array<unsigned char,16> playback_id{};bool identity_known=false;
     unsigned callbacks=0;bool prior_inflight=false;
+    bool pcm_rejected=false;
 };
 std::array<DecoderInputSlot,32> decoder_inputs{};
 unsigned decoder_input_next=0;uint64_t decoder_input_generation=0;
@@ -236,14 +243,24 @@ static unsigned SlotsFor(size_t bytes) noexcept {
     return bytes?1+unsigned((bytes-1)/sizeof(Slot::bytes)):0;
 }
 // Caller holds the queue lock and has reserved space for the entire event.
-static Slot& PushEncodedSlotLocked(uintptr_t context,AudioEventKind kind,const unsigned char* bytes,
-                                  size_t length,double time,unsigned epoch,uint64_t generation) noexcept {
-    auto& slot=queue[tail];slot.context=context;slot.kind=kind;slot.length=unsigned(length);
+static void FillAudioSlotLocked(Slot& slot,uintptr_t context,AudioEventKind kind,const unsigned char* bytes,
+                                size_t length,double time,unsigned epoch,uint64_t generation) noexcept {
+    slot.context=context;slot.kind=kind;slot.length=unsigned(length);
     slot.time=time;slot.epoch=epoch;slot.capture=true;slot.sequence=++producer_sequence;
     slot.input_generation=generation;slot.format=0;
     if(length)memcpy(slot.bytes,bytes,length);
+}
+static Slot& PushEncodedSlotLocked(uintptr_t context,AudioEventKind kind,const unsigned char* bytes,
+                                  size_t length,double time,unsigned epoch,uint64_t generation) noexcept {
+    auto& slot=queue[tail];FillAudioSlotLocked(slot,context,kind,bytes,length,time,epoch,generation);
     tail=(tail+1)%capacity;++count;
     return slot;
+}
+static Slot& PushPcmSlotLocked(uintptr_t context,const unsigned char* bytes,size_t length,
+                              double time,unsigned epoch,uint64_t generation) noexcept {
+    auto& slot=pcm_queue[pcm_tail];
+    FillAudioSlotLocked(slot,context,AudioEventKind::DecodedPcm,bytes,length,time,epoch,generation);
+    pcm_tail=(pcm_tail+1)%pcm_capacity;++pcm_count;return slot;
 }
 static DecoderInputSlot* DecoderInput(uintptr_t context,unsigned epoch) noexcept {
     for(auto& probe:decoder_inputs)if(probe.context==context&&probe.epoch==epoch)return &probe;
@@ -285,6 +302,7 @@ static void QueuePlaybackBoundary(uintptr_t context,unsigned epoch,
     const auto prior_generation=probe->generation;
     probe->prior_inflight=probe->prior_inflight||probe->callbacks!=0;probe->callbacks=0;
     probe->generation=++decoder_input_generation;
+    probe->pcm_rejected=false;
     probe->playback_id=instance;if(probe->state!=DecoderInputState::Capturing)probe->state=DecoderInputState::Probing;
     if(count==capacity){RecordCaptureQueueLossLocked(context,epoch,0);probe->state=DecoderInputState::Rejected;return;}
     auto& boundary=PushEncodedSlotLocked(context,AudioEventKind::Mp3Boundary,instance.data(),instance.size(),time,epoch,probe->generation);
@@ -294,8 +312,9 @@ static void QueuePlaybackBoundary(uintptr_t context,unsigned epoch,
 // All audio formats enter through the same audited dispatcher. Copy only the
 // consumed span; parsing and allocation remain on the worker thread.
 static void QueueEncoded(uintptr_t context,const unsigned char* bytes,size_t length,
-                         double time,unsigned epoch,uint64_t generation) noexcept {
-    if(!queue||!context||!bytes||!length)return;
+                         double time,unsigned epoch,uint64_t generation,
+                         const float* pcm=nullptr,size_t floats=0,bool observe_pcm=false) noexcept {
+    if(!queue||!context||(!length&&!observe_pcm)||(length&&!bytes))return;
     QueueGuard guard;auto* probe=DecoderInput(context,epoch);
     if(probe->generation!=generation||probe->state==DecoderInputState::Rejected)return;
     if(length>max_decoded_callback_bytes||SlotsFor(length)>capacity-count) {
@@ -304,15 +323,38 @@ static void QueueEncoded(uintptr_t context,const unsigned char* bytes,size_t len
         return;
     }
     probe->state=DecoderInputState::Capturing;
+    const auto callback_begin=producer_sequence+1;
     while(length) {
         const auto amount=std::min(length,sizeof(Slot::bytes));
         PushEncodedSlotLocked(context,AudioEventKind::EncodedBytes,bytes,amount,time,epoch,generation);
         bytes+=amount;length-=amount;
     }
+    if(observe_pcm&&!probe->pcm_rejected) {
+        if(floats>max_decoded_callback_floats) {
+            probe->pcm_rejected=true;if(event)SetEvent(event);return;
+        }
+        constexpr size_t pcm_slot_bytes=sizeof(Slot::bytes)/sizeof(float)/2*2*sizeof(float);
+        const auto pcm_bytes=floats*sizeof(float);
+        const auto needed=pcm_bytes?1+unsigned((pcm_bytes-1)/pcm_slot_bytes):1;
+        if((floats%2)||(floats&&!pcm)||needed>pcm_capacity-pcm_count)probe->pcm_rejected=true;
+        else {
+            size_t remaining=pcm_bytes;const auto* input=reinterpret_cast<const unsigned char*>(pcm);
+            do {
+                const auto amount=std::min(remaining,pcm_slot_bytes);
+                auto& slot=PushPcmSlotLocked(context,input,amount,time,epoch,generation);
+                slot.requested=callback_begin;slot.input_length=floats;
+                slot.returned=pcm_bytes-remaining;slot.format=remaining==amount?1:0;
+                if(amount)input+=amount;
+                remaining-=amount;
+            } while(remaining);
+        }
+    }
     if(event)SetEvent(event);
 }
 static void ResetDecoderInputs() noexcept {
-    AcquireSRWLockExclusive(&queue_lock);decoder_inputs={};decoder_input_next=0;ReleaseSRWLockExclusive(&queue_lock);
+    AcquireSRWLockExclusive(&queue_lock);decoder_inputs={};decoder_input_next=0;
+    pcm_head=pcm_tail=pcm_count=0;
+    ReleaseSRWLockExclusive(&queue_lock);
 }
 static void LogTiming() {
     if(!HookDiagnosticsEnabled())return;
@@ -419,11 +461,13 @@ static bool Pop(Slot& s) {
             if(accepted)break;
             head=(head+1)%capacity;--count;
         }
-        ready=count!=0;
+        ready=count!=0||pcm_count!=0;
         if(ready) {
-            const auto& queued=queue[head];
+            const bool pcm=pcm_count&&(!count||pcm_queue[pcm_head].sequence<queue[head].sequence);
+            const auto& queued=pcm?pcm_queue[pcm_head]:queue[head];
             std::memcpy(&s,&queued,offsetof(Slot,bytes)+queued.length);
-            head=(head+1)%capacity; --count;
+            if(pcm){pcm_head=(pcm_head+1)%pcm_capacity;--pcm_count;}
+            else {head=(head+1)%capacity;--count;}
         }
     }
     return ready;
@@ -594,8 +638,10 @@ static void* DecodedSinkHook(void* context,void* result,decoded_output::Span* de
                 DecodedFallbackReason::OddSamples;
         }
         const auto time=Now();const auto epoch=CaptureEpoch();
-        if((DownloadsEnabled()||quality_enabled.load(std::memory_order_relaxed))&&consumed&&epoch==input_epoch)
-            QueueEncoded(reinterpret_cast<uintptr_t>(context),static_cast<const unsigned char*>(encoded_before.data),consumed,time,epoch,input_generation);
+        const bool pcm=DownloadsEnabled()&&Mp3ConversionMode()!=Mp3Conversion::Off;
+        if((DownloadsEnabled()||quality_enabled.load(std::memory_order_relaxed))&&(consumed||pcm)&&epoch==input_epoch)
+            QueueEncoded(reinterpret_cast<uintptr_t>(context),static_cast<const unsigned char*>(encoded_before.data),consumed,time,epoch,input_generation,
+                pcm?static_cast<const float*>(decoded_before.data):nullptr,pcm?produced:0,pcm);
         if(epoch==input_epoch)QueueDecodedActivity(reinterpret_cast<uintptr_t>(context),produced,consumed,kept,time,epoch,input_generation);
     }
     FinishInputCallback(reinterpret_cast<uintptr_t>(context),input_epoch,input_generation);
@@ -773,6 +819,15 @@ struct Capture {
     RecordCounter stream_counter;
     Stream stream;
     bool lossless=false,metadata=false,aac=false,mp3=false,ambiguous=false;
+    // Experimental PCM conversion is independent of compressed completeness.
+    // Keep the native bytes until publication, including after encoder failure.
+    Mp3Conversion pcm_mode=Mp3Conversion::Off;
+    unsigned pcm_quality=2;
+    std::unique_ptr<Mp3Encoder> pcm_encoder;
+    bool pcm_rejected=false,pcm_callback_complete=false,transcoded=false,pcm_native_flac=false;
+    uint64_t pcm_begin_sequence=0,pcm_end_sequence=0,pcm_generation=0,pcm_confirmed_generation=0;
+    uint64_t pcm_source_samples=0;
+    double pcm_last=0,pcm_source_duration=0;
     mutable int final_validation=-1;
     mutable const char* validation_reason="not-evaluated";
     size_t publication_reserved=0;
@@ -845,6 +900,7 @@ struct Capture {
     }
     size_t Capacity() const {
         size_t size=sizeof(Capture)+data.capacity()+flac_source.MemoryUsage()+(aac?spac.MemoryUsage():0)+
+            (pcm_encoder?pcm_encoder->Capacity():0)+
             publication_source.capacity()+publication_artifact.Capacity()+format_receipt.Capacity()+committed_destination.capacity()*sizeof(wchar_t)+
             bound_identity.capacity()+publication_error.capacity()+retention_reason.capacity()+
             unmatched_name.capacity()*sizeof(wchar_t)+unmatched_attempts.capacity()*sizeof(UnmatchedAttempt)+(matcher_reports.size()+native_decisions.size())*64+
@@ -859,6 +915,7 @@ struct Capture {
         return size;
     }
     double Duration() const {
+        if(transcoded)return pcm_source_duration;
         if(mp3)return mp3_info.Duration();
         if(aac)return spac.Duration();
         return lossless&&flac.rate?double(flac_source.frames?flac_source.samples:coverage.samples)/flac.rate:stream.Duration();
@@ -893,11 +950,34 @@ struct Capture {
     }
     const wchar_t* Extension() const {return mp3?L".mp3":aac?L".m4a":lossless?L".flac":L".ogg";}
     const char* Source() const {
+        if(transcoded)return "LAME encoded PCM";
         if(mp3)return "native compressed MP3 input";
         if(aac)return "native compressed SpAC AAC packets";
         return lossless?"native compressed FLAC input":"native compressed Ogg pages";
     }
 };
+static void RejectPcmConversion(Capture& capture,const char* reason) noexcept {
+    if(capture.pcm_mode==Mp3Conversion::Off||capture.pcm_rejected)return;
+    capture.pcm_rejected=true;capture.pcm_encoder.reset();
+    if(capture.transcoded) {
+        capture.transcoded=false;capture.mp3=false;capture.lossless=capture.pcm_native_flac;
+        capture.mp3_info={};capture.mp3_source_closed=false;capture.mp3_bound_duration=0;
+        std::vector<uint8_t>().swap(capture.publication_source);
+        capture.publication_source_validated=false;capture.final_validation=-1;
+    }
+    char line[240];snprintf(line,sizeof(line),
+        "experimental MP3 conversion fallback capture=%llu reason=%s; native format save rules apply",
+        static_cast<unsigned long long>(capture.capture_token),reason);
+    Log(LogKind::Warning,line);
+}
+static bool PcmInputLost(const Capture& capture) noexcept {
+    QueueGuard guard(false);
+    for(const auto& probe:decoder_inputs)
+        if(probe.context==capture.capture_context&&probe.epoch==capture.capture_epoch)
+            return probe.generation!=capture.pcm_generation||probe.pcm_rejected||
+                probe.state==DecoderInputState::Rejected||probe.prior_inflight;
+    return true;
+}
 enum class FinalCaptureValidation { Valid,Incomplete,Invalid };
 static FinalCaptureValidation ValidationResult(const Capture& capture,FinalCaptureValidation result,const char* reason) {
     capture.validation_reason=reason;return result;
@@ -951,7 +1031,10 @@ static FinalCaptureValidation ValidateFinalCapture(const Capture& capture) {
     if(capture.bytes!=capture.data.size())return ValidationResult(capture,FinalCaptureValidation::Invalid,"buffer-byte-count-mismatch");
     if(capture.mp3) {
         Mp3Info parsed;std::string error;
-        if(!InspectMp3Source(capture.data,parsed,error))return ValidationResult(capture,FinalCaptureValidation::Invalid,"mp3-source-inspection-failed");
+        const bool inspected=capture.transcoded?
+            InspectMp3Source(capture.publication_source.data(),capture.publication_source.size(),parsed,error):
+            InspectMp3Source(capture.data,parsed,error);
+        if(!inspected)return ValidationResult(capture,FinalCaptureValidation::Invalid,"mp3-source-inspection-failed");
         // A source boundary can close a frame-aligned truncated prefix.
         if(!parsed.DeclaredComplete()&&(!capture.mp3_source_closed||capture.mp3_bound_duration<=0||
             std::fabs(parsed.Duration()-capture.mp3_bound_duration)>mp3_duration_tolerance))
@@ -1078,6 +1161,7 @@ static void CheckBeforeRelease(Capture& capture,const char* reason,
 }
 using Heard=RecordingMetadata;
 static double DeclaredCaptureDuration(const Capture& capture) {
+    if(capture.transcoded)return capture.pcm_source_duration;
     if(capture.mp3&&capture.mp3_info.rate)return capture.mp3_info.Duration();
     if(capture.lossless&&capture.metadata&&capture.flac.rate&&capture.flac.total_samples)
         return double(capture.flac.total_samples)/capture.flac.rate;
@@ -1313,10 +1397,15 @@ struct DestinationPermit {
     MediaKind kind=MediaKind::Music;
     uint64_t metadata_revision=0;
     Publication rejected=Publication::Replan;
+    Mp3Conversion conversion=Mp3Conversion::Off;
 };
+static bool ConversionStillEnabled(Mp3Conversion mode,const Settings& settings) noexcept {
+    return mode==Mp3Conversion::Off||(Mp3EncoderAvailable()&&settings.mp3_conversion==mode);
+}
 static bool PublicationStillCurrent(void* context) {
     auto& permit=*static_cast<DestinationPermit*>(context);const auto latest=GetSettings();
-    if(latest.capture_epoch!=permit.epoch||!PublicationEnabled(permit.codec,permit.kind,latest)) {
+    if(latest.capture_epoch!=permit.epoch||!PublicationEnabled(permit.codec,permit.kind,latest)||
+       !ConversionStillEnabled(permit.conversion,latest)) {
         permit.rejected=Publication::Cancelled;return false;
     }
     return latest.destination_revision==permit.settings.destination_revision&&
@@ -1581,12 +1670,14 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
     const auto metadata_revision=MetadataRevision();
     auto catalog=CatalogFor(heard.media,settings.music_layout,settings.music_path_template);
     Quality quality=c.Encoding();
-    if(settings.capture_epoch!=expected_epoch || !PublicationEnabled(quality.codec,catalog.kind,settings)) return finish(Publication::Cancelled,"skipped","capture settings changed or downloads/format disabled");
+    if(settings.capture_epoch!=expected_epoch || !PublicationEnabled(quality.codec,catalog.kind,settings)||
+       (c.transcoded&&!ConversionStillEnabled(c.pcm_mode,settings)))
+        return finish(Publication::Cancelled,"skipped","capture settings changed or downloads/format disabled");
     Tags tags;
     tags.fields={{"TITLE",Utf8(heard.media.title)},{"ARTIST",Utf8(heard.media.artist)},
       {"ALBUM",Utf8(heard.media.album)},{"ALBUMARTIST",Utf8(heard.media.album_artist)},
       {"TRACKNUMBER",std::to_string(heard.media.track)},
-      {"HISTORY_COMPLETE_STREAM","1"},{"HISTORY_TRANSCODED","0"},
+      {"HISTORY_COMPLETE_STREAM","1"},{"HISTORY_TRANSCODED",c.transcoded?"1":"0"},
       {"HISTORY_PLAYBACK_SOURCE",heard.media.source==MediaSource::Spotify?"spotify":"windows"},
       {"HISTORY_SAMPLES",std::to_string(c.Samples())},
       {"HISTORY_SAMPLE_RATE",std::to_string(quality.rate)},
@@ -1597,13 +1688,19 @@ static Publication Publish(Capture& c,const Heard& heard,unsigned expected_epoch
       {"HISTORY_SOURCE_BYTES",std::to_string(c.bytes)},
       {"HISTORY_CAPTURE_SECONDS",std::to_string(c.finished-c.born)},
       {"HISTORY_SAVED_UTC",Utf8(stamp)},{"HISTORY_CAPTURE",c.Source()}};
+    if(c.transcoded) {
+        tags.fields.push_back({"HISTORY_PCM_INPUT_SAMPLES",std::to_string(c.pcm_source_samples)});
+        tags.fields.push_back({"HISTORY_MP3_CONVERSION",std::to_string(unsigned(c.pcm_mode))});
+        tags.fields.push_back({"HISTORY_MP3_ENCODER_QUALITY",std::to_string(c.pcm_quality)});
+    }
     if(!heard.media.genre.empty())tags.fields.push_back({"GENRE",Utf8(heard.media.genre)});
     EnrichTags(heard.media,tags);
     // Use the same RAM-only canonical catalog as Song probing. Enrichment may
     // arrive while a completed listen waits for publication; make final tags
     // and path planning agree before inspecting any existing recording.
     catalog=CatalogFor(heard.media,settings.music_layout,settings.music_path_template);ApplyCatalogIdentity(tags,catalog);
-    DestinationPermit permit{settings,preferences,expected_epoch,quality.codec,catalog.kind,metadata_revision,Publication::Replan};
+    DestinationPermit permit{settings,preferences,expected_epoch,quality.codec,catalog.kind,metadata_revision,Publication::Replan,
+        c.transcoded?c.pcm_mode:Mp3Conversion::Off};
     if(!PublicationStillCurrent(&permit))return finish(permit.rejected,"deferred","publication inputs changed; completed audio retained");
     PublicationDestinations destinations;
     auto failure=ResolvePublicationDestinations(c,settings,catalog,quality,false,destinations);
@@ -1907,8 +2004,7 @@ static void ProcessFilenameCheck(const FilenameCheck& check) {
                 if(ConvertResolvedFilename(resolved,check.catalog,check.settings,format.extension,check.serial,duplicates)==FilenameConversion::Failed)
                     LogEvent(LogKind::Failure,"failed","filename conversion deferred; existing recording retained | "+Utf8(check.catalog.title));
                 if(!current())return true;
-                const bool format_enabled=SourceFormatEnabled(format.codec,check.settings)&&
-                    (format.codec!=Codec::Mp3||check.settings.podcasts);
+                const bool format_enabled=SourceFormatEnabled(format.codec,check.settings);
                 const auto result=format_enabled?FillExistingRecording(resolved,check.tags,check.catalog,check.settings)
                                                 :FileMetadataUpdate::Skipped;
                 if(result!=FileMetadataUpdate::Skipped) {
@@ -2731,7 +2827,21 @@ static void RememberBoundCaptureIdentity(CaptureBuffers& buffers,const Media& me
 }
 static void BeginCaptureOwnership(Capture& capture,CaptureBuffers& buffers,
                                   ownership::DecoderCodec codec,uintptr_t context,
-                                  uint32_t stream,double time,unsigned epoch,uint64_t sequence=0) {
+                                  uint32_t stream,double time,unsigned epoch,uint64_t sequence=0,
+                                  uint64_t input_generation=0) {
+    buffers.ForEachCapture([&](Capture& other) {
+        if(other.capture_context==context&&other.capture_epoch==epoch)
+            RejectPcmConversion(other,"decoder-lifetime-replaced");
+    });
+    capture.pcm_encoder.reset();capture.pcm_mode=Mp3Conversion::Off;
+    capture.pcm_rejected=false;capture.pcm_callback_complete=false;capture.transcoded=false;
+    capture.pcm_begin_sequence=sequence;capture.pcm_end_sequence=0;
+    capture.pcm_generation=input_generation;capture.pcm_confirmed_generation=0;capture.pcm_last=0;
+    if((codec==ownership::DecoderCodec::Flac||codec==ownership::DecoderCodec::Ogg)&&
+       Mp3ConversionMode()!=Mp3Conversion::Off) {
+        const auto preferences=GetSettings();capture.pcm_mode=preferences.mp3_conversion;
+        capture.pcm_quality=preferences.mp3_quality;capture.pcm_native_flac=codec==ownership::DecoderCodec::Flac;
+    }
     capture.capture_context=context;
     capture.stream_counter.Begin(RecordKind::Stream);
     capture.association.reset();capture.exact_identity=false;capture.fallback_ambiguous=false;
@@ -2789,6 +2899,7 @@ static void BeginCaptureOwnership(Capture& capture,CaptureBuffers& buffers,
 }
 static void CompleteCaptureOwnership(Capture& capture,CaptureBuffers& buffers,double time,
                                      uint64_t sequence=0) {
+    capture.pcm_end_sequence=sequence;
     TraceCaptureDisposition(capture,"reader-boundary","decoder-lifetime-closed");
     if(buffers.ownership_tracker&&capture.capture_token) {
         buffers.ownership_tracker->CompleteCapture(capture.capture_token,time,sequence);
@@ -2940,7 +3051,7 @@ static bool RestartFlacCaptureAtSampleZero(Capture& capture,const Slot& slot,
     capture.bound_identity.clear();
     capture.capture_token=0;capture.decoder_owner=0;
     BeginCaptureOwnership(capture,buffers,ownership::DecoderCodec::Flac,
-                          slot.context,0,slot.time,slot.epoch,slot.sequence);
+                          slot.context,0,slot.time,slot.epoch,slot.sequence,slot.input_generation);
     if(DebugLoggingEnabled())Log(LogKind::Diagnostic,
         "FLAC sample-zero restart began a fresh compressed capture");
     return true;
@@ -3004,7 +3115,7 @@ static void ProcessFlacCapture(const Slot& s,CaptureBuffers& buffers) {
             LogCaptureContext(s,found->second.get(),"context-reinitialized");
         }
         auto c=std::make_unique<Capture>(); c->lossless=true; c->born=s.time;
-        BeginCaptureOwnership(*c,buffers,ownership::DecoderCodec::Flac,s.context,0,s.time,s.epoch,s.sequence);
+        BeginCaptureOwnership(*c,buffers,ownership::DecoderCodec::Flac,s.context,0,s.time,s.epoch,s.sequence,s.input_generation);
         active[s.context]=std::move(c);return;
     }
     if(found==active.end() || !found->second->lossless) return;
@@ -3124,7 +3235,7 @@ static void ProcessOggCapture(const Slot& s,CaptureBuffers& buffers) {
             buffers.MoveToReady(active,previous);
         }
         auto c=std::make_unique<Capture>(); c->born=s.time;
-        BeginCaptureOwnership(*c,buffers,ownership::DecoderCodec::Ogg,s.context,page.serial,s.time,s.epoch,s.sequence);
+        BeginCaptureOwnership(*c,buffers,ownership::DecoderCodec::Ogg,s.context,page.serial,s.time,s.epoch,s.sequence,s.input_generation);
         active[key]=std::move(c);
         char line[160]; snprintf(line,sizeof(line),"BOS ctx=%llx seq=%u serial=%u rate=%u channels=%u",
             static_cast<unsigned long long>(s.context),page.sequence,page.serial,page.rate,page.channels); Log(LogKind::Diagnostic,line);
@@ -3186,7 +3297,7 @@ static void ProcessAacCapture(const Slot& s,CaptureBuffers& buffers) {
         if(found==active.end()&&active.size()>=16){Log(LogKind::Failure,"AAC decoder limit reached; stream ignored");return;}
         auto capture=std::make_unique<Capture>();capture->aac=true;capture->born=s.time;
         if(found!=active.end())buffers.RecordLostActive(found->second.get(),ownership::CaptureAbortReason::Reinitialized);
-        BeginCaptureOwnership(*capture,buffers,ownership::DecoderCodec::Aac,s.context,0,s.time,s.epoch,s.sequence);
+        BeginCaptureOwnership(*capture,buffers,ownership::DecoderCodec::Aac,s.context,0,s.time,s.epoch,s.sequence,s.input_generation);
         active[s.context]=std::move(capture);return;
     }
     if(found==active.end()||!found->second->aac)return;
@@ -3318,7 +3429,7 @@ static void ProcessMp3Capture(const Slot& s,CaptureBuffers& buffers) {
                 found->second->mp3_generation<s.input_generation&&!s.format&&CompleteMp3Capture(found,buffers,s.time);
             if(!completed)buffers.RetainUnresolved(active,found,s.time,"MP3 source replaced before complete coverage");
         }
-        BeginCaptureOwnership(*capture,buffers,ownership::DecoderCodec::Mp3,s.context,0,s.time,s.epoch,s.sequence);
+        BeginCaptureOwnership(*capture,buffers,ownership::DecoderCodec::Mp3,s.context,0,s.time,s.epoch,s.sequence,s.input_generation);
         active[s.context]=std::move(capture);return;
     }
     if(found==active.end()||!found->second->mp3)return;
@@ -3426,7 +3537,8 @@ static void ProcessEncodedCapture(const Slot& s,CaptureBuffers& buffers,Playback
     const auto emit=[&](AudioEventKind kind,const unsigned char* bytes,size_t size) {
         Slot item{};item.context=s.context;item.time=s.time;item.epoch=s.epoch;item.sequence=s.sequence;
         item.kind=kind;item.length=unsigned(size);item.input_length=size;item.input_generation=s.input_generation;
-        item.capture=state.codec==EncodedCodec::Ogg?OggEnabled():state.codec==EncodedCodec::Flac?FlacEnabled():
+        const bool converting=DownloadsEnabled()&&Mp3ConversionMode()!=Mp3Conversion::Off;
+        item.capture=state.codec==EncodedCodec::Ogg?(OggEnabled()||converting):state.codec==EncodedCodec::Flac?(FlacEnabled()||converting):
                      state.codec==EncodedCodec::Aac?AACEnabled():DownloadsEnabled();
         if(size)std::memcpy(item.bytes,bytes,size);
         const auto ready=buffers.ready.size();
@@ -3513,8 +3625,77 @@ static void ProcessEncodedCapture(const Slot& s,CaptureBuffers& buffers,Playback
     }
     consume(input,remaining);
 }
+static void ProcessDecodedPcm(const Slot& slot,CaptureBuffers& buffers) {
+    Capture* selected=nullptr;uint64_t latest=0;unsigned ties=0;
+    buffers.ForEachCapture([&](Capture& capture) {
+        if(capture.capture_context!=slot.context||capture.capture_epoch!=slot.epoch||
+           !capture.pcm_begin_sequence||capture.pcm_begin_sequence>slot.sequence)return;
+        if(capture.pcm_begin_sequence>latest) {
+            selected=&capture;latest=capture.pcm_begin_sequence;ties=1;
+        } else if(capture.pcm_begin_sequence==latest)++ties;
+    });
+    bool crossed=false;
+    buffers.ForEachCapture([&](Capture& capture) {
+        if(&capture!=selected&&capture.capture_context==slot.context&&capture.capture_epoch==slot.epoch&&
+           capture.pcm_end_sequence>=slot.requested&&capture.pcm_end_sequence<=slot.sequence)crossed=true;
+    });
+    if(ties!=1||crossed) {
+        buffers.ForEachCapture([&](Capture& capture) {
+            if(capture.capture_context==slot.context&&capture.capture_epoch==slot.epoch)
+                RejectPcmConversion(capture,"ambiguous-callback-boundary");
+        });
+        return;
+    }
+    if(!selected||selected->pcm_mode==Mp3Conversion::Off||selected->pcm_rejected)return;
+    auto& capture=*selected;
+    if(PcmInputLost(capture)||capture.pcm_generation!=slot.input_generation) {
+        RejectPcmConversion(capture,"PCM-queue-or-generation-loss");return;
+    }
+    if(capture.transcoded) {
+        if(slot.length)RejectPcmConversion(capture,"PCM-after-finalization");
+        return;
+    }
+    capture.pcm_callback_complete=slot.format==1;
+    if(!slot.length)return;
+    capture.pcm_last=slot.time;capture.pcm_confirmed_generation=0;
+    const auto source=capture.Encoding();
+    if(source.channels!=2||(source.rate!=44100&&source.rate!=48000)||slot.length%(2*sizeof(float))) {
+        RejectPcmConversion(capture,"unsupported-or-unknown-PCM-format");return;
+    }
+    if(capture.ambiguous||capture.fallback_ambiguous||
+       (capture.lossless&&(capture.flac_source.duplicate_frames||capture.flac_source.interrupted_bytes))) {
+        RejectPcmConversion(capture,"source-discontinuity-or-ambiguity");return;
+    }
+    std::string error;
+    if(!capture.pcm_encoder) {
+        if(buffers.AvailableBytes()<Mp3Encoder::InitialCapacity()) {
+            RejectPcmConversion(capture,"encoder-workspace-memory");return;
+        }
+        try {
+            auto encoder=std::make_unique<Mp3Encoder>();
+            if(!encoder->Begin(capture.pcm_mode,source.rate,capture.pcm_quality,error)) {
+                RejectPcmConversion(capture,error.c_str());return;
+            }
+            capture.pcm_encoder=std::move(encoder);
+        } catch(...) {RejectPcmConversion(capture,"encoder-allocation-failed");return;}
+    }
+    // Slot payloads are byte storage. Copy into real, aligned float objects.
+    std::array<float,sizeof(Slot::bytes)/sizeof(float)> samples{};
+    std::memcpy(samples.data(),slot.bytes,slot.length);
+    if(!capture.pcm_encoder->Push(samples.data(),slot.length/sizeof(float),buffers.AvailableBytes(),error)) {
+        RejectPcmConversion(capture,error.c_str());return;
+    }
+    if(capture.CompleteCoverage()&&capture.pcm_encoder->Frames()>capture.Samples())
+        RejectPcmConversion(capture,"PCM-exceeds-complete-source");
+}
 static void ProcessCaptureEvent(const Slot& s,CaptureBuffers& buffers,PlaybackQualityTracker& quality,
                                 bool observing_quality,bool enabled,unsigned epoch) {
+    if(s.kind==AudioEventKind::DecodedPcm) {
+        if(enabled&&s.epoch==epoch) {
+            CaptureBudgetScope budget(buffers);ProcessDecodedPcm(s,buffers);
+        }
+        return;
+    }
     if(s.kind==AudioEventKind::EncodedBytes) {
         CaptureBudgetScope budget(buffers);
         ProcessEncodedCapture(s,buffers,quality,observing_quality,enabled,epoch);return;
@@ -3542,6 +3723,17 @@ static uint64_t ObserveRecordingMetadata(Media media,CaptureBuffers& buffers,Med
     const auto before=buffers.history.Starts();
     PrepareUnidentifiedSuccessor(buffers,current,media);
     auto& record=buffers.history.Observe(media,time);
+    buffers.ForEachCapture([&](Capture& capture) {
+        if(capture.pcm_mode==Mp3Conversion::Off||capture.pcm_rejected)return;
+        if(media.explicit_control||media.prior_control) {
+            // The existing control protocol also covers some pause transitions.
+            // Conservatively retain native audio until typed controls exist.
+            RejectPcmConversion(capture,"observed-playback-control");return;
+        }
+        if(media.source==MediaSource::Spotify&&capture.finished>0&&capture.pcm_callback_complete&&
+           time>std::max(capture.finished,capture.pcm_last)+.250)
+            capture.pcm_confirmed_generation=record.metadata.generation;
+    });
     if(same_spotify_item&&media.playing) {
         // Bracket decoder starts with ordered Ready observations. The new
         // header can precede or follow the first Ready after a seek.
@@ -3989,8 +4181,47 @@ static std::string UnmatchedCorrelation(const Capture& capture,const CaptureBuff
     }
     return text+"]}\n";
 }
+static bool PreparePcmPublication(Capture& candidate,bool unmatched) {
+    if(candidate.transcoded&&(unmatched||candidate.ambiguous||candidate.fallback_ambiguous||PcmInputLost(candidate)))
+        RejectPcmConversion(candidate,"converted-recording-reconciliation");
+    if(candidate.pcm_mode!=Mp3Conversion::Off&&!candidate.pcm_rejected&&!candidate.transcoded) {
+        if(unmatched||candidate.ambiguous||candidate.fallback_ambiguous||PcmInputLost(candidate))
+            RejectPcmConversion(candidate,"publication-unresolved-or-input-lost");
+        else if(candidate.association) {
+            if(candidate.association->media.source!=MediaSource::Spotify||
+               (candidate.pcm_confirmed_generation&&candidate.pcm_confirmed_generation!=candidate.association->generation)) {
+                RejectPcmConversion(candidate,"playback-generation-not-confirmed");return true;
+            }
+            if(candidate.pcm_confirmed_generation!=candidate.association->generation)return false;
+            if(!candidate.pcm_encoder||!candidate.pcm_callback_complete||
+               candidate.pcm_encoder->Frames()!=candidate.Samples()||
+               (candidate.lossless&&(candidate.flac_source.duplicate_frames||candidate.flac_source.interrupted_bytes))||
+               CachedFinalValidation(candidate)!=FinalCaptureValidation::Valid) {
+                RejectPcmConversion(candidate,"PCM-or-native-source-incomplete");
+            } else {
+                std::vector<uint8_t> encoded;std::string error;
+                candidate.pcm_source_samples=candidate.Samples();candidate.pcm_source_duration=candidate.Duration();
+                bool complete=false;
+                try {complete=candidate.pcm_encoder->Finish(candidate.pcm_source_samples,encoded,error);}
+                catch(...) {error="encoder-finalization-exception";}
+                Mp3Info inspected;
+                if(!complete||!InspectMp3Source(encoded.data(),encoded.size(),inspected,error)||
+                   !inspected.DeclaredComplete()||inspected.rate!=candidate.Encoding().rate||inspected.channels!=2) {
+                    RejectPcmConversion(candidate,error.empty()?"encoded-MP3-validation":error.c_str());
+                } else {
+                    candidate.pcm_encoder.reset();candidate.publication_source=std::move(encoded);
+                    candidate.mp3_info=inspected;candidate.mp3=true;candidate.lossless=false;candidate.transcoded=true;
+                    candidate.mp3_source_closed=true;candidate.mp3_bound_duration=candidate.pcm_source_duration;
+                    candidate.final_validation=-1;candidate.publication_source_validated=false;
+                }
+            }
+        }
+    }
+    return true;
+}
 static bool QueueRecording(std::unique_ptr<Capture>& capture,unsigned epoch,bool unmatched,
                            const std::string& correlation={},RecordingHistory* history=nullptr) {
+    if(!PreparePcmPublication(*capture,unmatched))return false;
     std::optional<MatcherSnapshot> diagnostic;
     if(DebugLoggingEnabled()||stream_dump::Enabled())diagnostic=capture->matcher_snapshot;
     const auto terminal=unmatched?MatcherReason::RetiredCompleteUnmatched:
@@ -4262,6 +4493,13 @@ static DWORD WINAPI Worker(LPVOID) {
                 if(HookDiagnosticsEnabled())DrainTiming(Now(),next_timing);
             }
             DrainDecodedActivity(ownership_tracker,epoch);
+            buffers.ForEachCapture([&](Capture& capture) {
+                if(capture.pcm_mode==Mp3Conversion::Off||capture.pcm_rejected)return;
+                const auto binding=ownership_tracker.Binding(capture.capture_token);
+                if(PcmInputLost(capture)||capture.ambiguous||capture.fallback_ambiguous||
+                   binding.state==ownership::OwnershipState::Conflict||binding.state==ownership::OwnershipState::Invalidated)
+                    RejectPcmConversion(capture,"PCM-loss-or-ownership-conflict");
+            });
             LogPlaybackIdentityMatch();
             // Start only the basic media observer. All COM/WinRT work stays on
             // its thread; this consumer only try-locks a bounded RAM snapshot.
@@ -4304,6 +4542,8 @@ static DWORD WINAPI Worker(LPVOID) {
                 ownership_playback_uri=playback_uri;ownership_playback_token=playback_token;
                 ownership_listen_generation=recording_generation;
             } else if(observation==MediaRead::Transition) {
+                if(media.explicit_control||media.prior_control||media.explicit_skip)
+                    buffers.ForEachCapture([&](Capture& capture){RejectPcmConversion(capture,"controlled-transition");});
                 // Buffering positions remain useful observations of timeline movement.
                 // This diagnostic baseline never controls capture or matching.
                 diagnostics.Observe(media,observed_at,media_sequence,"buffering");
@@ -4322,6 +4562,7 @@ static DWORD WINAPI Worker(LPVOID) {
                 if(next_token)ownership_playback_token=next_token;
                 media_unavailable=true;
             } else if(observation==MediaRead::Failed || Now()-last_media>3) {
+                buffers.ForEachCapture([&](Capture& capture){RejectPcmConversion(capture,"playback-observation-unavailable");});
                 if(!media_unavailable&&stream_dump::Enabled())stream_dump::Metadata(current.playback_instance,current.spotify_uri,Utf8(current.title),Utf8(current.artist),Utf8(current.album),current.duration,current.position,false,Now(),"unavailable");
                 if(ActiveInterstitialReason(media_diagnostic.reason))
                     MarkUnidentifiedInterstitial(buffers,media_diagnostic.reason);

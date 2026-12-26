@@ -131,6 +131,24 @@ class PackageReleaseTests(unittest.TestCase):
             self.assertIn(puff_notice, readme)
         self.assertEqual(self.dll.read_bytes(), b'new build')
 
+    def test_optional_encoder_is_separate_and_includes_its_notices(self):
+        encoder=self.build/'lame';encoder.mkdir()
+        (encoder/'libmp3lame.dll').write_bytes(b'encoder DLL')
+        (encoder/'LAME-NOTICES.txt').write_text('Original LAME and FFT notices')
+        subprocess.run([sys.executable,str(self.script)],check=True,capture_output=True)
+        with zipfile.ZipFile(self.archive) as archive:
+            self.assertEqual(archive.read('libmp3lame.dll'),b'encoder DLL')
+            self.assertIn('Original LAME and FFT notices',archive.read('README.md').decode())
+        with zipfile.ZipFile(self.reorganizer) as archive:
+            self.assertNotIn('Original LAME and FFT notices',archive.read('README.md').decode())
+
+    def test_encoder_without_notices_preserves_previous_release(self):
+        encoder=self.build/'lame';encoder.mkdir()
+        (encoder/'libmp3lame.dll').write_bytes(b'encoder DLL')
+        result=subprocess.run([sys.executable,str(self.script)],capture_output=True)
+        self.assertNotEqual(result.returncode,0)
+        self.assert_previous_files_preserved()
+
     def test_failed_dll_replacement_preserves_previous_release(self):
         with self.assertRaisesRegex(PermissionError, 'injected sharing violation'):
             self.run_with_blocked_replacements(self.dll)

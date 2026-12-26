@@ -26,6 +26,7 @@ static bool IsMusic(std::wstring root) {
 }
 static volatile LONG downloads_enabled=1,ogg_enabled=1,flac_enabled=1,aac_enabled=0,capture_epoch=0,capture_speed_value=-1,capture_acceleration_available=0,log_level_value=1,networking_enabled=0,connect_logging_enabled=0,hook_diagnostics_enabled=0;
 static volatile LONG log_max_mib_value=5;
+static volatile LONG mp3_conversion_value=LONG(Mp3Conversion::Off);
 static HANDLE settings_signal=nullptr,persist_done=nullptr;
 // A failed attempt is observable without acknowledging bytes never committed.
 static volatile LONG persisted_generation=-1,failed_generation=-1;
@@ -100,6 +101,11 @@ static bool ReadFilenameOptions(Settings& target,const settings_file::Snapshot& 
 }
 static bool ReadCaptureSpeed(Settings& target,const settings_file::Snapshot& file) {
     return file.ReadChoice(settings_file::Find(file.text,L"CaptureSpeed"),target.capture_speed,-1,{-1,0,1,2,4,8,10});
+}
+static bool ReadMp3Options(Settings& target,const settings_file::Snapshot& file) {
+    bool pending=file.ReadChoice(settings_file::Find(file.text,L"Conversion",L"[MP3]"),target.mp3_conversion,0,{0,1,2,3,4});
+    pending|=file.ReadChoice(settings_file::Find(file.text,L"EncoderQuality",L"[MP3]"),target.mp3_quality,2,{0,1,2,3,4,5,6,7,8,9});
+    return pending;
 }
 static bool CategoriesNeedMigration(std::wstring_view text) {
     for(const auto& option:section_options)
@@ -348,6 +354,11 @@ static void InsertMissingRestartDefaults(std::wstring& text) {
     unsigned log_mib=0;
     if(!ParseUnsignedSetting(settings_file::Find(text,L"LogMaxMiB",L"[Debug]"),1,1024,log_mib))
         settings_file::Set(text,L"LogMaxMiB",L"5",L"[Debug]");
+    // Encoder effort is INI-only; retain valid edits made after startup.
+    const auto quality=settings_file::Find(text,L"EncoderQuality",L"[MP3]");
+    unsigned parsed_quality=0;
+    if(!ParseUnsignedSetting(quality,0,9,parsed_quality)||quality.raw_value!=std::to_wstring(parsed_quality))
+        settings_file::Set(text,L"EncoderQuality",L"2",L"[MP3]");
     for(const auto& flag:restart_flags) {
         const auto* option=SectionFor(flag.key);const auto* section=option?option->section:L"[To Disk]";
         if(!settings_file::Find(text,flag.key,section).present)
@@ -389,6 +400,7 @@ static DWORD WINAPI PersistSettings(LPVOID) {
                     settings_file::Set(text,option.key,snapshot.*(option.member)?L"1":L"0",L"[Fallbacks]");
                 settings_file::Set(text,L"WindowsPlaybackFallback",snapshot.windows_playback_fallback?L"1":L"0",L"[Fallbacks]");
                 settings_file::Set(text,L"CaptureSpeed",std::to_wstring(snapshot.capture_speed));
+                settings_file::Set(text,L"Conversion",std::to_wstring(unsigned(snapshot.mp3_conversion)),L"[MP3]");
                 flag(L"UpdateExistingMetadata",snapshot.update_existing_metadata);
                 flag(L"AutoSkipDownloaded",snapshot.auto_skip_downloaded);
                 settings_file::Set(text,L"NeverPause",std::to_wstring(snapshot.never_pause));
@@ -471,6 +483,7 @@ void InitSettings(HMODULE proxy) {
     startup_options_pending|=ReadStorageOptions(settings,file.text);
     startup_options_pending|=ReadFilenameOptions(settings,file);
     startup_options_pending|=ReadCaptureSpeed(settings,file);
+    startup_options_pending|=ReadMp3Options(settings,file);
     startup_options_pending|=ReadEnrichmentFallbacks(settings,file);
     startup_options_pending|=file.ReadChoice(settings_file::Find(file.text,L"MissingTracks",L"[Playlist]"),settings.playlist_missing_tracks,0,{0,1,2});
     startup_options_pending|=file.ReadChoice(settings_file::Find(file.text,L"IncludeUnavailable",L"[Playlist]"),settings.playlist_include_unavailable,0,{0,1});
@@ -500,6 +513,7 @@ void InitSettings(HMODULE proxy) {
     settings.music_folder=IsMusic(settings.root);
     downloads_enabled=settings.downloads; ogg_enabled=settings.ogg; flac_enabled=settings.flac; aac_enabled=settings.aac;
     capture_speed_value=LONG(settings.capture_speed);
+    InterlockedExchange(&mp3_conversion_value,LONG(settings.mp3_conversion));
     log_level_value=LONG(settings.log_level);networking_enabled=settings.debug_networking;connect_logging_enabled=settings.debug_connect;hook_diagnostics_enabled=settings.debug_hook_diagnostics;
     InterlockedExchange(&log_max_mib_value,LONG(settings.log_max_mib));
     StartLogger();
@@ -571,6 +585,9 @@ bool HookDiagnosticsEnabled() { return hook_diagnostics_enabled!=0 && DebugLoggi
 bool OggEnabled() { return downloads_enabled && ogg_enabled; }
 bool FlacEnabled() { return downloads_enabled && flac_enabled; }
 bool AACEnabled() { return downloads_enabled && aac_enabled; }
+Mp3Conversion Mp3ConversionMode() noexcept {
+    return Mp3EncoderAvailable()?Mp3Conversion(InterlockedCompareExchange(&mp3_conversion_value,0,0)):Mp3Conversion::Off;
+}
 bool DownloadsEnabled() { return downloads_enabled!=0; }
 unsigned CaptureEpoch() { return unsigned(InterlockedCompareExchange(&capture_epoch,0,0)); }
 unsigned CaptureSpeed() { return unsigned(std::max<LONG>(1,InterlockedCompareExchange(&capture_speed_value,0,0))); }
@@ -608,6 +625,19 @@ bool SetDownloads(bool v) { return Set(v,settings.downloads,&downloads_enabled);
 bool SetOgg(bool v) { return Set(v,settings.ogg,&ogg_enabled); }
 bool SetAAC(bool v) { return Set(v,settings.aac,&aac_enabled); }
 bool SetFlac(bool v) { return Set(v,settings.flac,&flac_enabled); }
+bool SetMp3Conversion(Mp3Conversion mode) {
+    if(unsigned(mode)>unsigned(Mp3Conversion::Cbr320))return false;
+    return ChangeSettings([&] {
+        if(settings.mp3_conversion!=mode) {
+            settings.mp3_conversion=mode;
+            ++settings.artifact_revision;
+            InterlockedExchange(&mp3_conversion_value,LONG(mode));
+            ++settings.capture_epoch;
+            InterlockedExchange(&capture_epoch,LONG(settings.capture_epoch));
+        }
+        return true;
+    });
+}
 bool SetPodcasts(bool v) { return Set(v,settings.podcasts,nullptr,false); }
 bool SetReadSpotifyDiskCache(bool v) { return Set(v,settings.read_spotify_disk_cache,nullptr,false,true); }
 bool SetFetchMissingMetadata(bool v) { return Set(v,settings.fetch_missing_metadata,nullptr,false,true); }

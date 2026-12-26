@@ -345,6 +345,7 @@ int main(int argc,char** argv) {
   default_speed.entries={{1,5,L"First"},{2,5,L"Second"},{3,5,L"Third"}};
   Populate(&default_speed.api);
   assert(default_speed.child);
+  assert(Index(&default_speed.child->api,mp3_root_id)<0);
   assert(Index(&default_speed.child->api,28471)<0);
   auto& default_misc=*default_speed.child->extra_children.at(misc_root_id);
     assert(default_misc.entries.size()==5);
@@ -499,6 +500,49 @@ int main(int argc,char** argv) {
   original.format = OriginalFormat;
   Wrapped wrapped;
   wrapped.original = &original;
+  {
+    using history::Mp3Conversion;
+    assert(!history::Mp3EncoderAvailable());
+    assert(history::SetMp3Conversion(Mp3Conversion::Cbr320));
+    assert(history::GetSettings().mp3_conversion==Mp3Conversion::Cbr320);
+    assert(history::Mp3ConversionMode()==Mp3Conversion::Off);
+    Model unavailable;Init(unavailable);
+    unavailable.entries={{1,5,L"First"},{2,5,L"Second"},{3,5,L"Third"}};
+    Populate(&unavailable.api);
+    assert(Index(&unavailable.child->api,mp3_root_id)<0);
+    history::mp3_encoder_available.store(true);
+    Model available;Init(available);
+    available.entries={{1,5,L"First"},{2,5,L"Second"},{3,5,L"Third"}};
+    Populate(&available.api);
+    auto& mp3=*available.child->extra_children.at(mp3_root_id);
+    assert(Index(&available.child->api,mp3_root_id)==Index(&available.child->api,formats_root_id)+1);
+    assert(mp3.entries.size()==5&&mp3.refs==1);
+    for(unsigned i=0;i<mp3.entries.size();++i) {
+      assert(mp3.entries[i].label==mp3_labels[i]&&mp3.entries[i].enabled);
+      assert(mp3.entries[i].checked==(i==4));
+    }
+    const auto native=history::GetSettings();
+    for(unsigned mode=0;mode<5;++mode) {
+      const auto before=history::GetSettings();
+      Retain(&mp3.api.base);Execute(&wrapped.api,&mp3.api,first_mp3_id+int(mode),0);
+      const auto after=history::GetSettings();
+      assert(unsigned(after.mp3_conversion)==mode&&unsigned(history::Mp3ConversionMode())==mode);
+      assert(after.capture_epoch==before.capture_epoch+1&&after.artifact_revision==before.artifact_revision+1);
+      assert(after.ogg==native.ogg&&after.flac==native.flac&&after.aac==native.aac&&after.podcasts==native.podcasts);
+      assert(mp3.refs==1);
+      for(unsigned i=0;i<5;++i)assert(mp3.entries[i].checked==(i==mode));
+      assert(history::FlushSettings(5000)&&GetPrivateProfileIntW(L"MP3",L"Conversion",99,ini.c_str())==mode);
+    }
+    assert(history::SetMp3Conversion(Mp3Conversion::Abr320));
+    Retain(&mp3.api.base);WillShow(&wrapped.api,&mp3.api);
+    for(unsigned i=0;i<5;++i)assert(mp3.entries[i].checked==(i==2));
+    history::mp3_encoder_available.store(false);
+    assert(history::Mp3ConversionMode()==Mp3Conversion::Off);
+    const auto generation=history::GetSettings().generation;
+    Retain(&mp3.api.base);Execute(&wrapped.api,&mp3.api,first_mp3_id+1,0);
+    assert(history::GetSettings().generation==generation&&history::GetSettings().mp3_conversion==Mp3Conversion::Abr320);
+    assert(history::SetMp3Conversion(Mp3Conversion::Off)&&history::FlushSettings(5000));
+  }
   const auto messages_before_heading=message_calls,folders_before_heading=folder_opens;
   Retain(&child.api.base);Execute(&wrapped.api,&child.api,project_id,0);
   assert(message_calls==messages_before_heading&&folder_opens==folders_before_heading);

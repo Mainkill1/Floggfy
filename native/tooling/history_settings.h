@@ -5,11 +5,14 @@
 #include <cstddef>
 #include "../media/recording_limits.h"
 #include "../media/library_layout.h"
+#include "../media/mp3_encoder.h"
 #include "../ui/playlist_options.h"
 namespace history {
 inline constexpr unsigned kDefaultMatcherDurationMs=5;
 struct Settings {
     bool downloads=true,ogg=true,flac=true,aac=false,podcasts=true,menu=true,music_folder=false;
+    Mp3Conversion mp3_conversion=Mp3Conversion::Off;
+    unsigned mp3_quality=2; // LAME encoder effort, 0=best/slowest through 9=fastest.
     bool read_spotify_disk_cache=true;
     bool fetch_missing_metadata=true;
     bool fetch_missing_artwork=true;
@@ -64,6 +67,7 @@ bool SetDownloads(bool enabled);
 bool SetOgg(bool enabled);
 bool SetAAC(bool enabled);
 bool SetFlac(bool enabled);
+bool SetMp3Conversion(Mp3Conversion mode);
 bool SetPodcasts(bool enabled);
 unsigned EnrichmentEnableRevision();
 bool SetReadSpotifyDiskCache(bool enabled);
@@ -87,6 +91,8 @@ bool SetSaveLocation(const std::wstring& root);
 bool OggEnabled();
 bool FlacEnabled();
 bool AACEnabled();
+// Effective mode; optional encoder absence never changes the persisted preference.
+Mp3Conversion Mp3ConversionMode() noexcept;
 bool DownloadsEnabled();
 unsigned CaptureEpoch();
 unsigned CaptureSpeed();

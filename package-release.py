@@ -56,6 +56,11 @@ payloads = {
     'README.md': ('\n\n'.join(readme_sections) + '\n').encode('utf-8'),
     'SpotifyHistory.ini': (root / 'SpotifyHistory.ini').read_bytes(),
 }
+encoder = root / 'build/lame/libmp3lame.dll'
+if encoder.is_file():
+    notices = (encoder.parent / 'LAME-NOTICES.txt').read_text(encoding='utf-8')
+    payloads['libmp3lame.dll'] = encoder.read_bytes()
+    payloads['README.md'] += ('\n### Optional LAME encoder\n\n' + notices + '\n').encode('utf-8')
 path = out / f'Floggfy-v{version}-Launcher-Windows-x64.zip'
 reorganizer_path = out / f'Floggfy-Reorganizer-v{reorganizer_version}-Windows-x64.zip'
 reorganizer_readme = (root / 'docs/releases/reorganizer-readme.md').read_text(encoding='utf-8')
