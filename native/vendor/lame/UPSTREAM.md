@@ -6,6 +6,7 @@ are not linked into Floggfy. `build-lame.sh` builds the separate Windows x64
 `libmp3lame.dll` from a local source checkout, without a frontend or decoder.
 
 Distribute the encoder's COPYING, LICENSE, retained FFT notice and compiler
-runtime notices alongside its corresponding source and rebuild instructions.
+runtime notices. Link to the exact source revision above and Floggfy's
+`build-lame.sh` for the corresponding source and build instructions.
 The source repository's README documents the FFT licensing discussion; retain
 those notices rather than describing all source files as identically licensed.

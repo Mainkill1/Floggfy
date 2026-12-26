@@ -36,9 +36,10 @@ New recordings store their original source quality; converted MP3s also name
 the LAME preset with explicit VBR, ABR or CBR labeling.
 
 This test build converts supported stereo FLAC/Ogg at 44.1 or 48 kHz. Interrupted
-or unverifiable conversion follows the native-format save settings. LAME's
-source, rebuild instructions and original notices accompany its separate DLL
-download; see `LAME-NOTICES.txt`.
+or unverifiable conversion follows the native-format save settings. The shipped
+encoder is LAME 4.1 from [Mainkill1/LAME](https://github.com/Mainkill1/LAME/tree/ba3001342fd9290c687037e7080992bad04f99bc),
+revision `ba300134`. Original license notices are included below and in
+`LAME-NOTICES.txt`.
 
 ## Credits
 
