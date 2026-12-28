@@ -8,6 +8,7 @@
 #include "tooling/windows_known_folder.h"
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include "media/audio_history.h"
 #include "tooling/connectivity_diagnostics.h"
 #include "media/connect_messages_windows.h"
@@ -30,10 +31,12 @@
 #include "ui/to_disk_menu.h"
 #include "ui/hook_failure_alert.h"
 #include "tooling/startup_ready.h"
+#include "tooling/startup_failure.h"
 #include "tooling/network_kill_switch.h"
 #include "tooling/update_folder_acl.h"
 #include "tooling/update_blocker.h"
 #include "tooling/spotify_dll_preload.h"
+#include "tooling/spotify_child_process.h"
 
 // Spotify-local proxy. All version APIs go to the original System32 DLL.
 // The connectivity repair and optional native history stay inside Spotify.
@@ -41,6 +44,7 @@ static SRWLOCK hook_lock = SRWLOCK_INIT;
 static INIT_ONCE version_once = INIT_ONCE_STATIC_INIT;
 static HMODULE real_version;
 static HMODULE proxy_module;
+static thread_local const char* startup_phase="bootstrap";
 static hooks::InitController connectivity_init(1000,hooks::compatibility::Hook::Connectivity);
 
 static void Log(const char* message) {
@@ -65,10 +69,15 @@ extern "C" FARPROC ResolveVersionExport(unsigned index) {
         "VerLanguageNameA", "VerLanguageNameW", "VerQueryValueA", "VerQueryValueW"
     };
     if (index >= sizeof(names) / sizeof(names[0]) ||
-        !InitOnceExecuteOnce(&version_once, InitVersion, nullptr, nullptr))
+        !InitOnceExecuteOnce(&version_once, InitVersion, nullptr, nullptr)) {
+        startup::ReportFailure(proxy_module,"version forwarding",{"load","System32-version.dll",GetLastError(),"not-called"},true);
         ExitProcess(ERROR_MOD_NOT_FOUND);
+    }
     FARPROC result = GetProcAddress(real_version, names[index]);
-    if (!result) ExitProcess(ERROR_PROC_NOT_FOUND);
+    if (!result) {
+        startup::ReportFailure(proxy_module,"version forwarding",{"export",names[index],ERROR_PROC_NOT_FOUND,"not-called"},true);
+        ExitProcess(ERROR_PROC_NOT_FOUND);
+    }
     return result;
 }
 
@@ -280,11 +289,13 @@ static bool WriteImportSlot(void** slot, void* value, void** previous) {
     DWORD ignored = 0;
     const bool restored = VirtualProtect(slot, sizeof(void*), protection, &ignored) != FALSE;
     if (!restored) {
+        const auto error=GetLastError();
         DWORD current = 0;
         if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &current)) {
             InterlockedExchangePointer(reinterpret_cast<void* volatile*>(slot), old);
             VirtualProtect(slot, sizeof(void*), protection, &ignored);
         }
+        SetLastError(error);
         return false;
     }
     if (previous) *previous = old;
@@ -308,9 +319,11 @@ static ImportHookResult HookSpotifyImports(HMODULE module) {
         ++found;
         const bool was_replacement = *slots[i] == replacement;
         if (!WriteImportSlot(slots[i], replacement, &previous[i])) {
+            const auto error=GetLastError();
             for (unsigned rollback = 0; rollback < i; ++rollback) {
                 if (changed[rollback]) WriteImportSlot(slots[rollback], previous[rollback], nullptr);
             }
+            SetLastError(error);
             return ImportHookResult::RetryableFailure;
         }
         changed[i] = !was_replacement;
@@ -334,12 +347,8 @@ static void StartConnectivityHook(HMODULE module,bool enabled) {
     // Delay-import resolution can replace an IAT slot after our first patch.
     // Keep verifying the live slots from this normal worker context; an
     // already-patched slot is a no-op and does not emit another log record.
-    if (connectivity_init.State() == hooks::InitState::Active) {
-        HookSpotifyImports(module);
-        return;
-    }
     const auto now = static_cast<std::uint64_t>(GetTickCount64());
-    if (!connectivity_init.TryBegin(now)) return;
+    if (connectivity_init.State()!=hooks::InitState::Active&&!connectivity_init.TryBegin(now)) return;
     switch (HookSpotifyImports(module)) {
         case ImportHookResult::Active:
             connectivity_init.Activate();
@@ -349,7 +358,8 @@ static void StartConnectivityHook(HMODULE module,bool enabled) {
             connectivity_init.MarkUnsupported();
             break;
         case ImportHookResult::RetryableFailure:
-            history::LogEvent(history::LogKind::Warning,"warning","connectivity import hook failed temporarily; retry scheduled");
+            startup::ReportFailure(proxy_module,"connectivity compatibility",
+                {"import-patch","write-failed;retry-scheduled",GetLastError()},false);
             connectivity_init.Retry(now);
             break;
     }
@@ -376,33 +386,38 @@ static void DrainProcessLaunchStatus() {
     Log(line);
 }
 
-// Helpers do not initialize the settings writer or logger. Report setup failure
-// directly, without creating another owner of SpotifyHistory.ini.
-static void LogHelperNetworkFailure() noexcept {
-    OutputDebugStringW(L"Floggfy: Network Kill Switch hooks unavailable in Spotify helper; coverage is partial.\n");
-    try {
-        wchar_t module[32768]{};
-        const DWORD length=GetModuleFileNameW(proxy_module,module,32768);
-        if(!length||length>=32768)return;
-        std::wstring ini=module;const auto slash=ini.find_last_of(L'\\');
-        if(slash==std::wstring::npos)return;
-        ini.resize(slash+1);ini+=L"SpotifyHistory.ini";
-        const int legacy_log=GetPrivateProfileIntW(L"To Disk",L"LogLevel",1,ini.c_str());
-        if(GetPrivateProfileIntW(L"Debug",L"LogLevel",legacy_log,ini.c_str())==0)return;
-        const auto root=history::RuntimeDataRoot(ini);
-        const auto log_cap=history::ReadLogMaxBytesSetting(proxy_module);
-        SYSTEMTIME t{};GetSystemTime(&t);char line[320];
-        std::snprintf(line,sizeof(line),"%04u-%02u-%02uT%02u:%02u:%02uZ warning pid=%lu Network Kill Switch hooks unavailable in Spotify helper; coverage is partial\r\n",
-            t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,GetCurrentProcessId());
-        if(history::EnsureDirectory(root))
-            for(unsigned attempt=0;attempt<3;++attempt) {
-                if(history::WriteCappedLog(root+L"\\Floggfy.log",line,log_cap))break;
-                Sleep(20);
-            }
-    } catch(...) {/* A failed diagnostic must not terminate a Spotify helper. */}
+static bool InitializeUpdateProtection(bool block_updates) {
+    if(updates::Initialize(block_updates))return true;
+    const auto failure=updates::LastFailure();
+    if(block_updates)startup::HandleFailure(proxy_module,"update protection",failure);
+    else startup::ReportFailure(proxy_module,"update protection",failure,false);
+    return false;
 }
 
-static DWORD WINAPI StartupMonitor(LPVOID) {
+static bool ProcessLaunchRequired(int child_mode,bool block_updates,bool block_reports,bool block_dumps) {
+    wchar_t path[32768]{};
+    const auto length=GetModuleFileNameW(proxy_module,path,32768);
+    const auto* name=length&&length<32768?wcsrchr(path,L'\\'):nullptr;
+    return hooks::compatibility::ProcessLaunchRequested(child_mode,
+        !name||!_wcsicmp(name+1,L"Floggfy.dll"),block_updates,block_reports,block_dumps);
+}
+
+static void StartLaunchProtection(bool preference,int child_mode,bool block_dumps,bool required) {
+    if(privacy::PrepareCrash(preference,proxy_module,child_mode,block_dumps)) {
+        const auto status=MH_ApplyQueued();privacy::FinalizeCrash(status==MH_OK);
+        if(status==MH_OK)return;
+        const startup::Failure failure{"hook-apply","process-launch",ERROR_DLL_INIT_FAILED,MH_StatusToString(status)};
+        if(required)startup::HandleFailure(proxy_module,"process launch",failure);
+        else startup::ReportFailure(proxy_module,"process launch",failure,false);
+    } else {
+        const auto failure=privacy::StartupFailure();
+        if(!std::strcmp(failure.stage,"none"))return;
+        if(required)startup::HandleFailure(proxy_module,"process launch",failure);
+        else startup::ReportFailure(proxy_module,"process launch",failure,false);
+    }
+}
+
+static DWORD StartupMonitorBody() {
     wchar_t path[MAX_PATH];
     DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
     wchar_t* name = length && length < MAX_PATH ? wcsrchr(path, L'\\') : nullptr;
@@ -419,20 +434,26 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
             if(crash_handler&&TerminateProcess(GetCurrentProcess(),0))return 0;
         }
         const bool block_updates=history::ReadBlockUpdatesSetting(proxy_module);
-        updates::Initialize(block_updates);
+        startup_phase="update-hooks";InitializeUpdateProtection(block_updates);
         // Every recursively loaded child has independent Winsock state.
-        if(!network::Initialize(proxy_module,false,-1))LogHelperNetworkFailure();
+        startup_phase="network-controls";
+        if(!network::Initialize(proxy_module,false,-1)) {
+            const auto failure=network::InitializationFailure();
+            if(network::InitializationRequired())startup::HandleFailure(proxy_module,"network controls",failure);
+            else startup::ReportFailure(proxy_module,"network controls",failure,false);
+        }
         // Update hooks are process-local, so an enabled blocker must carry the
         // proxy into helper descendants regardless of the optional general
         // helper preference. Mode 2 also permits automatic version.dll loads.
-        if(privacy::PrepareCrash(false,proxy_module,block_updates?2:-1,block_crash_dumps))
-            privacy::FinalizeCrash(MH_ApplyQueued()==MH_OK);
+        const int child_mode=block_updates?2:spotify_child::ConfiguredMode(proxy_module);
+        startup_phase="process-launch";StartLaunchProtection(false,child_mode,block_crash_dumps,
+            ProcessLaunchRequired(child_mode,block_updates,false,block_crash_dumps));
         updates::ConfigureSpotifyDllPreload(block_updates);
         startup::SignalReady();
         return 0;
     }
 
-    history::InitSettings(proxy_module);
+    startup_phase="settings";history::InitSettings(proxy_module);
     history::InitializeMp3Encoder(proxy_module);
     const auto startup_settings=privacy::EffectiveOptions(history::GetSettings());
     using hooks::compatibility::Hook;
@@ -452,37 +473,36 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     if(startup_settings.network_kill_switch_telemetry_lock&&startup_settings.network_kill_switch==1)
         history::LogEvent(history::LogKind::Activity,"privacy-lock","Network Kill Switch forces all supported telemetry blocking for this session; saved Telemetry preferences preserved");
     if(startup_settings.block_telemetry&&startup_settings.block_queued_telemetry) {
+        startup_phase="telemetry-exit";
         const bool installed=privacy::InstallRoamingQueueExitCleanup(true,startup_settings.data_root+L"\\Floggfy.log",startup_settings.log_level);
         Publish(Hook::QueueExit,installed?Status::Active:Status::Unsupported);
-        if(!installed)
-            history::LogEvent(history::LogKind::Warning,"privacy-queue","Normal-exit queue cleanup hook unavailable; startup cleanup remains active.");
+        if(!installed)startup::HandleFailure(proxy_module,"telemetry exit cleanup",privacy::QueueExitStartupFailure());
         const auto cleanup=privacy::ClearRoamingTrackingQueues(true);
         char line[320];
         std::snprintf(line,sizeof(line),"Queued telemetry startup cleanup: removed=%u bytes=%llu failed=%u skipped=%u win32_error=%lu; known pending-tracking.pb files only; in-memory queues and other network stacks remain unverified",
             cleanup.removed,static_cast<unsigned long long>(cleanup.bytes),cleanup.failed,cleanup.skipped,cleanup.last_error);
         history::LogEvent(cleanup.failed||cleanup.skipped?history::LogKind::Warning:history::LogKind::Activity,"privacy-queue",line);
     }
-    history::ConfigureMarkedCatalog(startup_settings.root,startup_settings.marked_when_downloaded);
+    startup_phase="saved-catalog";history::ConfigureMarkedCatalog(startup_settings.root,startup_settings.marked_when_downloaded);
+    startup_phase="update-folder";
     DWORD folder_acl_error=ERROR_SUCCESS;
     if(!updates::ConfigureUpdateFolderProtection(startup_settings.data_root,startup_settings.block_updates,&folder_acl_error)) {
-        char line[180];
-        std::snprintf(line,sizeof(line),"Update-folder permission protection failed; requested=%u win32_error=%lu",
-            unsigned(startup_settings.block_updates),folder_acl_error);
-        history::LogEvent(history::LogKind::Warning,"warning",line);
+        const startup::Failure failure{"permissions",startup_settings.block_updates?"apply-restrictions":"remove-restrictions",folder_acl_error,"not-called"};
+        if(startup_settings.block_updates)startup::HandleFailure(proxy_module,"update-folder protection",failure);
+        else startup::ReportFailure(proxy_module,"update-folder protection",failure,false);
     }else Log(startup_settings.block_updates?"BlockUpdates=1; Update-folder permissions and parent deletion guard active":
                                            "BlockUpdates=0; Floggfy Update-folder restrictions removed");
-    if(!updates::Initialize(startup_settings.block_updates)) {
-        char line[180];
-        std::snprintf(line,sizeof(line),"Block Updates initialization failed; requested=%u actual=%u win32_error=%lu",
-            unsigned(startup_settings.block_updates),unsigned(updates::Blocked()),updates::LastError());
-        history::LogEvent(history::LogKind::Warning,"warning",line);
-    } else {
+    startup_phase="update-hooks";
+    if(InitializeUpdateProtection(startup_settings.block_updates)) {
         Log(startup_settings.block_updates ? "BlockUpdates=1; update hooks pending Spotify.dll" :
                                              "BlockUpdates=0; update hooks will remain pass-through");
     }
-    if(!network::Initialize(proxy_module,true,startup_settings.network_kill_switch))
-        history::LogEvent(history::LogKind::Warning,"warning","Network Kill Switch hooks unavailable; network blocking is not active in this process.");
-    else
+    startup_phase="network-controls";
+    if(!network::Initialize(proxy_module,true,startup_settings.network_kill_switch)) {
+        const auto failure=network::InitializationFailure();
+        if(startup_settings.network_kill_switch==1)startup::HandleFailure(proxy_module,"network controls",failure);
+        else startup::ReportFailure(proxy_module,"network controls",failure,false);
+    } else
         Log(startup_settings.network_kill_switch<0 ? "NetworkKillSwitch=-1; network kill hooks disabled" :
             network::Enabled() ? "NetworkKillSwitch=1; Winsock hooks active in this process; queued I/O and uninjected processes are outside coverage" :
                                  "NetworkKillSwitch=0; Winsock hooks ready, networking allowed");
@@ -490,15 +510,11 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
     // Attach this independent launch guard as early as the settings allow.
     // Do not wait for CEF: it cannot cover the separate crash reporter process.
     const int child_mode=startup_settings.block_updates?2:startup_settings.hook_all_sub_processes;
-    if(privacy::PrepareCrash(startup_settings.block_telemetry&&startup_settings.block_crash_reports,
-                             proxy_module,child_mode,history::DirectCrashDumpsToNull()))
-        privacy::FinalizeCrash(MH_ApplyQueued()==MH_OK);
-    wchar_t floggfy_path[32768]{};
-    const auto floggfy_length=GetModuleFileNameW(proxy_module,floggfy_path,32768);
-    const auto* floggfy_name=floggfy_length&&floggfy_length<32768?wcsrchr(floggfy_path,L'\\'):nullptr;
-    requested(Hook::ProcessLaunch,hooks::compatibility::ProcessLaunchRequested(child_mode,
-        !floggfy_name||!_wcsicmp(floggfy_name+1,L"Floggfy.dll"),startup_settings.block_updates,
+    requested(Hook::ProcessLaunch,ProcessLaunchRequired(child_mode,startup_settings.block_updates,
         startup_settings.block_telemetry&&startup_settings.block_crash_reports,history::DirectCrashDumpsToNull()));
+    startup_phase="process-launch";
+    StartLaunchProtection(startup_settings.block_telemetry&&startup_settings.block_crash_reports,child_mode,
+        history::DirectCrashDumpsToNull(),hook_report.requested[size_t(Hook::ProcessLaunch)]);
     Publish(Hook::ProcessLaunch,privacy::GetCrashStatus().hook_active?Status::Active:Status::Unsupported);
     updates::ConfigureSpotifyDllPreload(startup_settings.block_updates);
     // Launcher mode may resume application entry now: the update loader gate
@@ -510,11 +526,11 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
         history::StartLegacyDiagnosticsMigration(startup_settings.data_root,storage_root);
     const bool network_patch_enabled=startup_settings.network_patch;
     const bool decoded_messages_enabled=startup_settings.debug_networking;
-    bool privacy_started=false;
     bool update_status_logged=false;
     Log(network_patch_enabled?"NetworkPatch=1; legacy network compatibility patch enabled":
         "NetworkPatch=0; network compatibility hooks disabled");
     for (unsigned i = 0;; ++i) {
+        startup_phase="logger";history::StartLogger();
         HMODULE module = nullptr;
         const bool executable_loaded=updates::SpotifyDllExecutableLoadComplete();
         // An extra reference to the inspection mapping would keep Spotify
@@ -530,22 +546,33 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
         }
         HMODULE cef;
         if(GetModuleHandleExW(0,L"libcef.dll",&cef)) {
+            startup_phase="cef-hooks";
             // Prepare every root before the shared suspension/resume so a
             // separate privacy enable cannot race browser observer attachment.
             history::HookDiagnosticScope diagnostic(history::diagnostics::Phase::StartupHooks);
-            bool privacy_prepared=false;
-            if(!privacy_started){privacy_prepared=privacy::Prepare(cef,startup_settings.block_telemetry);privacy_started=true;}
+            const bool privacy_prepared=privacy::Prepare(cef,startup_settings.block_telemetry);
+            const auto privacy_failure=privacy::TakeStartupFailure();
+            if(std::strcmp(privacy_failure.stage,"none")) {
+                if(startup_settings.block_telemetry)startup::HandleFailure(proxy_module,"telemetry protection",privacy_failure);
+                else startup::ReportFailure(proxy_module,"telemetry protection",privacy_failure,false);
+            }
             const bool metadata_prepared=history::PrepareMetadataCollector(cef);
             const bool menu_prepared=PrepareToDiskMenu(cef);
             if(privacy_prepared||metadata_prepared||menu_prepared){
-                const bool applied=MH_ApplyQueued()==MH_OK;
+                const auto status=MH_ApplyQueued();const bool applied=status==MH_OK;
                 if(privacy_prepared)privacy::Finalize(applied);
                 if(metadata_prepared)history::FinalizeMetadataCollector(applied);
                 if(menu_prepared)FinalizeToDiskMenu(applied);
+                if(!applied) {
+                    const startup::Failure failure{"hook-apply","shared-cef-hooks",ERROR_DLL_INIT_FAILED,MH_StatusToString(status)};
+                    if(privacy_prepared)startup::HandleFailure(proxy_module,"telemetry protection",failure);
+                    else startup::ReportFailure(proxy_module,"CEF hooks",failure,false);
+                }
             }
             FreeLibrary(cef);
         }
         if (spotify_loaded) {
+            startup_phase="audio-hooks";
             history::HookDiagnosticScope diagnostic(history::diagnostics::Phase::StartupHooks);
             StartConnectivityHook(module,network_patch_enabled);
             if (i >= 80) {
@@ -560,10 +587,28 @@ static DWORD WINAPI StartupMonitor(LPVOID) {
         privacy::DrainStatus();
         DrainProcessLaunchStatus();
         hook_report.status=hooks::compatibility::Read();
-        hooks::compatibility::PollHookFailures(hook_report,GetTickCount64());
+        if(startup_settings.startup_protection)
+            hooks::compatibility::PollHookFailures(hook_report,GetTickCount64());
         Sleep(i < 600 ? 25 : 1000);
     }
     return 0;
+}
+
+static DWORD WINAPI StartupMonitor(LPVOID) noexcept {
+    try {return StartupMonitorBody();}
+    catch(const std::bad_alloc&) {
+        startup::HandleFailure(proxy_module,"startup",{startup_phase,"allocation-failed",ERROR_NOT_ENOUGH_MEMORY,"not-called"});
+    }catch(...) {
+        startup::HandleFailure(proxy_module,"startup",{startup_phase,"unexpected-exception",ERROR_UNHANDLED_EXCEPTION,"not-called"});
+    }
+    // Bypass keeps existing callbacks/resources alive and releases a pending
+    // loader gate; it never claims unfinished features became active.
+    updates::BypassPendingSpotifyDllPreload();
+    const auto states=hooks::compatibility::Read();
+    for(size_t i=0;i<states.size();++i)
+        if(states[i]==hooks::compatibility::Status::Waiting||states[i]==hooks::compatibility::Status::Installing)
+            hooks::compatibility::Publish(hooks::compatibility::Hook(i),hooks::compatibility::Status::Unsupported);
+    startup::SignalReady();return 0;
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
@@ -573,6 +618,10 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         updates::InstallSpotifyDllPreload(instance);
         HANDLE thread = CreateThread(nullptr, 0, StartupMonitor, nullptr, 0, nullptr);
         if (thread) CloseHandle(thread);
+        else {
+            char line[160];std::snprintf(line,sizeof(line),"Floggfy startup thread creation failed: win32_error=%lu\n",GetLastError());
+            OutputDebugStringA(line); // Loader-lock failure: launcher reports missing readiness.
+        }
     }
     return TRUE;
 }

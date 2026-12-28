@@ -33,6 +33,7 @@ int main(int argc,char** argv) {
   assert(s.aac&&!history::AACEnabled()); // Explicit opt-in survives reload; Downloads=0 still gates capture.
   assert(s.podcasts&&!history::DownloadsEnabled());
   assert(s.windows_playback_fallback);
+  assert(!s.startup_protection&&!history::ReadStartupProtectionSetting(nullptr));
   assert(!s.save_unmatched&&s.matcher_max_queue==5&&s.matcher_time_offset_ms==0&&s.matcher_duration_ms==125);
   std::wstring migrated;bool unicode=false;assert(history::settings_file::Read(file,migrated,unicode)&&unicode);
   assert(!history::settings_file::Find(migrated,L"TimingToleranceSeconds",L"[Matcher]").present);
@@ -52,10 +53,11 @@ int main(int argc,char** argv) {
  }
  Spawn(L"large");
  DeleteFileW(file.c_str());
- const std::string legacy="; preserve this comment\r\n[To Disk]\r\nDownloads=0\r\nOgg=0\r\nFlac=0\r\nAAC=1\r\nPodcasts=1\r\nLyrics=0\r\nMenu=0\r\nMetadata=0\r\nUpdateExistingMetadata=0\r\nSaveUnmatched=0\r\n[Matcher]\r\nTimingToleranceSeconds=0\r\nDurationToleranceMs=125\r\n[Unknown]\r\nKeep=original\r\n";
+ const std::string legacy="; preserve this comment\r\n[To Disk]\r\nDownloads=0\r\nOgg=0\r\nFlac=0\r\nAAC=1\r\nPodcasts=1\r\nLyrics=0\r\nMenu=0\r\nMetadata=0\r\nUpdateExistingMetadata=0\r\nSaveUnmatched=0\r\n[Matcher]\r\nTimingToleranceSeconds=0\r\nDurationToleranceMs=125\r\n[Misc]\r\nStartupProtection=0\r\n[Unknown]\r\nKeep=original\r\n";
  HANDLE h=CreateFileW(file.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,0,nullptr);assert(h!=INVALID_HANDLE_VALUE);DWORD written=0;assert(WriteFile(h,legacy.data(),DWORD(legacy.size()),&written,nullptr)&&written==legacy.size());CloseHandle(h);
  Spawn(L"locked");
  history::InitSettings(nullptr);
+ assert(!history::GetSettings().startup_protection&&!history::ReadStartupProtectionSetting(nullptr));
  assert(!history::GetSettings().windows_playback_fallback);
  const auto fallback_epoch=history::CaptureEpoch(),fallback_generation=history::GetSettings().generation;
  assert(history::SetWindowsPlaybackFallback(true));
@@ -65,6 +67,7 @@ int main(int argc,char** argv) {
  const std::wstring text(reinterpret_cast<const wchar_t*>(data.data()+2),(data.size()-2)/2);
  assert(text.find(L"; preserve this comment")!=std::wstring::npos&&text.find(L"[Unknown]")!=std::wstring::npos);
  Spawn(L"reload");
+ fail_allocation=true;assert(history::ReadStartupProtectionSetting(nullptr));
  fail_allocation=true;bool threw=false;
  try {(void)history::GetSettings();}catch(const std::bad_alloc&){threw=true;}
  assert(threw&&TryAcquireSRWLockExclusive(&history::lock));ReleaseSRWLockExclusive(&history::lock);

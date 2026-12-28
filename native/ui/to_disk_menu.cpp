@@ -847,15 +847,16 @@ static void FinishMenuStartup(bool applied,bool activation_attempted) {
     // A partially applied root may already have installed the submenu hook.
     // Its callback/delegate state must survive even if root cleanup succeeded.
     if(!activation_attempted&&rollback.CanRelease()&&!original_add_submenu){
-        menu_init.Retry(GetTickCount64());history::LogEvent(history::LogKind::Warning,"warning","To Disk startup activation failed; rollback complete; retry scheduled");
+        menu_init.Retry(GetTickCount64());hooks::ReportStartupHookFailure("menu","prepare-rollback","clean; retry scheduled");
     } else {
-        menu_init.MarkUnsupported();history::LogEvent(history::LogKind::Warning,"warning","To Disk startup activation failed or rollback unsafe; trampoline state preserved and retries disabled");
+        menu_init.MarkUnsupported();hooks::ReportStartupHookFailure("menu","rollback","trampoline state retained; retries disabled");
     }
 }
 void FinalizeToDiskMenu(bool applied) {FinishMenuStartup(applied,true);}
 bool PrepareToDiskMenu(HMODULE cef) {
     const auto now=static_cast<std::uint64_t>(GetTickCount64());
     if(!menu_init.TryBegin(now)) return false;
+    try{
     if(!history::GetSettings().menu) { history::QueueDiagnostic("To Disk menu disabled by INI Menu=0"); menu_init.MarkUnsupported(); return false; }
     auto string_set=GetProcAddress(cef,"cef_string_utf16_set");
     memcpy(&set_string,&string_set,sizeof(set_string));
@@ -865,12 +866,21 @@ bool PrepareToDiskMenu(HMODULE cef) {
         history::LogEvent(history::LogKind::Warning,"warning","To Disk menu unavailable: cef_menu_model_create capability missing"); menu_init.MarkUnsupported(); return false;
     }
     menu_prepared=true;
+    const char* stage="initialize";
     MH_STATUS status=MH_Initialize(); if(status==MH_ERROR_ALREADY_INITIALIZED) status=MH_OK;
-    if(status==MH_OK) status=MH_CreateHook(reinterpret_cast<void*>(create),reinterpret_cast<void*>(Hook),reinterpret_cast<void**>(&original_create));
+    if(status==MH_OK){stage="create";status=MH_CreateHook(reinterpret_cast<void*>(create),reinterpret_cast<void*>(Hook),reinterpret_cast<void**>(&original_create));}
     if(status==MH_OK)menu_startup_hooks.Add(reinterpret_cast<void*>(create));
-    if(status!=MH_OK||!hooks::QueueStartupHooks(menu_startup_hooks)){
-        char line[180];snprintf(line,sizeof(line),"To Disk startup hook preparation failed: %s",MH_StatusToString(status));history::QueueDiagnostic(line);
+    bool queued=false;
+    if(status==MH_OK){stage="queue";queued=hooks::QueueStartupHooks(menu_startup_hooks,&status);}
+    if(status!=MH_OK||!queued){
+        hooks::ReportStartupHookFailure("menu",stage,"cef_menu_model_create",status);
         FinishMenuStartup(false,false);return false;
     }
     return true;
+    }catch(...){
+        hooks::ReportStartupHookFailure("menu","prepare","exception");
+        if(menu_prepared)FinishMenuStartup(false,false);
+        else menu_init.Retry(now);
+        return false;
+    }
 }

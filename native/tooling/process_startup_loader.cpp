@@ -152,7 +152,7 @@ BOOL CreateWithDll(CreateProcessFunction original,LPCWSTR application,LPWSTR com
   wchar_t ready_name[80]{};ReadyName(process->dwProcessId,ready_name);
   Handle ready(CreateEventW(nullptr,TRUE,FALSE,ready_name));
   const bool initialized=ready.value&&LoadStoppedProcess(*process,dll,message)&&
-                         WaitForSingleObject(ready.value,10000)==WAIT_OBJECT_0;
+                         WaitForStartup(ready.value,process->hProcess,10000)==StartupWait::Ready;
   if(!initialized||(!keep_suspended&&ResumeThread(process->hThread)!=1)) {
     StopChild(process);error.value=ERROR_DLL_INIT_FAILED;return FALSE;
   }

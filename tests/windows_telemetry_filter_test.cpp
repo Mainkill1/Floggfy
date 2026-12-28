@@ -2,6 +2,11 @@
 // object identity, or forwarding blocked requests must fail these tests.
 #include "../native/tooling/history_settings.h"
 #include "../native/telemetry/telemetry_decode.h"
+#include "../native/vendor/minhook/include/MinHook.h"
+static bool fail_privacy_queue=false;
+static MH_STATUS WINAPI PrivacyTestQueueEnable(LPVOID target){
+ return fail_privacy_queue?MH_ERROR_MEMORY_ALLOC:MH_QueueEnableHook(target);
+}
 static unsigned decode_attempts=0;
 namespace privacy {
 static PayloadDecode CountingDecode(std::string_view body,std::string_view type,std::string_view encoding,bool gabo) {
@@ -9,7 +14,9 @@ static PayloadDecode CountingDecode(std::string_view body,std::string_view type,
 }
 }
 #define DecodeTelemetryPayload CountingDecode
+#define MH_QueueEnableHook PrivacyTestQueueEnable
 #include "../native/telemetry/telemetry_filter.cpp"
+#undef MH_QueueEnableHook
 #undef DecodeTelemetryPayload
 #include <cassert>
 #include <cstring>
@@ -31,9 +38,10 @@ size_t LogMaxBytes() noexcept{
  return size_t(dump_settings.log_max_mib)*1024*1024;
 }
 std::vector<std::string> telemetry_messages;
+std::vector<std::string> startup_failures;
 int privacy_warnings=0;
 int dump_warnings=0;
-void LogEvent(LogKind kind,const char* event,const std::string& detail){assert(kind==LogKind::Warning);if(!std::strcmp(event,"privacy-partial")){assert(detail.find("partial")!=std::string::npos);++privacy_warnings;}else{assert(!std::strcmp(event,"privacy-dump")&&detail.find("secret")==std::string::npos);++dump_warnings;}}
+void LogEvent(LogKind kind,const char* event,const std::string& detail){if(kind==LogKind::Failure){assert(!std::strcmp(event,"startup-hook"));startup_failures.push_back(detail);return;}assert(kind==LogKind::Warning);if(!std::strcmp(event,"privacy-partial")){assert(detail.find("partial")!=std::string::npos);++privacy_warnings;}else{assert(!std::strcmp(event,"privacy-dump")&&detail.find("secret")==std::string::npos);++dump_warnings;}}
 void QueueDiagnostic(const char* text){
  static SRWLOCK lock=SRWLOCK_INIT;
  {
@@ -183,6 +191,24 @@ int main(int argc,char** argv){
  handler.api.methods[2]=reinterpret_cast<void*>(OriginalResource);
  resource.api.methods[1]=reinterpret_cast<void*>(OriginalBefore);
  auto address=GetProcAddress(GetModuleHandleW(nullptr),"cef_urlrequest_create");Create create=nullptr;std::memcpy(&create,&address,sizeof(create));
+ if(argc==2&&!std::strcmp(argv[1],"--queue-retry")){
+  fail_privacy_queue=true;
+  assert(!privacy::Prepare(GetModuleHandleW(nullptr),true));
+  assert(!history::startup_failures.empty()&&history::startup_failures.back().find("stage=queue")!=std::string::npos&&
+         history::startup_failures.back().find("minhook=MH_ERROR_MEMORY_ALLOC")!=std::string::npos&&
+         "queue failure must retain its actual MinHook operation and status");
+  assert(hooks::compatibility::Read()[size_t(hooks::compatibility::Hook::Telemetry)]==hooks::compatibility::Status::Retrying);
+  const auto failure=privacy::TakeStartupFailure();
+  assert(!std::strcmp(failure.stage,"queue")&&failure.win32_error==ERROR_NOT_ENOUGH_MEMORY&&
+         !std::strcmp(failure.minhook_status,"MH_ERROR_MEMORY_ALLOC"));
+  assert(!std::strcmp(privacy::TakeStartupFailure().stage,"none"));
+  fail_privacy_queue=false;Sleep(1100);
+  assert(privacy::Prepare(GetModuleHandleW(nullptr),true)&&MH_ApplyQueued()==MH_OK);
+  privacy::Finalize(true);
+  assert(hooks::compatibility::Read()[size_t(hooks::compatibility::Hook::Telemetry)]==hooks::compatibility::Status::Active);
+  assert(!privacy::Prepare(GetModuleHandleW(nullptr),true));
+  std::puts("PASS: clean privacy queue failure records exact status, rolls back and retries once");return 0;
+ }
  if(argc==2&&!std::strcmp(argv[1],"--renderer-dump")){
   wchar_t temp[MAX_PATH];assert(GetTempPathW(MAX_PATH,temp));
   const auto folder=std::filesystem::path(temp)/(L"Floggfy-renderer-dump-"+std::to_wstring(GetCurrentProcessId()));

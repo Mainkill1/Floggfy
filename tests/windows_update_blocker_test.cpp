@@ -5,6 +5,7 @@
 #include "../native/tooling/update_startup_gate.h"
 #include "../native/tooling/update_url_patch.h"
 #include "../native/tooling/spotify_update_discovery.h"
+#include "../native/vendor/minhook/include/MinHook.h"
 
 #include <algorithm>
 #include <atomic>
@@ -99,6 +100,31 @@ int wmain(int argc,wchar_t** argv) {
     auto download_count=Export<Count>(module,"FixtureDownloadCalls");
     auto ready_count=Export<Count>(module,"FixtureReadyCalls");
     auto arguments_ok=Export<Count>(module,"FixtureArgumentsOk");
+    if(argc==3&&!wcscmp(argv[2],L"--hook-conflict")) {
+        assert(MH_Initialize()==MH_OK);
+        void* original=nullptr;
+        const auto callback=+[](void*,void*,void*,void*) {};
+        assert(MH_CreateHook(reinterpret_cast<void*>(download),reinterpret_cast<void*>(callback),&original)==MH_OK);
+        assert(updates::Initialize(true)&&!updates::Attach(module));
+        const auto failure=updates::LastFailure();
+        assert(!std::strcmp(failure.stage,"hook-create")&&!std::strcmp(failure.reason,"download")&&
+               !std::strcmp(failure.minhook_status,"MH_ERROR_ALREADY_CREATED"));
+        assert(MH_RemoveHook(reinterpret_cast<void*>(download))==MH_OK&&updates::Attach(module));
+        assert(!std::strcmp(updates::LastFailure().stage,"none"));
+        std::puts("PASS: hook conflict retains exact MinHook operation/status; successful retry clears failure");return 0;
+    }
+    const bool spotx=argc==3&&!wcscmp(argv[2],L"--spotx-url");
+    const char* spotx_address=nullptr;
+    if(spotx) {
+        assert(updates::SetUpdateUrlRedirect(module,false,&spotx_address)&&spotx_address);
+        DWORD protection=0;assert(VirtualProtect(const_cast<char*>(spotx_address),sizeof(updates::original_url),PAGE_WRITECOPY,&protection));
+        const auto digit=std::strstr(updates::original_url,"/v2/")-updates::original_url+2;
+        const_cast<char*>(spotx_address)[digit]='7';
+        DWORD ignored=0;assert(VirtualProtect(const_cast<char*>(spotx_address),sizeof(updates::original_url),protection,&ignored));
+        MODULEINFO info{};assert(K32GetModuleInformation(GetCurrentProcess(),module,&info,sizeof(info)));
+        updates::Targets targets;
+        assert(updates::DiscoverTargets(static_cast<const std::uint8_t*>(info.lpBaseOfDll),info.SizeOfImage,targets)==updates::DiscoveryResult::Found);
+    }
 
     if(argc==3&&!wcscmp(argv[2],L"--loader-return")) {
         const auto pending=MakeImportPending(module);
@@ -127,6 +153,9 @@ int wmain(int argc,wchar_t** argv) {
         assert(!updates::Blocked()&&updates::Available());
         assert(!updates::SetBlocked(true));
         assert(!updates::Blocked()&&updates::Available());
+        const auto failure=updates::LastFailure();
+        assert(!std::strcmp(failure.stage,"url-redirect")&&!std::strcmp(failure.reason,"redirect-failed")&&
+               failure.win32_error==ERROR_NOT_FOUND&&!std::strcmp(failure.minhook_status,"not-called"));
         download(reinterpret_cast<void*>(1),reinterpret_cast<void*>(2),
                  reinterpret_cast<void*>(3),reinterpret_cast<void*>(4));
         ready(reinterpret_cast<void*>(5),true,false,true);
@@ -140,6 +169,7 @@ int wmain(int argc,wchar_t** argv) {
     assert(updates::Attach(module));
     assert(updates::Attach(module));
     assert(updates::Available()&&!updates::Blocked()&&updates::LastError()==ERROR_SUCCESS);
+    assert(!std::strcmp(updates::LastFailure().stage,"none"));
 
     download(nullptr,nullptr,nullptr,nullptr);ready(nullptr,false,false,false);
     assert(download_count()==1&&ready_count()==1);
@@ -173,7 +203,8 @@ int wmain(int argc,wchar_t** argv) {
     ready(reinterpret_cast<void*>(5),true,false,true);
     assert(download_count()==2&&ready_count()==2);
     assert(arguments_ok()==1);
+    if(spotx)assert(!std::memcmp(spotx_address,updates::spotx_url,sizeof(updates::spotx_url)));
 
-    std::puts("PASS: update hooks pass through, block, toggle, and attach idempotently");
+    std::printf("PASS: %s update hooks pass through, block, toggle, and attach idempotently\n",spotx?"SpotX v7":"stock v2");
     return 0;
 }

@@ -21,6 +21,8 @@ std::atomic<int> configured{-1};
 std::atomic<int> protection{0}; // 0=pending, 1=attaching, 2=attached, 3=failed
 std::atomic<bool> installed{false};
 std::atomic<bool> required{true};
+HMODULE proxy_owner=nullptr;
+Failure install_failure{"preload-install","not-installed",ERROR_NOT_READY,"not-called"};
 
 template<class T>
 T Function(FARPROC value) noexcept {
@@ -53,20 +55,17 @@ bool WriteSlot(void** slot, void* value, void** previous) noexcept {
         reinterpret_cast<void* volatile*>(slot), value);
     DWORD ignored = 0;
     if (!VirtualProtect(slot, sizeof(void*), protection_value, &ignored)) {
+        const auto error=GetLastError();
         DWORD writable = 0;
         if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &writable)) {
             InterlockedExchangePointer(reinterpret_cast<void* volatile*>(slot), old);
             VirtualProtect(slot, sizeof(void*), protection_value, &ignored);
         }
+        SetLastError(error);
         return false;
     }
     if (previous) *previous = old;
     return true;
-}
-
-[[noreturn]] void FailClosed() noexcept {
-    TerminateProcess(GetCurrentProcess(), ERROR_DLL_INIT_FAILED);
-    for (;;) Sleep(INFINITE);
 }
 
 bool IsSpotifyDll(HMODULE module) noexcept {
@@ -80,28 +79,38 @@ bool IsSpotifyDll(HMODULE module) noexcept {
     return !_wcsicmp(name, L"Spotify.dll");
 }
 
-void WaitForConfiguration() noexcept {
+bool WaitForConfiguration() noexcept {
+    if(protection.load(std::memory_order_acquire)==3)return false;
     const auto deadline = GetTickCount64() + 15000;
     while (configured.load(std::memory_order_acquire) < 0) {
-        if (GetTickCount64() >= deadline) FailClosed();
+        if(protection.load(std::memory_order_acquire)==3)return false;
+        int expected=0;
+        if (GetTickCount64() >= deadline&&
+            protection.compare_exchange_strong(expected,1,std::memory_order_acq_rel)) {
+            startup::HandleFailure(proxy_owner,"update protection",
+                {"configuration","timeout",ERROR_TIMEOUT,"not-called"});
+            protection.store(3,std::memory_order_release);
+            return false;
+        }
         Sleep(1);
     }
+    return true;
 }
 
 void Protect(HMODULE module) noexcept {
     if (!IsSpotifyDll(module)) return;
-    WaitForConfiguration();
+    if(!WaitForConfiguration())return;
     int expected = 0;
     if (protection.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
         const bool attached = AttachAfterLoaderReturn(module);
+        if (!attached && required.load(std::memory_order_acquire))
+            startup::HandleFailure(proxy_owner,"update protection",LastFailure());
         protection.store(attached ? 2 : 3, std::memory_order_release);
-        if (!attached && required.load(std::memory_order_acquire)) FailClosed();
         return;
     }
     while (protection.load(std::memory_order_acquire) == 1) Sleep(1);
-    if (protection.load(std::memory_order_acquire) != 2 &&
-        required.load(std::memory_order_acquire))
-        FailClosed();
+    // The attaching thread completes the policy decision before publishing 3.
+    // A strict failure never lets another loader caller return first.
 }
 
 constexpr DWORD inspection_load = DONT_RESOLVE_DLL_REFERENCES |
@@ -138,12 +147,15 @@ struct ImportPatch {
 }
 
 bool InstallSpotifyDllPreload(HMODULE owner) noexcept {
-    if (!owner) return false;
+    proxy_owner=owner;
+    if (!owner) {install_failure={"preload-install","owner-unavailable",ERROR_INVALID_HANDLE,"not-called"};return false;}
     if (installed.load(std::memory_order_acquire)) return true;
     const auto host = GetModuleHandleW(nullptr);
     const DWORD size = MappedImageSize(host);
     const auto kernel = GetModuleHandleW(L"kernel32.dll");
-    if (!host || !size || !kernel) return false;
+    if (!host || !size || !kernel) {
+        install_failure={"preload-install","host-image-or-kernel",ERROR_BAD_EXE_FORMAT,"not-called"};return false;
+    }
 
     struct Api {
         const char* name;
@@ -157,7 +169,9 @@ bool InstallSpotifyDllPreload(HMODULE owner) noexcept {
         {"LoadLibraryExA", reinterpret_cast<void*>(&HookLoadLibraryExA),
          GetProcAddress(kernel, "LoadLibraryExA")},
     };
-    if (!apis[0].original || !apis[1].original || !apis[2].original) return false;
+    if (!apis[0].original || !apis[1].original || !apis[2].original) {
+        install_failure={"preload-install","loader-export-missing",ERROR_PROC_NOT_FOUND,"not-called"};return false;
+    }
     original_w.store(Function<LoadW>(apis[0].original), std::memory_order_release);
     original_ex_w.store(Function<LoadExW>(apis[1].original), std::memory_order_release);
     original_ex_a.store(Function<LoadExA>(apis[2].original), std::memory_order_release);
@@ -167,16 +181,20 @@ bool InstallSpotifyDllPreload(HMODULE owner) noexcept {
     unsigned count = 0;
     for (const auto& api : apis) {
         const auto slots = hooks::FindImportSlots(image, size, nullptr, api.name);
-        if (slots.malformed) goto rollback;
+        if (slots.malformed) {
+            install_failure={"preload-install","malformed-imports",ERROR_BAD_EXE_FORMAT,"not-called"};goto rollback;
+        }
         for (void** slot : {slots.normal, slots.delay}) {
             if (!slot) continue;
             if (*slot == api.replacement) continue;
-            if (count == 6 || !WriteSlot(slot, api.replacement, &patches[count].previous))
+            if (count == 6 || !WriteSlot(slot, api.replacement, &patches[count].previous)) {
+                install_failure={"preload-install","import-write-failed",count==6?ERROR_INSUFFICIENT_BUFFER:GetLastError(),"not-called"};
                 goto rollback;
+            }
             patches[count++].slot = slot;
         }
     }
-    if (!count) return false;
+    if (!count) {install_failure={"preload-install","loader-imports-missing",ERROR_PROC_NOT_FOUND,"not-called"};return false;}
     installed.store(true, std::memory_order_release);
     return true;
 
@@ -191,7 +209,16 @@ rollback:
 void ConfigureSpotifyDllPreload(bool block_required) noexcept {
     required.store(block_required, std::memory_order_release);
     configured.store(block_required ? 1 : 0, std::memory_order_release);
-    if (block_required && !SpotifyDllPreloadInstalled()) FailClosed();
+    if (block_required && !SpotifyDllPreloadInstalled())
+        startup::HandleFailure(proxy_owner,"update protection",install_failure);
+}
+
+void BypassPendingSpotifyDllPreload() noexcept {
+    if(configured.load(std::memory_order_acquire)>=0)return;
+    required.store(false,std::memory_order_release);
+    int pending=0;
+    protection.compare_exchange_strong(pending,3,std::memory_order_acq_rel);
+    configured.store(0,std::memory_order_release);
 }
 
 bool SpotifyDllPreloadInstalled() noexcept {

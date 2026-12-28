@@ -28,6 +28,7 @@ x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" \
 "$floggfy_privacy_root/filter.exe" --missing-exports
 "$floggfy_privacy_root/filter.exe" --rollback-before-apply
 "$floggfy_privacy_root/filter.exe" --rollback-after-apply
+"$floggfy_privacy_root/filter.exe" --queue-retry
 "$floggfy_privacy_root/filter.exe"
 python3 tools/embed_assets.py
 x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" \
@@ -45,7 +46,7 @@ mkdir -p "$floggfy_privacy_root/crash"
 x86_64-w64-mingw32-g++ "${windows_cxxflags[@]}" -municode \
     tests/windows_telemetry_crash_test.cpp native/tooling/spotify_child_process.cpp native/tooling/process_startup_loader.cpp \
     build/telemetry-tests/minhook-*.o -o "$floggfy_privacy_root/crash/Spotify.exe"
-for mode in --disabled --block-dumps --rollback-before-apply --rollback-after-apply; do
+for mode in --disabled --block-dumps --rollback-before-apply --rollback-after-apply --native-conflict; do
     "$floggfy_privacy_root/crash/Spotify.exe" "$mode"
 done
 "$floggfy_privacy_root/crash/Spotify.exe"

@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <memory>
 #include "hook_failure_alert.h"
+#include "../tooling/startup_failure.h"
 #include "../../build/version_info.h"
 namespace hooks::compatibility {
 namespace {
@@ -12,6 +13,7 @@ DWORD WINAPI Show(void* value) {
 }
 }
 void PollHookFailures(const Snapshot& snapshot,std::uint64_t now) {
+    if(startup::AlertLaunched())return;
     static AlertPolicy policy;
     if(!policy.Ready(snapshot,now))return;
     try {

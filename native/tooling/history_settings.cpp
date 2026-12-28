@@ -354,7 +354,14 @@ static bool ReadMusicPathTemplate(const settings_file::IniValue& setting,std::ws
     if(!ValidMusicPathTemplate(value))return false;
     result=value;return true;
 }
+static bool ReadStartupProtectionText(Settings& target,std::wstring_view text) {
+    const auto value=settings_file::Find(text,L"StartupProtection",L"[Misc]");
+    const bool valid=value.present&&!value.duplicate&&(value.raw_value==L"0"||value.raw_value==L"1");
+    target.startup_protection=!valid||value.raw_value==L"1";
+    return !valid;
+}
 static bool ReadRestartOptionsText(Settings& target,std::wstring_view text) {
+    const bool startup_protection_pending=ReadStartupProtectionText(target,text);
     bool missing=false;
     for(const auto& flag:restart_flags) {
         const auto value=CategorizedValue(text,flag.key);
@@ -378,10 +385,11 @@ static bool ReadRestartOptionsText(Settings& target,std::wstring_view text) {
     target.music_path_template.clear();
     if(target.music_layout==MusicLayout::Custom)ReadMusicPathTemplate(path_template,target.music_path_template);
     const bool normalize_layout=layout.duplicate||layout.raw_value!=std::to_wstring(unsigned(target.music_layout));
-    return ReadBlockingOptionsText(target,text)||child_hook_pending||missing||!budget.present||normalize_layout||!path_template.present||CategoriesNeedMigration(text);
+    return ReadBlockingOptionsText(target,text)||startup_protection_pending||child_hook_pending||missing||!budget.present||normalize_layout||!path_template.present||CategoriesNeedMigration(text);
 }
 static bool ReadRestartOptions(Settings& target,const settings_file::Snapshot& file) {
     if(!file.readable) {
+        target.startup_protection=true;
         for(const auto& flag:restart_flags)target.*(flag.member)=false;
         for(const auto& flag:privacy::kTelemetryOptions)target.*(flag.member)=false;
         return false;
@@ -433,6 +441,8 @@ static void InsertMissingRestartDefaults(std::wstring& text) {
         settings_file::Set(text,L"MetadataCacheReadMiB",L"256",L"[History]");
     if(!settings_file::Find(text,L"HookAllSubProcesses",L"[Misc]").present)
         settings_file::Set(text,L"HookAllSubProcesses",L"1",L"[Misc]");
+    if(!settings_file::Find(text,L"StartupProtection",L"[Misc]").present)
+        settings_file::Set(text,L"StartupProtection",L"1",L"[Misc]");
     // Storage is INI-only. Keep edits made after the process read its settings.
     if(!settings_file::Find(text,L"FloggfyDataLocation",L"[Storage]").present)
         settings_file::Set(text,L"FloggfyDataLocation",L"0",L"[Storage]");
@@ -633,6 +643,17 @@ void InitSettings(HMODULE proxy) {
        (!ReadMusicPathTemplate(configured_template,parsed_template)||parsed_template.empty()))
         LogEvent(LogKind::Warning,"warning","MusicPathTemplate is empty, invalid or repeated; using the organized layout. The INI entry was retained for correction.");
     if(!thread)LogEvent(LogKind::Failure,"failed","settings persistence worker unavailable; changes cannot be saved");
+}
+bool ReadStartupProtectionSetting(HMODULE proxy) noexcept {
+    try {
+        const auto path=StartupSettingsPath(proxy);
+        if(path.empty())return true;
+        const settings_file::Snapshot file(path);
+        if(!file.readable)return true;
+        Settings parsed;
+        ReadStartupProtectionText(parsed,file.text);
+        return parsed.startup_protection;
+    }catch(...){return true;}
 }
 bool ReadBlockUpdatesSetting(HMODULE proxy) noexcept {
     try {

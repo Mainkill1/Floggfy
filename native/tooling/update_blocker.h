@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include "startup_failure.h"
 
 namespace updates {
 // Configure the requested state before Spotify.dll is available.
@@ -15,4 +16,7 @@ bool SetBlocked(bool blocked);
 bool Blocked();
 bool Available();
 DWORD LastError();
+// Static labels only; safe to retain after a failed attachment and its rollback.
+using Failure=startup::Failure;
+Failure LastFailure();
 }

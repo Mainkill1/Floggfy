@@ -117,13 +117,19 @@ int main(int argc,char** argv) {
   void* original=nullptr;
   CHECK(MH_CreateHook(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ws2_32.dll"),"send")),reinterpret_cast<void*>(&ExistingSendHook),&original)==MH_OK);
   CHECK(!network::Initialize(GetModuleHandleW(nullptr),false,0));
+  CHECK(network::InitializationRequired()); // The controller is on even though this helper's INI says off.
   CHECK(!network::Available()); CHECK(!network::Enabled()); return 0;
  }
- if(argc>1 && !std::strcmp(argv[1],"--failure")) {
+ if(argc>1 && (!std::strcmp(argv[1],"--failure")||!std::strcmp(argv[1],"--off-failure"))) {
   CHECK(MH_Initialize()==MH_OK);
   void* original=nullptr;
   CHECK(MH_CreateHook(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ws2_32.dll"),"send")),reinterpret_cast<void*>(&ExistingSendHook),&original)==MH_OK);
-  CHECK(!network::Initialize(GetModuleHandleW(nullptr),true,1));
+  const bool required=!std::strcmp(argv[1],"--failure");
+  CHECK(!network::Initialize(GetModuleHandleW(nullptr),true,required?1:0));
+  CHECK(network::InitializationRequired()==required);
+  const auto failure=network::InitializationFailure();
+  CHECK(!std::strcmp(failure.stage,"hook-create")&&!std::strcmp(failure.reason,"send"));
+  CHECK(!std::strcmp(failure.minhook_status,"MH_ERROR_ALREADY_CREATED")&&failure.win32_error==ERROR_INVALID_FUNCTION);
   CHECK(!network::Available()); CHECK(!network::Enabled()); CHECK(!network::SetEnabled(true));
   SOCKET s=socket(AF_INET,SOCK_STREAM,0); CHECK(s!=INVALID_SOCKET); closesocket(s);
   CHECK(RunChild(L"--child-off",L"[Misc]\nNetworkKillSwitch=1\n")==0);
@@ -133,6 +139,7 @@ int main(int argc,char** argv) {
   CHECK(network::Initialize(GetModuleHandleW(nullptr),false,0)); CHECK(network::Enabled());
   CHECK(socket(AF_INET,SOCK_STREAM,0)==INVALID_SOCKET); CHECK(WSAGetLastError()==WSAENETDOWN); return 0;
  }
+ CHECK(RunChild(L"--off-failure")==0);
  SOCKET listener=socket(AF_INET,SOCK_STREAM,0), client=socket(AF_INET,SOCK_STREAM,0);
  CHECK(listener!=INVALID_SOCKET && client!=INVALID_SOCKET);
  sockaddr_in addr{}; addr.sin_family=AF_INET; addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);

@@ -4,6 +4,8 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
 source tests/runners/windows-common.sh
+bash tests/runners/test-startup-failure.sh
+bash tests/runners/test-startup-alert.sh
 if [[ $# -gt 1 ]]; then echo 'Usage: bash tests/runners/test-diagnostics.sh [SPOTIFY_DLL]' >&2; exit 2; fi
 floggfy_diag_root=$(windows_test_dir "Floggfy-diagnostics-$(date +%s)-$$")
 floggfy_diag_build=build/diagnostics-tests

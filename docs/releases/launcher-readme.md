@@ -41,6 +41,13 @@ encoder is LAME 4.1 from [Mainkill1/LAME](https://github.com/Mainkill1/LAME/tree
 revision `ba300134`. Original license notices are included below and in
 `LAME-NOTICES.txt`.
 
+## Startup protection
+
+Required protection failures are logged in `Floggfy/Floggfy.log` beside Spotify,
+then an alert appears and Spotify stops. For compatibility with other mods,
+set `StartupProtection=0` under `[Misc]` to log and continue without popups.
+Failed protections remain unavailable.
+
 ## Credits
 
 Floggfy is released under the MIT License and is independent of Spotify.

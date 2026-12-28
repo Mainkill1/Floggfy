@@ -167,6 +167,7 @@ Playlist extraction and rebuilding do not modify audio or recording metadata.
 
 | Setting | Default | Accepted Values | Description | Menu |
 |---|---|---|---|---|
+| `StartupProtection` | `1` | 0, 1 | Alerts, logs and stops Spotify if a required startup protection fails. `0` logs and continues without popups for compatibility with other mods; the failed protection remains unavailable. | INI only |
 | `BlockUpdates` | `1` | 0, 1 | Blocks supported Spotify update mechanisms and applies persistent Update-folder protection. | INI only |
 | `MarkedWhenDownloaded` | `1` | 0, 1 | Displays recording save dates in supported Spotify playlist layouts. | Misc |
 | `NetworkPatch` | `0` | 0, 1 | Enables a compatibility workaround for incorrect Windows Internet connectivity detection. | INI only |
@@ -176,6 +177,13 @@ Playlist extraction and rebuilding do not modify audio or recording metadata.
 | `UpdateExistingMetadata` | `1` | 0, 1 | Fills missing metadata, lyrics and improved artwork in existing Floggfy-owned recordings. | INI only |
 | `TrackNumberInFilename` | `0` | 0, 1 | Adds track-number prefixes to non-template music filenames. | INI only |
 | `ConvertNumberedFilenames` | `0` | 0, 1 | Removes recognized legacy track-number prefixes. Requires `TrackNumberInFilename=0`. | INI only |
+
+`StartupProtection` accepts only an exact `0` or `1` in `[Misc]`. Missing,
+malformed or repeated entries use `1`. This startup setting is independent of
+Downloads; bypass mode keeps failed protections unavailable.
+Early startup failures are written beside Spotify in `Floggfy/Floggfy.log`,
+including when another data folder is configured. `LogLevel=0` still disables logging.
+With `StartupProtection=1`, the alert identifies the failed protection and remains visible after Spotify stops.
 
 #### Saved Dates and Library Indexing
 

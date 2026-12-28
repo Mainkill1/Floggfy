@@ -40,6 +40,7 @@ struct Settings {
     bool dump_telemetry=false; // Restart-only opt-in readable blocked-request log.
     bool direct_crash_dumps_to_null=true; // Local Spotify Crashpad dumps, restart-only.
     bool block_updates=true; // Update hooks, URL redirect and persistent folder permissions; independent of capture.
+    bool startup_protection=true; // Stop Spotify when a required startup protection fails; INI-only.
     bool marked_when_downloaded=true; // Local saved-date index and playlist column.
     PlaylistMissingTracks playlist_missing_tracks=PlaylistMissingTracks::LocalOnly;
     bool playlist_include_unavailable=false;
@@ -62,6 +63,7 @@ void InitSettings(HMODULE proxy);
 // Read only the strict startup preferences beside the supplied
 // module. This does not create files, start persistence, or initialize logs.
 bool ReadBlockUpdatesSetting(HMODULE proxy) noexcept;
+bool ReadStartupProtectionSetting(HMODULE proxy) noexcept;
 bool ReadDirectCrashDumpsToNullSetting(HMODULE proxy) noexcept;
 std::size_t ReadLogMaxBytesSetting(HMODULE proxy) noexcept;
 bool DirectCrashDumpsToNull();

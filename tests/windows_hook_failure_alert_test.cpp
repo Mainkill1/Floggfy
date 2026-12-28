@@ -42,6 +42,12 @@ static HANDLE WINAPI DispatchAlert(LPSECURITY_ATTRIBUTES,SIZE_T,LPTHREAD_START_R
 int main(int argc,char** argv) {
     using namespace hooks::compatibility;
     if(argc==2) {
+        if(std::string(argv[1])=="--startup-alerted") {
+            startup::alert_launched.store(true);
+            Snapshot failed;failed.requested[0]=true;failed.status[0]=Status::Unsupported;
+            PollHookFailures(failed,0);PollHookFailures(failed,1000);
+            assert(!alerts);return 0;
+        }
         assert(std::string(argv[1])=="--bad-search"||std::string(argv[1])=="--show-bad-search");
         show_real_popup=std::string(argv[1])=="--show-bad-search";
         for(bool current:{false,true}) {

@@ -21,6 +21,8 @@
 #include <filesystem>
 #include <algorithm>
 #include "../tooling/hook_compatibility.h"
+#include "../tooling/hook_init_state.h"
+#include "../tooling/hook_startup_minhook.h"
 
 namespace privacy {
 namespace {
@@ -36,6 +38,14 @@ using GetHandler=Handler*(*)(Client*);
 using GetResource=Resource*(*)(Handler*,void*,void*,Request*,int,int,const String*,int*);
 using Before=int(*)(Resource*,void*,void*,Request*,void*);
 std::atomic<bool> enabled{false},dirty{false},fallback_seen{false};
+hooks::InitController root_init(1000,hooks::compatibility::Hook::Telemetry);
+startup::Failure root_failure;
+void StartupError(const char* stage,const char* reason,MH_STATUS status=MH_UNKNOWN,
+                  DWORD error=ERROR_INVALID_FUNCTION) noexcept {
+ if(status==MH_ERROR_MEMORY_ALLOC)error=ERROR_NOT_ENOUGH_MEMORY;
+ root_failure={stage,reason,error,status==MH_UNKNOWN?"not-called":MH_StatusToString(status)};
+ hooks::ReportStartupHookFailure("telemetry",stage,reason,status);
+}
 std::atomic<unsigned> unsupported{0},renderer{0};
 constexpr unsigned kRules=static_cast<unsigned>(Rule::Count);
 std::atomic<unsigned long long> blocked[kRules]{},renderer_blocked[kRules]{};
@@ -75,7 +85,7 @@ bool Releasable(void* p) noexcept {
 }
 void Drop(void* p) noexcept {if(p)static_cast<Base*>(p)->release(static_cast<Base*>(p));}
 void Unsupported() noexcept {unsupported.fetch_add(1,std::memory_order_relaxed);dirty=true;}
-void RootUnsupported() noexcept {hooks::compatibility::Publish(hooks::compatibility::Hook::Telemetry,hooks::compatibility::Status::Unsupported);Unsupported();}
+void RootUnsupported() noexcept {root_init.MarkUnsupported();Unsupported();}
 void Count(Rule rule) noexcept {blocked[static_cast<unsigned>(rule)].fetch_add(1,std::memory_order_relaxed);dirty=true;}
 Rule RequestRule(Request* request) noexcept {
  if(!free_string||!Prefix(request,sizeof(Base)+2*sizeof(void*))||!Memory(request->methods[1],1,true)){Unsupported();return Rule::Allow;}
@@ -436,7 +446,7 @@ CallbackHook create_hook{hooks::compatibility::Hook::Telemetry},handler_hook{hoo
  resource_hook{hooks::compatibility::Hook::TelemetryResource},before_hook{hooks::compatibility::Hook::TelemetryBefore};
 // Owned exclusively by the startup worker. All callback/trampoline storage
 // remains alive even when a shared batch enables only a prefix before failing.
-bool preparation_attempted=false,root_prepared=false;
+bool root_prepared=false;
 
 template<class T> struct Owned {
  T api{};std::atomic<unsigned> refs{1};
@@ -519,44 +529,69 @@ template<class F> F Export(HMODULE module,const char* name) noexcept {
 }
 } // namespace
 bool Enabled() noexcept{return enabled.load(std::memory_order_acquire);}
+startup::Failure TakeStartupFailure() noexcept {
+ const auto failure=root_failure;root_failure={};return failure;
+}
 bool Prepare(HMODULE cef,bool preference) noexcept {
  win32::LastError error;
- if(preparation_attempted)return false;
- preparation_attempted=true;
- hooks::compatibility::Publish(hooks::compatibility::Hook::Telemetry,hooks::compatibility::Status::Installing);
+ const auto now=GetTickCount64();
+ if(!root_init.TryBegin(now))return false;
  try{
   const auto settings=EffectiveOptions(history::GetSettings());ConfigureCategories(settings);
   if(preference&&settings.dump_telemetry){dump.location=history::LogDirectory(settings);GetSystemTime(&dump.started);dump.enabled=!dump.location.empty();}
- }catch(...){preference=false;}
+ }catch(...){
+  StartupError("configure","settings-exception",MH_UNKNOWN,ERROR_UNHANDLED_EXCEPTION);
+  root_init.Retry(now);return false;
+ }
  enabled.store(preference,std::memory_order_release);dirty=true;
- if(!preference)return false;
- if(!cef){RootUnsupported();return false;}
+ if(!preference){root_init.MarkUnsupported();return false;}
+ if(!cef){StartupError("capability","cef-module-missing",MH_UNKNOWN,ERROR_MOD_NOT_FOUND);RootUnsupported();return false;}
  free_string=Export<decltype(free_string)>(cef,"cef_string_userfree_utf16_free");
- if(!Memory(reinterpret_cast<void*>(free_string),1,true)){free_string=nullptr;RootUnsupported();return false;}
- const auto status=MH_Initialize();if(status!=MH_OK&&status!=MH_ERROR_ALREADY_INITIALIZED){RootUnsupported();return false;}
+ if(!Memory(reinterpret_cast<void*>(free_string),1,true)){free_string=nullptr;StartupError("capability","cef_string_userfree_utf16_free missing",MH_UNKNOWN,ERROR_PROC_NOT_FOUND);RootUnsupported();return false;}
+ auto status=MH_Initialize();
+ if(status!=MH_OK&&status!=MH_ERROR_ALREADY_INITIALIZED){StartupError("initialize","minhook",status);root_init.Retry(now);return false;}
  auto address=Export<void*>(cef,"cef_urlrequest_create");
- if(!Memory(address,1,true)){RootUnsupported();return false;}
+ if(!Memory(address,1,true)){StartupError("capability","cef_urlrequest_create missing",MH_UNKNOWN,ERROR_PROC_NOT_FOUND);RootUnsupported();return false;}
  void* trampoline=nullptr;
- if(MH_CreateHook(address,reinterpret_cast<void*>(CreateRequest),&trampoline)!=MH_OK){RootUnsupported();return false;}
+ status=MH_CreateHook(address,reinterpret_cast<void*>(CreateRequest),&trampoline);
+ if(status!=MH_OK){StartupError("create","cef_urlrequest_create",status);root_init.Retry(now);return false;}
  create_hook.original.store(trampoline,std::memory_order_release);
  create_hook.target.store(address,std::memory_order_release);
  // Queueing changes no executable code and never suspends another thread.
- if(MH_QueueEnableHook(address)!=MH_OK){MH_QueueDisableHook(address);RootUnsupported();return false;}
+ status=MH_QueueEnableHook(address);
+ if(status!=MH_OK){
+  StartupError("queue","cef_urlrequest_create",status);
+  const auto cleared=MH_QueueDisableHook(address),disabled=MH_DisableHook(address);
+  const bool safe_clear=cleared==MH_OK||cleared==MH_ERROR_NOT_CREATED;
+  const bool safe_disable=disabled==MH_OK||disabled==MH_ERROR_DISABLED||disabled==MH_ERROR_NOT_CREATED;
+  const auto removed=safe_clear&&safe_disable?MH_RemoveHook(address):MH_UNKNOWN;
+  if(safe_clear&&safe_disable&&(removed==MH_OK||removed==MH_ERROR_NOT_CREATED)){
+   create_hook.target.store(nullptr,std::memory_order_release);create_hook.original.store(nullptr,std::memory_order_release);
+   root_init.Retry(now);
+  }else{
+   StartupError("rollback","queued-root",!safe_clear?cleared:!safe_disable?disabled:removed);
+   RootUnsupported();
+  }
+  return false;
+ }
  root_prepared=true;
+ root_failure={};
  return true;
 }
 void Finalize(bool applied) noexcept {
  win32::LastError error;
  if(!root_prepared)return;
  root_prepared=false;
- if(applied){create_hook.active.store(true,std::memory_order_release);dirty=true;hooks::compatibility::Publish(hooks::compatibility::Hook::Telemetry,hooks::compatibility::Status::Active);return;}
+ if(applied){create_hook.active.store(true,std::memory_order_release);dirty=true;root_init.Activate();return;}
  const auto target=create_hook.target.load(std::memory_order_acquire);
  // DisableHook(ERROR_DISABLED) does not clear queued enable intent. Clear it
  // explicitly before disabling a potentially activated prefix of the batch.
  const auto queued=MH_QueueDisableHook(target);
  const auto disabled=MH_DisableHook(target);
  if(disabled==MH_OK||disabled==MH_ERROR_DISABLED||disabled==MH_ERROR_NOT_CREATED)create_hook.active=false;
- if(queued!=MH_OK&&queued!=MH_ERROR_NOT_CREATED)RootUnsupported();
+ if(queued!=MH_OK&&queued!=MH_ERROR_NOT_CREATED)StartupError("rollback-queue","cef_urlrequest_create",queued);
+ if(disabled!=MH_OK&&disabled!=MH_ERROR_DISABLED&&disabled!=MH_ERROR_NOT_CREATED)
+  StartupError("rollback-disable","cef_urlrequest_create",disabled);
  // Never remove a trampoline after activation was attempted: a resumed thread
  // can be entering its detour, and secondary callback hooks may already exist.
  RootUnsupported();

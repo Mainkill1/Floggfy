@@ -743,11 +743,18 @@ static void Inject(Frame* frame) {
 }
 static void Loading(Load* self,Browser* b,int loading,int back,int forward){
  auto callback=metadata_callbacks.Enter();
- if(!loading&&b&&b->base.size==sizeof(Browser)){auto frame=reinterpret_cast<Frame*(*)(Browser*)>(b->methods[14])(b);Inject(frame);Release(frame);}
+ Frame* frame=nullptr;
+ try{
+  if(!loading&&b&&b->base.size==sizeof(Browser)){
+   frame=reinterpret_cast<Frame*(*)(Browser*)>(b->methods[14])(b);Inject(frame);
+  }
+ }catch(...){hooks::ReportStartupHookFailure("metadata","callback","loading-injection-exception");}
+ Release(frame);
  loading_callback.Original<void(*)(Load*,Browser*,int,int,int)>()(self,b,loading,back,forward);
 }
 static void LoadEnd(Load* self,Browser* b,Frame* f,int status){
- auto callback=metadata_callbacks.Enter();Inject(f);
+ auto callback=metadata_callbacks.Enter();
+ try{Inject(f);}catch(...){hooks::ReportStartupHookFailure("metadata","callback","load-end-injection-exception");}
  load_end_callback.Original<void(*)(Load*,Browser*,Frame*,int)>()(self,b,f,status);
 }
 static Display* GetDisplay(Client* self){
@@ -926,42 +933,61 @@ static void FinishMetadataStartup(bool applied,bool activation_attempted) {
   metadata_polling.store(false,std::memory_order_release);metadata_running.store(false,std::memory_order_release);SetEvent(message_event);
   const bool stopped=WaitForSingleObject(metadata_preparation_thread,5000)==WAIT_OBJECT_0;
   CloseHandle(metadata_preparation_thread);metadata_preparation_thread=nullptr;
-  if(stopped){CloseHandle(message_event);message_event=nullptr;LogEvent(LogKind::Warning,"warning","metadata startup activation failed; rollback complete; retry scheduled");metadata_init.Retry(now);return;}
+  if(stopped){CloseHandle(message_event);message_event=nullptr;metadata_init.Retry(now);hooks::ReportStartupHookFailure("metadata","prepare-rollback","clean; retry scheduled");return;}
  }
  if(metadata_preparation_thread){CloseHandle(metadata_preparation_thread);metadata_preparation_thread=nullptr;}
- LogEvent(LogKind::Warning,"warning","metadata startup activation failed or rollback unsafe; trampoline and worker state preserved and retries disabled");metadata_init.MarkUnsupported();
+ metadata_init.MarkUnsupported();hooks::ReportStartupHookFailure("metadata","rollback","trampoline and worker state retained; retries disabled");
 }
 void FinalizeMetadataCollector(bool applied) {FinishMetadataStartup(applied,true);}
 bool PrepareMetadataCollector(HMODULE cef) {
  const auto now=static_cast<std::uint64_t>(GetTickCount64());
  if(!metadata_init.TryBegin(now))return false;
+ try{
  // Basic app playback observation stays active when optional enrichment is disabled.
  // Attempt attachment on every CEF revision. Required exports and callback
  // structure checks below determine whether the observer can attach.
  auto post_address=GetProcAddress(cef,"cef_post_task");memcpy(&post_task,&post_address,sizeof(post_task));
- if(!post_task){LogEvent(LogKind::Warning,"warning","metadata collector unsupported: cef_post_task missing");metadata_init.MarkUnsupported();return false;}
+ if(!post_task){metadata_init.MarkUnsupported();hooks::ReportStartupHookFailure("metadata","capability","cef_post_task missing");return false;}
+ const char* names[]={"cef_browser_host_create_browser","cef_browser_host_create_browser_sync","cef_browser_view_create"};
+ void* targets[3]{};bool factory_available=false;
+ for(unsigned i=0;i<3;i++){
+  targets[i]=reinterpret_cast<void*>(GetProcAddress(cef,names[i]));factory_available|=targets[i]!=nullptr;
+ }
+ if(!factory_available){
+  hooks::ReportStartupHookFailure("metadata","capability","browser-factories-missing");
+  metadata_init.MarkUnsupported();return false;
+ }
  message_event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
- if(!message_event){LogEvent(LogKind::Warning,"warning","metadata event allocation failed; retry scheduled");metadata_init.Retry(now);return false;}
+ if(!message_event){metadata_init.Retry(now);hooks::ReportStartupHookFailure("metadata","allocate","message-event");return false;}
  head=tail=count=0;
  metadata_polling.store(false,std::memory_order_release);metadata_running.store(true,std::memory_order_release);
  metadata_preparation_thread=CreateThread(nullptr,0,MetadataWorker,nullptr,0,nullptr);
- if(!metadata_preparation_thread){metadata_running.store(false,std::memory_order_release);CloseHandle(message_event);message_event=nullptr;LogEvent(LogKind::Warning,"warning","metadata worker startup failed; retry scheduled");metadata_init.Retry(now);return false;}
+ if(!metadata_preparation_thread){metadata_running.store(false,std::memory_order_release);CloseHandle(message_event);message_event=nullptr;metadata_init.Retry(now);hooks::ReportStartupHookFailure("metadata","allocate","worker");return false;}
  metadata_prepared=true;
  auto status=MH_Initialize();if(status==MH_ERROR_ALREADY_INITIALIZED)status=MH_OK;
- if(status!=MH_OK){QueueDiagnostic("metadata MinHook initialization failed");FinishMetadataStartup(false,false);return false;}
- const char* names[]={"cef_browser_host_create_browser","cef_browser_host_create_browser_sync","cef_browser_view_create"};
+ if(status!=MH_OK){hooks::ReportStartupHookFailure("metadata","initialize","minhook",status);FinishMetadataStartup(false,false);return false;}
  void* callbacks[]={reinterpret_cast<void*>(CreateHook),reinterpret_cast<void*>(SyncHook),reinterpret_cast<void*>(ViewHook)};
  void** originals[]={reinterpret_cast<void**>(&original_create),reinterpret_cast<void**>(&original_sync),reinterpret_cast<void**>(&original_view)};
  bool complete=true;
  for(unsigned i=0;i<3;i++){
-  auto target=reinterpret_cast<void*>(GetProcAddress(cef,names[i]));if(!target)continue;
+  auto target=targets[i];if(!target)continue;
   status=MH_CreateHook(target,callbacks[i],originals[i]);
-  if(status!=MH_OK){char line[200];snprintf(line,sizeof(line),"metadata hook %s create failed: %s",names[i],MH_StatusToString(status));QueueDiagnostic(line);complete=false;continue;}
+  if(status!=MH_OK){hooks::ReportStartupHookFailure("metadata","create",names[i],status);complete=false;continue;}
   metadata_startup_hooks.Add(target);
  }
- if(!complete||!metadata_startup_hooks.Size()||!hooks::QueueStartupHooks(metadata_startup_hooks)){
-  QueueDiagnostic("metadata startup hook preparation unavailable");FinishMetadataStartup(false,false);return false;
+ if(!complete||!metadata_startup_hooks.Size()){
+  FinishMetadataStartup(false,false);return false;
+ }
+ if(!hooks::QueueStartupHooks(metadata_startup_hooks,&status)){
+  hooks::ReportStartupHookFailure("metadata","queue","browser-factories",status);
+  FinishMetadataStartup(false,false);return false;
  }
  return true;
+ }catch(...){
+  hooks::ReportStartupHookFailure("metadata","prepare","exception");
+  if(metadata_prepared)FinishMetadataStartup(false,false);
+  else metadata_init.Retry(now);
+  return false;
+ }
 }
 }

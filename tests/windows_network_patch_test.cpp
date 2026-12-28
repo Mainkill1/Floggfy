@@ -1,24 +1,40 @@
 // Synthetic import tables and an isolated temporary INI; never touches Spotify.
+#define WIN32_LEAN_AND_MEAN
+#define _WIN32_WINNT 0x0601
+#include <winsock2.h>
+#include <windows.h>
+static void* fail_protection=nullptr;
+static BOOL WINAPI ProbeVirtualProtect(LPVOID address,SIZE_T size,DWORD mode,PDWORD previous) {
+    if(address==fail_protection){SetLastError(ERROR_ACCESS_DENIED);return FALSE;}
+    return ::VirtualProtect(address,size,mode,previous);
+}
+#define VirtualProtect ProbeVirtualProtect
 #include "../native/version_proxy.cpp"
+#undef VirtualProtect
 #include "../native/tooling/history_settings.cpp"
 #include <cassert>
 #include <vector>
 
-static std::wstring helper_warning_path;
-static std::string helper_warning_text;
-static std::size_t helper_warning_cap=0;
 namespace network { bool Initialize(HMODULE,bool,int) {return true;} bool Enabled() {return false;} bool Available(){return false;} }
+namespace network {startup::Failure InitializationFailure() noexcept {return {};} bool InitializationRequired() noexcept {return false;}}
+namespace spotify_child {int ConfiguredMode(HMODULE) noexcept{return 1;}}
+namespace startup {
+void ReportFailure(HMODULE,const char*,const Failure&,bool) noexcept {}
+bool HandleFailure(HMODULE,const char*,const Failure&) noexcept {return false;}
+}
 namespace updates {
 bool Initialize(bool){return true;}
 bool Available(){return false;}
 bool InstallSpotifyDllPreload(HMODULE) noexcept {return false;}
 void ConfigureSpotifyDllPreload(bool) noexcept {}
+void BypassPendingSpotifyDllPreload() noexcept {}
 bool SpotifyDllPreloadInstalled() noexcept {return false;}
 bool SpotifyDllExecutableLoadComplete() noexcept {return false;}
 bool ConfigureUpdateFolderProtection(const std::wstring&,bool,DWORD*) noexcept {return true;}
 bool Attach(HMODULE){return true;}
 bool Blocked(){return false;}
 DWORD LastError(){return 0;}
+Failure LastFailure(){return {};}
 }
 bool PrepareToDiskMenu(HMODULE){return false;}
 void FinalizeToDiskMenu(bool){}
@@ -28,13 +44,17 @@ namespace privacy {
 bool PrepareCrash(bool,HMODULE,int,bool) noexcept {return false;}
 void FinalizeCrash(bool) noexcept {}
 CrashStatus GetCrashStatus() noexcept {return {};}
+startup::Failure StartupFailure() noexcept {return {};}
+startup::Failure TakeStartupFailure() noexcept {return {};}
 bool Prepare(HMODULE,bool) noexcept {return false;}
 void Finalize(bool) noexcept {}
 void DrainStatus() noexcept {}
 bool InstallRoamingQueueExitCleanup(bool,const std::wstring&,unsigned) noexcept {return false;}
+startup::Failure QueueExitStartupFailure() noexcept {return {};}
 QueueCleanupResult ClearRoamingTrackingQueues(bool) noexcept {return {};}
 }
 namespace history {
+bool InitializeMp3Encoder(HMODULE) noexcept{return false;}
 void StartDecodedConnectMessages(HMODULE,bool) noexcept{}
 void DrainDecodedConnectMessages() noexcept{}
 bool PrepareMetadataCollector(HMODULE){return false;}
@@ -42,8 +62,6 @@ void FinalizeMetadataCollector(bool){}
 void StartLogger(){}
 void QueueDiagnostic(const char*){}
 void LogEvent(LogKind,const char*,const std::string&){}
-bool WriteCappedLog(const std::wstring& path,const std::string& text){helper_warning_path=path;helper_warning_text=text;return true;}
-bool WriteCappedLog(const std::wstring& path,const std::string& text,std::size_t cap){helper_warning_cap=cap;return WriteCappedLog(path,text);}
 }
 namespace {
 template<class T> void Put(std::vector<BYTE>& image,size_t offset,T value) {
@@ -83,6 +101,13 @@ void ImportGuard() {
     *reinterpret_cast<void**>(image.data()+0x680)=reinterpret_cast<void*>(0x22222222);
     StartConnectivityHook(module,true);
     assert(*reinterpret_cast<void**>(image.data()+0x680)==replacement);
+    auto* delayed=reinterpret_cast<void**>(image.data()+0x680);
+    *delayed=reinterpret_cast<void*>(0x22222222);fail_protection=delayed;
+    StartConnectivityHook(module,true);
+    assert(connectivity_init.State()==hooks::InitState::RetryableFailure&&
+           "failed import revalidation must not keep reporting an active protection");
+    fail_protection=nullptr;connectivity_init.Retry(0);StartConnectivityHook(module,true);
+    assert(connectivity_init.State()==hooks::InitState::Active&&*delayed==replacement);
 }
 void Settings() {
     wchar_t executable[32768];assert(GetModuleFileNameW(nullptr,executable,32768));
@@ -108,18 +133,7 @@ void Settings() {
     assert(GetPrivateProfileIntW(L"Misc",L"NetworkPatch",9,path.c_str())==1);
     assert(history::CaptureEpoch()==epoch&&history::GetSettings().downloads);
     wchar_t kept[16];assert(GetPrivateProfileStringW(L"Other",L"Keep",L"",kept,16,path.c_str())==2&&std::wstring(kept)==L"\u97f3\u697d");
-    const auto folder=exe.substr(0,exe.find_last_of(L'\\'));
-    assert(WritePrivateProfileStringW(L"To Disk",L"Save Location",folder.c_str(),path.c_str()));
-    assert(WritePrivateProfileStringW(L"Debug",L"LogMaxMiB",L"8",path.c_str()));
-    assert(history::LogMaxBytes()==5u*1024*1024);
-    LogHelperNetworkFailure();
-    assert(helper_warning_cap==8u*1024*1024);
-    assert(helper_warning_path==folder+L"\\Floggfy\\Floggfy.log");
-    assert(helper_warning_text.find("coverage is partial")!=std::string::npos);
-    assert(helper_warning_text.find("pid=")!=std::string::npos);
-    helper_warning_text.clear();
-    assert(WritePrivateProfileStringW(L"Debug",L"LogLevel",L"0",path.c_str()));
-    LogHelperNetworkFailure();assert(helper_warning_text.empty());
+
 }
 }
 int wmain() {

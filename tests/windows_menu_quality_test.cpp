@@ -10,6 +10,24 @@
 #include <vector>
 #include <cassert>
 #include <new>
+#include <cstring>
+#include "../native/vendor/minhook/include/MinHook.h"
+static bool fail_menu_queue=false,fail_menu_queue_exception=false;
+__attribute__((noinline)) static void* PreparationMenuCreate(void* value){
+  volatile unsigned count=0;for(unsigned i=0;i<8;i++)count+=i;
+  return count?value:nullptr;
+}
+static FARPROC WINAPI MenuTestExport(HMODULE module,LPCSTR name){
+  if((fail_menu_queue||fail_menu_queue_exception)&&!std::strcmp(name,"cef_menu_model_create")){
+    const auto source=&PreparationMenuCreate;FARPROC function=nullptr;
+    static_assert(sizeof(source)==sizeof(function));std::memcpy(&function,&source,sizeof(function));return function;
+  }
+  return GetProcAddress(module,name);
+}
+static MH_STATUS WINAPI MenuTestQueueEnable(LPVOID target){
+  if(fail_menu_queue_exception)throw std::bad_alloc();
+  return fail_menu_queue?MH_ERROR_MEMORY_ALLOC:MH_QueueEnableHook(target);
+}
 static thread_local bool fail_menu_allocation=false;
 static bool fail_recent_placeholder=false;
 void* operator new(std::size_t n){if(fail_menu_allocation){fail_menu_allocation=false;throw std::bad_alloc();}if(auto p=HeapAlloc(GetProcessHeap(),0,n?n:1))return p;throw std::bad_alloc();}
@@ -110,7 +128,11 @@ namespace history {bool SetBlockUpdatesForMenuTest(bool);bool SetNetworkKillSwit
 #define CloseClipboard TestCloseClipboard
 #define EmptyClipboard TestEmptyClipboard
 #define SetClipboardData TestSetClipboardData
+#define GetProcAddress MenuTestExport
+#define MH_QueueEnableHook MenuTestQueueEnable
 #include "../native/ui/to_disk_menu.cpp"
+#undef MH_QueueEnableHook
+#undef GetProcAddress
 #undef OpenClipboard
 #undef CloseClipboard
 #undef EmptyClipboard
@@ -302,6 +324,24 @@ int RunMenuQualityTests() {
   const bool never_pause_hidden=false;
 #else
 int main(int argc,char** argv) {
+  if(argc==2&&std::string(argv[1])=="--prepare-exception"){
+    fail_menu_queue_exception=true;
+    assert(!PrepareToDiskMenu(GetModuleHandleW(nullptr)));
+    assert(menu_init.State()==hooks::InitState::RetryableFailure&&!menu_prepared&&menu_startup_hooks.Size()==0);
+    assert(std::any_of(menu_log_lines.begin(),menu_log_lines.end(),[](const auto& line){
+      return line.find("stage=prepare reason=exception")!=std::string::npos;
+    }));
+    std::puts("PASS: menu preparation exception releases created hooks and never leaves Installing");return 0;
+  }
+  if(argc==2&&std::string(argv[1])=="--queue-failure"){
+    fail_menu_queue=true;
+    assert(!PrepareToDiskMenu(GetModuleHandleW(nullptr)));
+    assert(menu_init.State()==hooks::InitState::RetryableFailure&&menu_startup_hooks.Size()==0);
+    assert(std::any_of(menu_log_lines.begin(),menu_log_lines.end(),[](const auto& line){
+      return line.find("stage=queue")!=std::string::npos&&line.find("minhook=MH_ERROR_MEMORY_ALLOC")!=std::string::npos;
+    })&&"menu queue failure must report the failing operation rather than successful creation");
+    std::puts("PASS: menu queue failure keeps its MinHook status and releases preparation for retry");return 0;
+  }
   assert(argc==1||(argc==2&&std::string(argv[1])=="--never-pause-hidden"));
   const bool never_pause_hidden=argc==2;
 #endif

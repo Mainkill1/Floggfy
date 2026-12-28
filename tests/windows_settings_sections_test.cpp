@@ -12,6 +12,7 @@ int main() {
     assert(Settings{}.capture_speed==-1&&Settings{}.network_kill_switch==0&&Settings{}.block_updates);
     assert(Settings{}.hook_all_sub_processes);
     assert(Settings{}.network_kill_switch_telemetry_lock);
+    assert(Settings{}.startup_protection);
     for(bool kill:{false,true})for(bool lock:{false,true}) {
         Settings original;
         original.network_kill_switch=kill?1:0;
@@ -29,6 +30,7 @@ int main() {
     assert(Settings{}.marked_when_downloaded);
     const std::string defaults=default_ini;
     assert(defaults.find("DurationToleranceMs=5\r\n")!=std::string::npos);
+    assert(defaults.find("StartupProtection=1\r\n")!=std::string::npos);
     assert(defaults.find("CaptureSpeedLimit")==std::string::npos);
     size_t previous=0;
     for(const char* section:{"[To Disk]","[Fallbacks]","[Debug]","[Matcher]","[History]","[Telemetry]","[Misc]"}) {
@@ -61,6 +63,7 @@ int main() {
     assert(settings_file::Find(text,L"TrackNumberInFilename",L"[Misc]").value==L"1");
     assert(settings_file::Find(text,L"ConvertNumberedFilenames",L"[Misc]").value==L"0");
     assert(settings_file::Find(text,L"HookAllSubProcesses",L"[Misc]").value==L"1");
+    assert(settings_file::Find(text,L"StartupProtection",L"[Misc]").raw_value==L"1");
     const auto migrated=text;InsertMissingRestartDefaults(text);assert(text==migrated);
     std::wstring duplicates=L"[To Disk]\nDebugNetworking=1\nDebugNetworking=1\n";
     InsertMissingRestartDefaults(duplicates);ReadRestartOptionsText(parsed,duplicates);assert(!parsed.debug_networking);
@@ -76,6 +79,30 @@ int main() {
     wchar_t executable[32768];assert(GetModuleFileNameW(nullptr,executable,32768));
     const std::wstring exe=executable,path=exe.substr(0,exe.find_last_of(L'\\'))+L"\\SpotifyHistory.ini";
     DeleteFileW(path.c_str());assert(settings_file::Write(path,L"",true));
+    for(const wchar_t* value:{L"0",L"1",L"",L"2",L"01",L"-1",L"true",L" 0",L"0 ",L"\t0",L"0; comment",L"0\nStartupProtection=0",L"0\nStartupProtection=1"}) {
+        const auto configured=std::wstring(L"[Misc]\n; 日本語\nStartupProtection=")+value+L"\n";
+        assert(settings_file::Write(path,configured));
+        const bool expected=std::wstring_view(value)!=L"0";
+        Settings startup;startup.startup_protection=!expected;
+        ReadRestartOptionsText(startup,configured);
+        assert(startup.startup_protection==expected&&ReadStartupProtectionSetting(nullptr)==expected);
+        auto retained=configured;InsertMissingRestartDefaults(retained);
+        assert(settings_file::Find(retained,L"StartupProtection",L"[Misc]").raw_value==settings_file::Find(configured,L"StartupProtection",L"[Misc]").raw_value);
+        assert(settings_file::Find(retained,L"StartupProtection",L"[Misc]").duplicate==settings_file::Find(configured,L"StartupProtection",L"[Misc]").duplicate);
+    }
+    for(const wchar_t* configured:{L"",L"[Misc]\nOther=1\n",L"[To Disk]\nStartupProtection=0\n"}) {
+        assert(settings_file::Write(path,configured));
+        parsed.startup_protection=false;ReadRestartOptions(parsed,path);
+        assert(parsed.startup_protection&&ReadStartupProtectionSetting(nullptr));
+    }
+    assert(DeleteFileW(path.c_str()));
+    parsed.startup_protection=false;assert(!ReadRestartOptions(parsed,path)&&parsed.startup_protection);
+    assert(ReadStartupProtectionSetting(nullptr)&&GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES);
+    assert(settings_file::Write(path,L"[Misc]\nStartupProtection=0\n",true));
+    {
+        settings_file::Handle held(CreateFileW(path.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr));
+        assert(held.value!=INVALID_HANDLE_VALUE&&ReadStartupProtectionSetting(nullptr));
+    }
     for(const int speed:{-1,0,1,2,4,8,10}) {
         assert(settings_file::Write(path,L"[To Disk]\nCaptureSpeed="+std::to_wstring(speed)+L"\n"));
         assert(!ReadCaptureSpeed(parsed,path)&&parsed.capture_speed==speed);
@@ -141,6 +168,7 @@ int main() {
     assert(GetPrivateProfileIntW(L"Misc",L"BlockUpdates",9,path.c_str())==1);
     assert(GetPrivateProfileIntW(L"Misc",L"NetworkKillSwitch",9,path.c_str())==0);
     assert(GetPrivateProfileIntW(L"Misc",L"HookAllSubProcesses",9,path.c_str())==1);
+    assert(GetPrivateProfileIntW(L"Misc",L"StartupProtection",9,path.c_str())==1);
     for(const wchar_t* key:{L"UpdateExistingMetadata",L"TrackNumberInFilename",L"ConvertNumberedFilenames"}) {
         wchar_t value[32];assert(GetPrivateProfileStringW(L"Misc",key,L"",value,32,path.c_str()));
         assert(!GetPrivateProfileStringW(L"To Disk",key,L"",value,32,path.c_str()));
@@ -154,6 +182,7 @@ int main() {
     assert(WritePrivateProfileStringW(L"To Disk",L"TrackNumberInFilename",L"1",path.c_str()));
     assert(WritePrivateProfileStringW(L"To Disk",L"ConvertNumberedFilenames",L"0",path.c_str()));
     InitSettings(nullptr);assert(FlushSettings(5000));
+    assert(GetSettings().startup_protection&&ReadStartupProtectionSetting(nullptr));
     assert(!GetSettings().update_existing_metadata&&!GetSettings().track_number_in_filename&&GetSettings().convert_numbered_filenames);
     assert(SetUpdateExistingMetadata(true)&&SetCaptureSpeed(4)&&FlushSettings(5000));
     std::wstring persisted;bool unicode=false;assert(settings_file::Read(path,persisted,unicode));
@@ -187,15 +216,18 @@ int main() {
     assert(WritePrivateProfileStringW(L"Debug",L"DumpStreams",L"1",path.c_str()));
     assert(WritePrivateProfileStringW(L"Matcher",L"SaveUnmatched",L"0",path.c_str()));
     assert(WritePrivateProfileStringW(L"History",L"MetadataCacheReadMiB",L"1024",path.c_str()));
+    assert(WritePrivateProfileStringW(L"Misc",L"StartupProtection",L"0",path.c_str()));
     assert(SetBlockUpdates(false)&&SetLyrics(false)&&FlushSettings(5000));
     assert(GetPrivateProfileIntW(L"Debug",L"LogLevel",9,path.c_str())==4);
     assert(GetPrivateProfileIntW(L"Debug",L"DumpStreams",9,path.c_str())==1);
     assert(GetPrivateProfileIntW(L"Matcher",L"SaveUnmatched",9,path.c_str())==0&&GetSettings().save_unmatched);
     assert(GetPrivateProfileIntW(L"History",L"MetadataCacheReadMiB",9,path.c_str())==1024);
+    assert(GetPrivateProfileIntW(L"Misc",L"StartupProtection",9,path.c_str())==0);
+    assert(GetSettings().startup_protection&&!ReadStartupProtectionSetting(nullptr));
     assert(GetSettings().log_level==1&&!GetSettings().dump_streams&&GetSettings().metadata_cache_read_mib==256);
     {ExclusiveSrw guard(lock);settings.network_kill_switch=-1;}
     assert(!SetNetworkKillSwitch(true)&&GetSettings().network_kill_switch==-1);
     assert(CaptureEpoch()==epoch);
     assert(DeleteFileW(path.c_str()));
-    std::cout<<"PASS: INI categories, legacy migration, signed capture speeds, update/kill-switch settings and external edits\n";
+    std::cout<<"PASS: INI categories, legacy migration, strict startup protection, update/kill-switch settings and external edits\n";
 }

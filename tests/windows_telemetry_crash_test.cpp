@@ -32,6 +32,27 @@ void CheckForwarding() {
 }
 int wmain(int argc,wchar_t** argv) {
  if(argc>1&&!wcscmp(argv[1],L"--type=crashpad-handler"))return 0;
+ if(argc>1&&!wcscmp(argv[1],L"--native-conflict")){
+  const auto primary=GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"CreateProcessW");
+  const auto native=GetProcAddress(GetModuleHandleW(L"KernelBase.dll"),"CreateProcessW");
+  assert(primary&&native&&primary!=native&&MH_Initialize()==MH_OK);
+  void* trampoline=nullptr;
+  assert(MH_CreateHook(reinterpret_cast<void*>(native),reinterpret_cast<void*>(fixture::Forward),&trampoline)==MH_OK);
+  assert(!privacy::PrepareCrash(false,nullptr,0,true));
+  const auto failure=privacy::StartupFailure();
+  assert(!std::strcmp(failure.stage,"hook-create")&&!std::strcmp(failure.reason,"KernelBase.CreateProcessW"));
+  assert(!std::strcmp(failure.minhook_status,"MH_ERROR_ALREADY_CREATED"));
+  assert(!privacy::GetCrashStatus().hook_active);
+  assert(MH_ApplyQueued()==MH_OK&&!privacy::GetCrashStatus().hook_active);
+  wchar_t self[32768]{};assert(GetModuleFileNameW(nullptr,self,32768));
+  auto command=std::wstring(L"\"")+self+L"\" --type=crashpad-handler";
+  STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION process{};
+  assert(CreateProcessW(self,command.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&startup,&process));
+  assert(WaitForSingleObject(process.hProcess,10000)==WAIT_OBJECT_0);
+  DWORD code=99;assert(GetExitCodeProcess(process.hProcess,&code)&&code==0);
+  CloseHandle(process.hThread);CloseHandle(process.hProcess);
+  puts("PASS: conflicting native launch hook cannot report full crash protection");return 0;
+ }
  if(argc>1&&!wcscmp(argv[1],L"--child")){
   bool database=false,client=false,url=false,expect_url=false;
   for(int i=2;i<argc;++i){

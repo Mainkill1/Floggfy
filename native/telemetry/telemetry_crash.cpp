@@ -24,6 +24,10 @@ std::wstring expected_handler,expected_spotify;
 void* hook_target=nullptr;
 void* native_hook_target=nullptr;
 bool attempted=false,prepared=false;
+startup::Failure startup_failure;
+bool StartupFailed(DWORD error,const char* stage,const char* reason,const char* minhook="not-called") noexcept {
+ startup_failure={stage,reason,error?error:ERROR_INVALID_DATA,minhook};return false;
+}
 std::wstring_view Filename(std::wstring_view path) {
  const auto slash=path.find_last_of(L"/\\");
  return slash==path.npos?path:path.substr(slash+1);
@@ -87,59 +91,78 @@ BOOL WINAPI CreateNativeCrashProcess(LPCWSTR application,LPWSTR command,
  error.value=GetLastError();
  return result;
 }
-bool QueueLaunchHook(FARPROC address,CreateProcess detour,void*& target,std::atomic<CreateProcess>& entry) {
- if(!address)return false;
+bool QueueLaunchHook(FARPROC address,CreateProcess detour,void*& target,std::atomic<CreateProcess>& entry,const char* name) {
+ if(!address)return StartupFailed(ERROR_PROC_NOT_FOUND,"export",name);
  void* candidate=nullptr;
  static_assert(sizeof(address)==sizeof(candidate));
  std::memcpy(&candidate,&address,sizeof(candidate));
  void* trampoline=nullptr;
- if(MH_CreateHook(candidate,reinterpret_cast<void*>(detour),&trampoline)!=MH_OK)return false;
+ auto status=MH_CreateHook(candidate,reinterpret_cast<void*>(detour),&trampoline);
+ if(status!=MH_OK)return StartupFailed(ERROR_INVALID_FUNCTION,"hook-create",name,MH_StatusToString(status));
  CreateProcess original=nullptr;
  static_assert(sizeof(original)==sizeof(trampoline));
  std::memcpy(&original,&trampoline,sizeof(original));
  entry.store(original,std::memory_order_release);
- if(MH_QueueEnableHook(candidate)!=MH_OK){
-  MH_QueueDisableHook(candidate);MH_RemoveHook(candidate);return false;
- }
  target=candidate;
+ status=MH_QueueEnableHook(candidate);
+ if(status!=MH_OK){
+  MH_QueueDisableHook(candidate);MH_DisableHook(candidate);
+  return StartupFailed(ERROR_DLL_INIT_FAILED,"hook-queue",name,MH_StatusToString(status));
+ }
  return true;
+}
+void DisablePreparedLaunchHooks() noexcept {
+ for(auto* target:{hook_target,native_hook_target})if(target){
+  MH_QueueDisableHook(target);MH_DisableHook(target);
+ }
 }
 }
 bool PrepareCrash(bool preference,HMODULE floggfy_module,int child_mode,bool block_local_dumps) noexcept {
  win32::LastError error;
  if(attempted)return false;
+ startup_failure={};
  attempted=true;requested.store(preference,std::memory_order_release);
  block_dumps.store(block_local_dumps,std::memory_order_release);
- const bool load_children=spotify_child::Configure(floggfy_module,
-   child_mode<0?spotify_child::ConfiguredMode(floggfy_module):child_mode);
- if(!preference&&!load_children&&!block_local_dumps)return false;
+ const int mode=child_mode<0?spotify_child::ConfiguredMode(floggfy_module):child_mode;
+ const bool load_children=spotify_child::Configure(floggfy_module,mode);
  try{
+  bool children_required=mode==2;
+  if(mode==1&&floggfy_module){
+   wchar_t dll[32768]{};const auto size=GetModuleFileNameW(floggfy_module,dll,32768);
+   if(!size||size>=32768)return StartupFailed(size?ERROR_FILENAME_EXCED_RANGE:GetLastError(),"child-loader","module-path");
+   children_required=crash_command::ExactExecutable(L"Floggfy.dll",Filename({dll,size}));
+  }
+  if(children_required&&!load_children)return StartupFailed(ERROR_DLL_INIT_FAILED,"child-loader","configure-failed");
+  if(!preference&&!load_children&&!block_local_dumps)return false;
   wchar_t module[32768];
   const DWORD length=GetModuleFileNameW(nullptr,module,32768);
-  if(!length||length>=32768)return false;
+  if(!length||length>=32768)return StartupFailed(length?ERROR_FILENAME_EXCED_RANGE:GetLastError(),"host-path","module-path");
   const std::wstring_view host(module,length);
-  if(!load_children&&!crash_command::ExactExecutable(L"Spotify.exe",Filename(host)))return false;
+  if(!load_children&&!crash_command::ExactExecutable(L"Spotify.exe",Filename(host)))
+   return StartupFailed(ERROR_NOT_SUPPORTED,"host-path","non-spotify-host");
   const auto slash=host.find_last_of(L"/\\");
-  if(slash==host.npos)return false;
+  if(slash==host.npos)return StartupFailed(ERROR_INVALID_NAME,"host-path","parent-directory");
   if(preference||block_local_dumps){
    const std::wstring folder(host.substr(0,slash+1));
    expected_handler=folder+L"crashpad_handler.exe";
    expected_spotify=folder+L"Spotify.exe";
   }
   const auto initialized=MH_Initialize();
-  if(initialized!=MH_OK&&initialized!=MH_ERROR_ALREADY_INITIALIZED)return false;
+  if(initialized!=MH_OK&&initialized!=MH_ERROR_ALREADY_INITIALIZED)
+   return StartupFailed(ERROR_DLL_INIT_FAILED,"initialization","minhook",MH_StatusToString(initialized));
   const auto address=GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"CreateProcessW");
-  if(!QueueLaunchHook(address,CreateCrashProcess,hook_target,original_create))return false;
+  if(!QueueLaunchHook(address,CreateCrashProcess,hook_target,original_create,"kernel32.CreateProcessW"))return false;
   if(block_local_dumps){
    const auto native=GetModuleHandleW(L"KernelBase.dll");
    const auto direct=native?GetProcAddress(native,"CreateProcessW"):nullptr;
    // The native route only screens Crashpad, so an allowed launch can never
    // re-enter the launcher's child-loading path through both entry points.
-   if(direct&&direct!=address)
-    QueueLaunchHook(direct,CreateNativeCrashProcess,native_hook_target,original_native_create);
+   if(direct!=address&&!QueueLaunchHook(direct,CreateNativeCrashProcess,native_hook_target,original_native_create,"KernelBase.CreateProcessW")){
+    DisablePreparedLaunchHooks();return false;
+   }
   }
   prepared=true;return true;
- }catch(...){return false;}
+ }catch(...){DisablePreparedLaunchHooks();return StartupFailed(ERROR_NOT_ENOUGH_MEMORY,"preparation","exception");}
 }
 void FinalizeCrash(bool applied) noexcept {
  win32::LastError error;
@@ -148,10 +171,8 @@ void FinalizeCrash(bool applied) noexcept {
  if(applied){active.store(true,std::memory_order_release);return;}
  // A failed shared application may have activated an earlier hook. Clear its
  // queued intent and disable it, retaining the trampoline for in-flight calls.
- for(auto* target:{hook_target,native_hook_target})if(target){
-  MH_QueueDisableHook(target);
-  MH_DisableHook(target);
- }
+ DisablePreparedLaunchHooks();
+ if(!startup_failure.win32_error)StartupFailed(ERROR_DLL_INIT_FAILED,"hook-apply","queued-hooks");
  active.store(false,std::memory_order_release);
 }
 CrashStatus GetCrashStatus() noexcept {
@@ -159,6 +180,7 @@ CrashStatus GetCrashStatus() noexcept {
  return {requested.load(std::memory_order_acquire),active.load(std::memory_order_acquire),
   sanitized.load(std::memory_order_relaxed),without_url.load(std::memory_order_relaxed),
   failures.load(std::memory_order_relaxed),unmatched.load(std::memory_order_relaxed),
-  child.enabled,child.loaded,child.failed,child.unsupported_debug,local_dumps_blocked.load(std::memory_order_relaxed)};
+  child.enabled&&active.load(std::memory_order_acquire),child.loaded,child.failed,child.unsupported_debug,local_dumps_blocked.load(std::memory_order_relaxed)};
 }
+startup::Failure StartupFailure() noexcept {return startup_failure;}
 }

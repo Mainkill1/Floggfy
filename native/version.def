@@ -19,3 +19,4 @@ EXPORTS
     VerQueryValueW @17
     SpotifyConnectivityFixVersion @18
     FloggfyReconnectW @19
+    FloggfyStartupAlertW @20

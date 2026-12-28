@@ -26,6 +26,11 @@ static_assert(__atomic_always_lock_free(sizeof(LONG),nullptr));
 std::atomic<bool> available{false};
 std::atomic<bool> callbacks_active{false};
 bool controller = false;
+startup::Failure initialization_failure;
+bool initialization_required=false;
+bool InitializationFailed(DWORD error,const char* stage,const char* reason,const char* minhook="not-called") noexcept {
+    initialization_failure={stage,reason,error?error:ERROR_INVALID_DATA,minhook};return false;
+}
 
 bool Requested() {
     return callbacks_active.load(std::memory_order_acquire) && shared_state &&
@@ -188,7 +193,8 @@ BOOL PASCAL Hook_DirectTransmitFile(SOCKET s,HANDLE file,DWORD length,DWORD pack
 bool OpenState(HMODULE module,int& mode) {
     wchar_t path[32768]{};
     const DWORD length = GetModuleFileNameW(module,path,32768);
-    if (!length || length >= 32768) return false;
+    if (!length || length >= 32768)
+        return InitializationFailed(length?ERROR_FILENAME_EXCED_RANGE:GetLastError(),"state-path","module-path");
     uint64_t hash = 14695981039346656037ULL;
     for (DWORD index=0; index<length; ++index) {
         wchar_t character = path[index];
@@ -197,7 +203,8 @@ bool OpenState(HMODULE module,int& mode) {
     }
     if (!controller) {
         wchar_t* slash = std::wcsrchr(path,L'\\');
-        if (!slash || static_cast<size_t>(slash-path)+20 >= 32768) return false;
+        if (!slash || static_cast<size_t>(slash-path)+20 >= 32768)
+            return InitializationFailed(ERROR_INVALID_NAME,"state-path","settings-path");
         std::wcscpy(slash+1,L"SpotifyHistory.ini");
         ReadConfiguredMode(path,mode);
     }
@@ -205,9 +212,12 @@ bool OpenState(HMODULE module,int& mode) {
     wchar_t name[100]{};
     swprintf(name,100,L"Local\\FloggfyNetworkKillSwitch-%016llx",static_cast<unsigned long long>(hash));
     state_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(LONG),name);
-    if (!state_mapping) return false;
+    if (!state_mapping) return InitializationFailed(GetLastError(),"state-map","CreateFileMappingW");
     shared_state = static_cast<volatile LONG*>(MapViewOfFile(state_mapping,FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(LONG)));
-    if (!shared_state) { CloseHandle(state_mapping); state_mapping=nullptr; return false; }
+    if (!shared_state) {
+        const auto error=GetLastError();CloseHandle(state_mapping);state_mapping=nullptr;
+        return InitializationFailed(error,"state-map","MapViewOfFile");
+    }
     const LONG configured_state = mode == 1 ? state_on : state_off;
     if (controller) InterlockedExchange(shared_state,configured_state);
     else InterlockedCompareExchange(shared_state,configured_state,state_unset);
@@ -235,42 +245,65 @@ bool Enabled() {
     return Available() && Requested();
 }
 bool Available() { return available.load(std::memory_order_acquire); }
+startup::Failure InitializationFailure() noexcept {return initialization_failure;}
+bool InitializationRequired() noexcept {return initialization_required;}
 bool SetEnabled(bool enabled) {
     if (!controller || !Available()) return false;
     InterlockedExchange(shared_state,enabled ? state_on : state_off);
     return true;
 }
 bool Initialize(HMODULE proxy,bool controlling,int initial_mode) {
+    initialization_failure={};
     controller = controlling;
-    if (!OpenState(proxy,initial_mode)) return false;
+    const bool state_ready=OpenState(proxy,initial_mode);
+    initialization_required=initial_mode==1;
+    if(state_ready&&initial_mode>=0&&shared_state)
+        initialization_required=__atomic_load_n(shared_state,__ATOMIC_ACQUIRE)==state_on;
+    if(!state_ready)return false;
     if (initial_mode < 0) return true;
     const auto initialization_failed = [] {
         // A failed controller has no working menu toggle. Do not leave helpers
         // enforcing an enabled flag that the controller can no longer change.
         // A helper failure must never turn off protection in healthy processes.
         callbacks_active.store(false,std::memory_order_release);
+        available.store(false,std::memory_order_release);
         if (controller && shared_state) InterlockedExchange(shared_state,state_off);
         return false;
     };
     HMODULE winsock = LoadLibraryW(L"ws2_32.dll");
+    const auto winsock_error=winsock?ERROR_SUCCESS:GetLastError();
     HMODULE mswsock = LoadLibraryW(L"mswsock.dll");
-    if (!winsock || !mswsock) return initialization_failed();
+    if (!winsock || !mswsock) {
+        InitializationFailed(winsock?GetLastError():winsock_error,"module-load",winsock?"mswsock.dll":"ws2_32.dll");
+        return initialization_failed();
+    }
     MH_STATUS status = MH_Initialize();
-    if (status != MH_OK && status != MH_ERROR_ALREADY_INITIALIZED) return initialization_failed();
+    if (status != MH_OK && status != MH_ERROR_ALREADY_INITIALIZED) {
+        InitializationFailed(ERROR_DLL_INIT_FAILED,"initialization","minhook",MH_StatusToString(status));
+        return initialization_failed();
+    }
     bool prepared = true;
     for (auto& hook : hooks) {
         hook.target = reinterpret_cast<void*>(GetProcAddress(hook.mswsock ? mswsock : winsock,hook.name));
-        if (!hook.target || MH_CreateHook(hook.target,hook.replacement,hook.original) != MH_OK) { prepared=false; break; }
+        if (!hook.target) {InitializationFailed(ERROR_PROC_NOT_FOUND,"export",hook.name);prepared=false;break;}
+        status=MH_CreateHook(hook.target,hook.replacement,hook.original);
+        if(status!=MH_OK) {
+            InitializationFailed(ERROR_INVALID_FUNCTION,"hook-create",hook.name,MH_StatusToString(status));prepared=false;break;
+        }
     }
     if (prepared) for (const auto& hook : hooks) {
-        if (MH_QueueEnableHook(hook.target) != MH_OK) { prepared=false; break; }
+        status=MH_QueueEnableHook(hook.target);
+        if(status!=MH_OK) {
+            InitializationFailed(ERROR_DLL_INIT_FAILED,"hook-queue",hook.name,MH_StatusToString(status));prepared=false;break;
+        }
     }
     // Callbacks must enforce the requested state during the apply operation,
     // before public Available can report that every hook was installed.
     if (prepared) callbacks_active.store(true,std::memory_order_release);
-    if (prepared && MH_ApplyQueued() == MH_OK) {
-        available.store(true,std::memory_order_release);
-        return true;
+    if (prepared) {
+        status=MH_ApplyQueued();
+        if(status==MH_OK){available.store(true,std::memory_order_release);return true;}
+        InitializationFailed(ERROR_DLL_INIT_FAILED,"hook-apply","queued-hooks",MH_StatusToString(status));
     }
     initialization_failed();
     // Keep trampolines allocated if a callback could have entered during a

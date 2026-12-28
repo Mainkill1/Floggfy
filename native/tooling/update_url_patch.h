@@ -7,10 +7,14 @@
 
 namespace updates {
 inline constexpr char original_url[] = "https://spclient.wg.spotify.com/desktop-update/v2/update";
+inline constexpr char spotx_url[] = "https://spclient.wg.spotify.com/desktop-update/v7/update";
 inline constexpr char loopback_url[] = "https://127.0.0.1/desktop-updates/are/not/desired/thanks";
-static_assert(sizeof(original_url) == 57 && sizeof(original_url) == sizeof(loopback_url));
+static_assert(sizeof(original_url) == 57 && sizeof(original_url) == sizeof(loopback_url) &&
+              sizeof(original_url) == sizeof(spotx_url));
 
-inline bool SetUpdateUrlRedirect(HMODULE module,bool enabled,const char** address) {
+// Retain the observed source URL across toggles so opting out preserves SpotX.
+inline bool SetUpdateUrlRedirect(HMODULE module,bool enabled,const char** address,
+                                 const char** restore_url=nullptr) {
     if(address)*address=nullptr;
     MODULEINFO info{};
     if (!module) {SetLastError(ERROR_INVALID_HANDLE);return false;}
@@ -36,7 +40,9 @@ inline bool SetUpdateUrlRedirect(HMODULE module,bool enabled,const char** addres
 
     constexpr std::string_view original(original_url, sizeof(original_url));
     constexpr std::string_view redirected(loopback_url, sizeof(loopback_url));
+    constexpr std::string_view known[]={original,{spotx_url,sizeof(spotx_url)},redirected};
     char* match = nullptr;
+    const char* source_url=nullptr;
     bool already_redirected = false;
     for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         const auto& section = sections[i];
@@ -55,18 +61,14 @@ inline bool SetUpdateUrlRedirect(HMODULE module,bool enabled,const char** addres
             if (region.State == MEM_COMMIT && (region.Protect == PAGE_READONLY ||
                     region.Protect == PAGE_READWRITE || region.Protect == PAGE_WRITECOPY)) {
                 const std::string_view bytes(start, count);
-                const auto found = bytes.find(original);
-                const auto patched = bytes.find(redirected);
-                if (found != bytes.npos || patched != bytes.npos) {
-                    if (match || (found != bytes.npos && patched != bytes.npos)) {
+                for(const auto needle:known) {
+                    const auto offset=bytes.find(needle);
+                    if(offset==bytes.npos)continue;
+                    if (match || bytes.find(needle,offset+1)!=bytes.npos) {
                         SetLastError(ERROR_DUP_NAME);return false;
                     }
-                    already_redirected = patched != bytes.npos;
-                    const auto needle = already_redirected ? redirected : original;
-                    const auto offset = already_redirected ? patched : found;
-                    if (bytes.find(needle, offset + 1) != bytes.npos) {
-                        SetLastError(ERROR_DUP_NAME);return false;
-                    }
+                    already_redirected=needle.data()==loopback_url;
+                    source_url=already_redirected?nullptr:needle.data();
                     match = start + offset;
                 }
             }
@@ -75,12 +77,15 @@ inline bool SetUpdateUrlRedirect(HMODULE module,bool enabled,const char** addres
     }
     if (!match) {SetLastError(ERROR_NOT_FOUND);return false;}
     if(address)*address=match;
+    if(enabled&&source_url==spotx_url&&!restore_url) {SetLastError(ERROR_INVALID_PARAMETER);return false;}
+    if(restore_url&&source_url)*restore_url=source_url;
     if(enabled==already_redirected){SetLastError(ERROR_SUCCESS);return true;}
 
-    // Change private image data. The signed file on disk remains intact.
+    // Change private image data; leave the file on disk untouched.
     DWORD previous = 0;
     if (!VirtualProtect(match, original.size(), PAGE_WRITECOPY, &previous)) return false;
-    const auto replacement=enabled?redirected:original;
+    const auto restored=restore_url&&*restore_url==spotx_url?known[1]:original;
+    const auto replacement=enabled?redirected:restored;
     std::memcpy(match,replacement.data(),replacement.size());
     DWORD ignored = 0;
     if(!VirtualProtect(match,original.size(),previous,&ignored))return false;

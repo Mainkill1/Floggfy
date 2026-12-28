@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <cstdint>
+#include "../tooling/startup_failure.h"
 namespace privacy {
 struct CrashStatus {
  bool requested=false;
@@ -20,4 +21,5 @@ struct CrashStatus {
 bool PrepareCrash(bool enabled,HMODULE floggfy_module=nullptr,int child_mode=-1,bool block_local_dumps=false) noexcept;
 void FinalizeCrash(bool applied) noexcept;
 CrashStatus GetCrashStatus() noexcept;
+startup::Failure StartupFailure() noexcept;
 }

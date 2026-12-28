@@ -9,9 +9,13 @@ namespace updates {
 bool InstallSpotifyDllPreload(HMODULE owner) noexcept;
 
 // Publish the strict startup preference. A Spotify.dll load that reached the
-// gate first remains stopped until this call. Required failures terminate the
-// process before the loader wrapper returns to Spotify.
+// gate first remains stopped until this call. Required failures follow the
+// StartupProtection policy: stop by default, or report missing coverage and
+// return to Spotify when the user explicitly selects bypass.
 void ConfigureSpotifyDllPreload(bool required) noexcept;
+// Release only an unconfigured gate after an explicitly bypassed bootstrap
+// failure. Existing configured protection and active hooks remain unchanged.
+void BypassPendingSpotifyDllPreload() noexcept;
 
 bool SpotifyDllPreloadInstalled() noexcept;
 // The executable mapping passed through the loader gate. Holding a reference

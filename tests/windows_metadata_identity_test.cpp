@@ -1,6 +1,30 @@
 // CEF keeps wrapper identity before its public C structure. Exercise the real
 // interception code and MinHook without replacing client/handler objects.
+#include "../native/tooling/history_settings.h"
+#include <cstring>
+#include <new>
+#include "../native/vendor/minhook/include/MinHook.h"
+static bool fail_metadata_settings=false,hide_metadata_factories=false;
+static bool fail_metadata_queue_exception=false;
+static MH_STATUS WINAPI MetadataTestQueueEnable(LPVOID target){
+    if(fail_metadata_queue_exception)throw std::bad_alloc();
+    return MH_QueueEnableHook(target);
+}
+namespace history {
+static Settings MetadataTestSettings(){if(fail_metadata_settings)throw std::bad_alloc();return GetSettings();}
+}
+static FARPROC WINAPI MetadataTestExport(HMODULE module,LPCSTR name){
+    if(hide_metadata_factories&&(!std::strcmp(name,"cef_browser_host_create_browser")||
+       !std::strcmp(name,"cef_browser_host_create_browser_sync")||!std::strcmp(name,"cef_browser_view_create")))return nullptr;
+    return GetProcAddress(module,name);
+}
+#define GetSettings MetadataTestSettings
+#define GetProcAddress MetadataTestExport
+#define MH_QueueEnableHook MetadataTestQueueEnable
 #include "../native/media/metadata_bridge.cpp"
+#undef MH_QueueEnableHook
+#undef GetSettings
+#undef GetProcAddress
 #include <cassert>
 #include <cstdio>
 
@@ -69,6 +93,27 @@ static void ClearPollingFrame() {
     {history::ExclusiveSrw guard(history::frame_lock);frame=history::polling_frame;history::polling_frame=nullptr;}
     history::Release(frame);
 }
+static history::Frame* allocation_frame=nullptr;
+static unsigned allocation_loading_calls=0,allocation_end_calls=0,allocation_frame_drops=0;
+static history::Frame* AllocationFrame(history::Browser*){return allocation_frame;}
+static int AllocationFrameDrop(history::Base*){++allocation_frame_drops;return 0;}
+static void AllocationLoading(history::Load*,history::Browser*,int,int,int){++allocation_loading_calls;}
+static void AllocationEnd(history::Load*,history::Browser*,history::Frame*,int){++allocation_end_calls;}
+static void CheckAllocationCallbacks(){
+    auto frame=MakePollingFrame();frame.base.release=AllocationFrameDrop;allocation_frame=&frame;
+    browser.api.methods[14]=reinterpret_cast<void*>(AllocationFrame);
+    history::loading_callback.original=reinterpret_cast<void*>(AllocationLoading);
+    history::load_end_callback.original=reinterpret_cast<void*>(AllocationEnd);
+    fail_metadata_settings=true;
+    bool escaped=false;
+    try{history::Loading(&load.api,&browser.api,0,0,0);}catch(...){escaped=true;}
+    assert(!escaped&&allocation_loading_calls==1&&allocation_frame_drops==1&&
+           "loading injection allocation failure must release its acquired frame and call the original");
+    try{history::LoadEnd(&load.api,&browser.api,&frame,200);}catch(...){escaped=true;}
+    assert(!escaped&&allocation_end_calls==1&&"load-end injection allocation failure must call the original");
+    fail_metadata_settings=false;ClearPollingFrame();
+    std::puts("PASS: metadata injection allocation failures stay within CEF callbacks and preserve forwarding");
+}
 static HANDLE poll_posted=nullptr;
 static std::atomic<unsigned> startup_posts{0};
 static int StartupPoll(int,history::Task* task) {
@@ -111,6 +156,28 @@ extern "C" __declspec(dllexport) __attribute__((noinline)) int cef_browser_host_
     const void*,history::Client*,const history::String*,const void*,void*,void*) { return 17; }
 
 int main(int argc,char** argv){
+    if(argc==2&&!std::strcmp(argv[1],"--prepare-exception")){
+        fail_metadata_queue_exception=true;
+        assert(!history::PrepareMetadataCollector(GetModuleHandleW(nullptr)));
+        assert(history::metadata_init.State()==hooks::InitState::RetryableFailure&&
+               !history::metadata_prepared&&!history::message_event&&!history::metadata_running&&
+               !history::metadata_preparation_thread&&history::metadata_startup_hooks.Size()==0&&
+               "preparation exception after worker creation must roll back ownership and permit retry");
+        fail_metadata_queue_exception=false;Sleep(1100);
+        assert(history::PrepareMetadataCollector(GetModuleHandleW(nullptr))&&MH_ApplyQueued()==MH_OK);
+        history::FinalizeMetadataCollector(true);
+        assert(history::metadata_init.State()==hooks::InitState::Active);
+        std::puts("PASS: metadata preparation exception cleans worker and owned hooks before retry");return 0;
+    }
+    if(argc==2&&!std::strcmp(argv[1],"--allocation-callbacks")){CheckAllocationCallbacks();return 0;}
+    if(argc==2&&!std::strcmp(argv[1],"--zero-browser-factories")){
+        hide_metadata_factories=true;
+        assert(!history::PrepareMetadataCollector(GetModuleHandleW(nullptr)));
+        assert(history::metadata_init.State()==hooks::InitState::Unsupported&&
+               !history::message_event&&!history::metadata_running&&!history::metadata_preparation_thread&&
+               "missing browser factories must be classified before starting a retrying worker");
+        std::puts("PASS: missing browser factory capabilities allocate no worker and do not retry");return 0;
+    }
     if(argc==2&&!std::strcmp(argv[1],"--poll-startup")){CheckPollStartup();return 0;}
     CheckPollWakeups();
     if(argc==2&&!std::strcmp(argv[1],"--unknown-cef")) {

@@ -48,6 +48,9 @@ x86_64-w64-mingw32-g++ "${common[@]}" tests/windows_metadata_identity_test.cpp n
 "$floggfy_test_root/windows-metadata-identity-test.exe" --cef158
 "$floggfy_test_root/windows-metadata-identity-test.exe" --unknown-cef
 "$floggfy_test_root/windows-metadata-identity-test.exe" --missing-cef-exports
+"$floggfy_test_root/windows-metadata-identity-test.exe" --zero-browser-factories
+"$floggfy_test_root/windows-metadata-identity-test.exe" --allocation-callbacks
+"$floggfy_test_root/windows-metadata-identity-test.exe" --prepare-exception
 
 x86_64-w64-mingw32-g++ "${common[@]}" tests/cached_metadata_test.cpp native/media/cached_metadata.cpp native/media/rich_metadata.cpp -o "$floggfy_test_root/cached-metadata-test.exe"
 "$floggfy_test_root/cached-metadata-test.exe" "$(wslpath -w "$floggfy_test_root/cache-fixtures")"
@@ -70,6 +73,8 @@ x86_64-w64-mingw32-g++ "${common[@]}" -I native/vendor/libogg/include tests/play
 "$floggfy_test_root/playback-quality-test.exe"
 x86_64-w64-mingw32-g++ "${common[@]}" -I native/vendor/libogg/include tests/windows_menu_quality_test.cpp native/media/library_layout.cpp "${quality_inputs[@]}" native/tooling/history_settings.cpp native/tooling/async_log.cpp build/windows-tests/minhook-*.o -lole32 -luuid -lshell32 -o "$floggfy_test_root/windows-menu-quality-test.exe"
 "$floggfy_test_root/windows-menu-quality-test.exe" --never-pause-hidden
+"$floggfy_test_root/windows-menu-quality-test.exe" --queue-failure
+"$floggfy_test_root/windows-menu-quality-test.exe" --prepare-exception
 "$floggfy_test_root/windows-menu-quality-test.exe"
 
 x86_64-w64-mingw32-g++ "${common[@]}" -DFLOGGFY_PUBLICATION_TEST -I native/vendor/libogg/include tests/windows_quality_observer_test.cpp "${capture_sources[@]}" build/windows-tests/ogg-framing.o build/windows-tests/minimp4.o build/windows-tests/vorbis-headers-stb.o build/windows-tests/flac-decode.o native/media/existing_quality.cpp native/ui/song_destination.cpp native/tooling/history_settings.cpp build/windows-tests/minhook-*.o -lole32 -luuid -lshell32 -lruntimeobject -o "$floggfy_test_root/windows-quality-observer-test.exe"

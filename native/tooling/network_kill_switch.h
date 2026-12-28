@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include "startup_failure.h"
 namespace network {
 // Call once during startup. Hidden (-1) succeeds without attaching hooks.
 // Helpers read the INI beside proxy and join the controller's shared state.
@@ -11,4 +12,7 @@ bool Initialize(HMODULE proxy, bool controlling, int initial_mode);
 bool SetEnabled(bool enabled);
 bool Enabled();
 bool Available();
+startup::Failure InitializationFailure() noexcept;
+// Startup intent survives failed callbacks and the controller's safe-off rollback.
+bool InitializationRequired() noexcept;
 }
